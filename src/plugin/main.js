@@ -253,7 +253,7 @@ class TimelineSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("恢复默认词典")
-      .setDesc("重置为内置 10 组护眼分类与默认高频事项词")
+      .setDesc("重置为内置 5 组空白基础分类（清空当前词典）")
       .addButton((btn) =>
         btn.setButtonText("恢复默认").onClick(async () => {
           this.plugin.settings.categories = cloneDefaultSettings().categories;
