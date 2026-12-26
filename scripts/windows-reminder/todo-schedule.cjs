@@ -1106,6 +1106,25 @@ function applyBodyTimestamp(content, cursor, now) {
   };
 }
 
+function findImmediateNamedCloseForBareStart(hourLines, rowIdx, tokIdx, dayBaseAbs, sAbs) {
+  for (let r = rowIdx; r < hourLines.length; r++) {
+    const row = hourLines[r];
+    const startT = r === rowIdx ? tokIdx + 1 : 0;
+    for (let t = startT; t < row.tokens.length; t++) {
+      const tok = row.tokens[t];
+      if (tok.kind === "plan-only") continue;
+      if (tok.kind === "event" && tok.actualStartMin == null && tok.actualEndMin != null && tok.title) {
+        const eAbs = dayBaseAbs + row.hour * 60 + tok.actualEndMin;
+        if (eAbs >= sAbs && eAbs - sAbs <= 1440) {
+          return { row, token: tok };
+        }
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
 function finalizePendingOpen(pendingOpen, endAbs, closeLineNumber, doc, dayBaseAbs, closingToken) {
   const duration = endAbs - pendingOpen.startAbs;
   if (duration < 0 || duration > 1440) {
@@ -1952,7 +1971,8 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     producedOpen = null;
   };
 
-  for (const hl of hourLines) {
+  for (let rowIdx = 0; rowIdx < hourLines.length; rowIdx++) {
+    const hl = hourLines[rowIdx];
     const lineBaseAbs = dayBaseAbs + hl.hour * 60;
     for (let tokIdx = 0; tokIdx < hl.tokens.length; tokIdx++) {
       const token = hl.tokens[tokIdx];
@@ -2115,6 +2135,45 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
               date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
               reason: "时间早于前序事项，存在时间重叠（已跳过，未改写前序锚点）",
             });
+            continue;
+          }
+          const immediateClose = findImmediateNamedCloseForBareStart(hourLines, rowIdx, tokIdx, dayBaseAbs, sAbs);
+          if (immediateClose) {
+            const openedGapAnchor = recordIntGapAnchor(sAbs, hl, token);
+            if (pendingInt) {
+              resolvePendingInt(sAbs);
+            }
+            closePendingOpenByNextStart(
+              sAbs,
+              hl.lineNumber,
+              "前一条跨小时事项未写结束时间，已被新事项覆盖"
+            );
+            pendingOpen = {
+              _gapAnchor: openedGapAnchor,
+              isBareStart: true,
+              bareToken: token,
+              bareLine: hl,
+              upPair: null,
+              downPair: null,
+              markedPlan: null,
+              date: doc.date,
+              dayIndex: doc.dayIndex,
+              lineNumber: hl.lineNumber,
+              hour: hl.hour,
+              title: "",
+              linkMarker: null,
+              inlineCategory: null,
+              planStartMin: null,
+              planEndMin: null,
+              linkedPlanStartAbs: null,
+              linkedPlanEndAbs: null,
+              startAbs: sAbs,
+              planStartAbs: null,
+              raw: parsed.raw,
+            };
+            markLastEndInterrupted();
+            recordTime(sAbs);
+            firstEventSeen = true;
             continue;
           }
           downPair = down.lookup(hl, tokIdx, token, { isBare: true });
@@ -2479,7 +2538,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         pendingOpen && isSleepTitle(pendingOpen.title) && isSleepTitle(parsed.title)
       );
       const closesNamedPending = Boolean(
-        pendingOpen && (bothSleep || (markerCompatible && pendingOpen.title === parsed.title))
+        pendingOpen && (pendingOpen.isBareStart || bothSleep || (markerCompatible && pendingOpen.title === parsed.title))
       );
       if (closesNamedPending) {
         const hasOpenPlanStart =
@@ -2489,9 +2548,21 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
           closingOnly: hasOpenPlanStart,
         });
         const linkedClosePlan = upPair || downPair || markedPlan;
+        const resolvedClosePlan = resolvePlanFields(parsed, linkedClosePlan, lineBaseAbs);
+        const barePlanOverrides = pendingOpen.isBareStart
+          ? {
+              ...(parsed.planStartMin != null && resolvedClosePlan.linkedPlanStartAbs == null
+                ? { linkedPlanStartAbs: lineBaseAbs + parsed.planStartMin }
+                : {}),
+              ...(parsed.planStartMin != null && parsed.planEndMin != null && resolvedClosePlan.linkedPlanEndAbs == null
+                ? { linkedPlanEndAbs: lineBaseAbs + parsed.planEndMin }
+                : {}),
+            }
+          : null;
         const closingWithLink = {
           ...parsed,
-          ...resolvePlanFields(parsed, linkedClosePlan, lineBaseAbs),
+          ...resolvedClosePlan,
+          ...barePlanOverrides,
         };
         const finalized = finalizePendingOpen(
           pendingOpen,
@@ -2512,6 +2583,17 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
           continue;
         }
         commitRefs(upPair, downPair, markedPlan);
+        if (pendingOpen.isBareStart && pendingOpen.bareToken) {
+          down.pairs.byBareToken.set(pendingOpen.bareToken, {
+            isBare: true,
+            bareLine: pendingOpen.bareLine,
+            bareToken: pendingOpen.bareToken,
+            refToken: pendingOpen.bareToken,
+            planLine: hl,
+            planToken: token,
+            title: finalized.event.title,
+          });
+        }
         pendingOpen = null;
         producedOpen = null;
         events.push(finalized.event);

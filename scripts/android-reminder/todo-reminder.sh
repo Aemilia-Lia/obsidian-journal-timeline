@@ -1042,13 +1042,14 @@ function finalize_pending_open_named(end_abs, end_hr, line_base_abs, p, pair,   
 
   open_base = floor_div60(actual_start_min[idx]) * 60
   if (cf["l_ps_abs"] != NONE) final_ps_abs = cf["l_ps_abs"]
-  else if (p["pstart_min"] != NONE) final_ps_abs = open_base + p["pstart_min"]
+  else if (p["pstart_min"] != NONE) final_ps_abs = (actual_is_bare[idx] ? line_base_abs : open_base) + p["pstart_min"]
   else if (actual_l_ps_abs[idx] != NONE) final_ps_abs = actual_l_ps_abs[idx]
   else if (actual_ps_min[idx] != NONE) final_ps_abs = open_base + actual_ps_min[idx]
   else final_ps_abs = NONE
 
   merged_pe_min = (cf["pe_min"] != NONE ? cf["pe_min"] : actual_pe_min[idx])
   if (cf["l_pe_abs"] != NONE) final_l_pe_abs = cf["l_pe_abs"]
+  else if (actual_is_bare[idx] && p["pstart_min"] != NONE && p["pend_min"] != NONE) final_l_pe_abs = line_base_abs + p["pend_min"]
   else if (p["pend_min"] != NONE) final_l_pe_abs = NONE
   else final_l_pe_abs = actual_l_pe_abs[idx]
   same_hr = (p["pend_min"] == NONE && actual_ps_min[idx] != NONE && actual_pe_min[idx] != NONE && actual_l_pe_abs[idx] == NONE)
@@ -1151,6 +1152,32 @@ function collect_row_plans(hr, rest, cur_row, day_offset,   n, i, tok, toks, p, 
     }
   }
 }
+function has_immediate_named_close(cur_row, cur_tok_idx, day_offset, s_abs,   r, rn, rt, st, t, tk, tp, em, eabs) {
+  for (r = cur_row; r <= row_cnt; r++) {
+    rn = split(row_rest[r], rt, /[ \t]+/)
+    st = (r == cur_row ? cur_tok_idx + 1 : 1)
+    for (t = st; t <= rn; t++) {
+      tk = rt[t]
+      if (tk == "") continue
+      if (!(tk ~ /^[0-9.]/ || tk ~ /^int/ || index(tk, "↑") > 0 || index(tk, "↓") > 0)) {
+        parse_inline_plan_suffix(tk, tp)
+        if (!tp["invalid"] && !tp["is_up"] && !tp["is_down"] && tp["title"] != "" && (tp["pstart_min"] != NONE || tp["pend_min"] != NONE)) {
+          continue
+        }
+      }
+      if (match(tk, /^\.[0-5][0-9].+$/) || match(tk, /^[0-5][0-9]\.[^0-9.].*$/)) {
+        em = (substr(tk, 1, 1) == "." ? int(substr(tk, 2, 2) + 0) : int(substr(tk, 1, 2) + 0))
+        parse_inline_plan_suffix(substr(tk, 4), tp)
+        if (!tp["invalid"] && tp["title"] != "") {
+          eabs = day_offset + row_hr[r] * 60 + em
+          if (eabs >= s_abs && eabs - s_abs <= 1440) return 1
+        }
+      }
+      return 0
+    }
+  }
+  return 0
+}
 function process_hour_row(hr, rest, cur_row, is_today, day_offset,   n, i, tok, toks, p, pair, mk_link, cf, line_base_abs, start_m, end_m, s_abs, e_abs, body, idx, hit_ok, mk_compat, closes_open, saved_p1, saved_p2, had_pint, resolved_title, l_ps_min, l_pe_min, l_ps_abs, l_pe_abs, ps_abs, pe_abs, open_ps_abs) {
   line_base_abs = day_offset + hr * 60
   n = split(rest, toks, /[ \t]+/)
@@ -1178,13 +1205,21 @@ function process_hour_row(hr, rest, cur_row, is_today, day_offset,   n, i, tok, 
       continue
     }
 
-    # Standalone bare start `mm` (pairs sequentially with same-hour/later unexecuted plan)
+    # Standalone bare start `mm` (pairs with immediate named `.mmTitle` first, else downward plan)
     if (match(tok, /^[0-5][0-9]$/)) {
       start_m = int(tok + 0)
       s_abs = line_base_abs + start_m
       if (has_last_end && s_abs < last_end_min) continue
       if (pending_open_idx > 0 && s_abs < actual_start_min[pending_open_idx]) continue
-      if (resolve_down_ref(hr, cur_row, i, "", pair)) {
+      if (has_immediate_named_close(cur_row, i, day_offset, s_abs)) {
+        if (pending_int_active) resolve_pending_int(s_abs, day_offset)
+        close_pending_open_by_next_start(s_abs, hr)
+        idx = add_actual_event(hr, hr, s_abs, NONE, "", "", 0, NONE, NONE, 0, 0, 0, 0, NONE, NONE, NONE, NONE)
+        if (idx > 0) {
+          actual_is_bare[idx] = 1
+          pending_open_idx = idx
+        }
+      } else if (resolve_down_ref(hr, cur_row, i, "", pair)) {
         if (pending_int_active) resolve_pending_int(s_abs, day_offset)
         close_pending_open_by_next_start(s_abs, hr)
         idx = add_actual_event(hr, hr, s_abs, NONE, pair["title"], "", 0, pair["ps_abs"], NONE, 0, pair["p1"], pair["p2"], 0, pair["ps_min"], pair["pe_min"], pair["ps_abs"], pair["pe_abs"])
@@ -1282,7 +1317,7 @@ function process_hour_row(hr, rest, cur_row, is_today, day_offset,   n, i, tok, 
       if (!hit_ok && p["title"] == "") continue
       resolved_title = (pair["hit"] ? pair["title"] : p["title"])
       mk_compat = (pending_open_idx > 0 && (actual_marker[pending_open_idx] == "" || p["marker"] == "" || actual_marker[pending_open_idx] == p["marker"]))
-      closes_open = (pending_open_idx > 0 && ((is_sleep_title(actual_title[pending_open_idx]) && is_sleep_title(resolved_title)) || (mk_compat && actual_title[pending_open_idx] == resolved_title)))
+      closes_open = (pending_open_idx > 0 && (actual_is_bare[pending_open_idx] || (is_sleep_title(actual_title[pending_open_idx]) && is_sleep_title(resolved_title)) || (mk_compat && actual_title[pending_open_idx] == resolved_title)))
       if (closes_open) {
         finalize_pending_open_named(e_abs, hr, line_base_abs, p, pair)
       } else {

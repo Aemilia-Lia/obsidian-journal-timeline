@@ -7267,6 +7267,88 @@ test("Search engine: date presets, scope switches (events/tasks/body), attribute
   assert.equal(badRegex.results.length, 0);
 });
 
+test("Bare start `mm` followed by named close `.mmTitle` pairs directly without stealing later plan (core, editor, reminder & Android parity)", async (t) => {
+  const doc = diary(
+    [
+      "- [ ] 蛋白粉1200 (T=5",
+      "- [ ] 喝药:午后1330 (T=5",
+    ],
+    [
+      "10 00.30整理",
+      "11 int编程  52厕所  59",
+      "12 .08蛋白粉00",
+      "13 喝药:午后30",
+    ]
+  );
+
+  // 1) Core parsing: zero warnings; 厕所 closes at 11:59; 蛋白粉 spans 11:59-12:08 with planStartAbs=12:00 (-1m); 13 喝药:午后30 untouched
+  const [day] = parseMultiDayLogs([{ date: TODAY, content: doc }]);
+  assert.equal(day.warnings.length, 0);
+  assert.deepEqual(
+    day.events.map((e) => [e.title, e.startLabel, e.endLabel, e.durationMin, e.planStartDelta]),
+    [
+      ["整理", "10:00", "10:30", 30, null],
+      ["编程", "10:30", "11:52", 82, null],
+      ["厕所", "11:52", "11:59", 7, null],
+      ["蛋白粉", "11:59", "12:08", 9, -1],
+    ]
+  );
+
+  // 2) Works identically when NO trailing plan exists at all
+  const [noPlanDay] = parseMultiDayLogs([
+    { date: TODAY, content: diary([], ["11 52厕所  59", "12 .08蛋白粉"]) },
+  ]);
+  assert.equal(noPlanDay.warnings.length, 0);
+  assert.deepEqual(
+    noPlanDay.events.map((e) => [e.title, e.startLabel, e.endLabel, e.durationMin]),
+    [
+      ["厕所", "11:52", "11:59", 7],
+      ["蛋白粉", "11:59", "12:08", 9],
+    ]
+  );
+
+  // 3) Todo reminders: 蛋白粉1200 is completed (skipped), while 喝药:午后1330 MUST remain active!
+  const rem = collectTodayTodoReminders(doc, TODAY);
+  assert.deepEqual(
+    rem.items.map((it) => [it.title, it.targetTime]),
+    [["喝药:午后", "13:30"]]
+  );
+
+  // 4) Plan sync does not touch 13 喝药:午后30; editor colors `11 59` as actual time
+  assert.equal(reconcilePlans(doc, TODAY, planSnapshot(doc, TODAY)).edits.length, 0);
+  const { plugin } = await mockJournal(t);
+  const decos = timelineDecorations(plugin, doc).map((r) => [r.decoration.class, doc.slice(r.from, r.to)]);
+  assert.ok(decos.some(([cls, txt]) => cls === "tj-time-actual" && txt === "59"));
+
+  // 5) Android todo-reminder.sh parity
+  const gitBashCandidates = [
+    "C:\\Program Files\\Git\\bin\\sh.exe",
+    "C:\\Program Files\\Git\\usr\\bin\\sh.exe",
+  ];
+  const shExe = gitBashCandidates.find((p) => fs.existsSync(p));
+  if (shExe) {
+    const tmpDir = makeProjectTempDir(t, "todo-android-bare-named-");
+    const vault = path.join(tmpDir, "TestVault");
+    const stateDir = path.join(tmpDir, "state");
+    const diaryDir = path.join(vault, "日记", "2026", "12");
+    fs.mkdirSync(diaryDir, { recursive: true });
+    fs.writeFileSync(path.join(diaryDir, `${TODAY}.md`), doc, "utf8");
+    const shScript = path.join(ROOT, "scripts", "android-reminder", "todo-reminder.sh").replace(/\\/g, "/");
+    const toPosix = (p) => p.replace(/\\/g, "/");
+    const dry1155 = JSON.parse(
+      execFileSync(
+        shExe,
+        [shScript, "step", "--vault", toPosix(vault), "--state-dir", toPosix(stateDir), "--now", `${TODAY} 11:55:00`, "--dry-run"],
+        { encoding: "utf8" }
+      ).trim()
+    );
+    // 蛋白粉1200 is skipped; next reminder is 喝药:午后 at 13:25 (90 min = 5400s)
+    assert.equal(dry1155.dueCount, 0);
+    assert.equal(dry1155.waitSec, 90 * 60);
+  }
+});
+
+
 
 
 
