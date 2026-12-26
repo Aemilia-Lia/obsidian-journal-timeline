@@ -43,7 +43,7 @@
 - **四类待办与延时自动打勾**：支持普通待办、每日习惯 `[每日]`、隔天周期 `[M/N]`、倒计时 `[N]` 以及月索引未来预定 `[MM-DD]`；带时间安排的待办自动同步至时间轴整点行右侧，时间轴闭合对应事项后经过 **60 秒延时确认**自动打勾并清理过期占位。
 - **全文与时间轴搜索**：支持按日期区间、范围（时间轴事项 / 今日待办 / 日记正文）、正则表达式、星期、状态、天气及标签多维筛选与汇总统计，点击命中项直达对应日记行。
 - **受保护目录护栏**：自动跳过 `自由笔记/`、`Notes/`、`可能箱/`（含任意嵌套子目录），绝不扫描、统计或自动修改人工笔记，仅放行主动触发的四位时间戳快捷键。
-- **可选双端系统提醒套件**：附带零常驻后台的 Windows 任务计划脚本与 Android MacroDroid 脚本，支持 `(T` / `(T=mm` 待办精确提醒与满一小时写日记提醒。
+- **可选双端系统提醒套件**：附带零常驻后台的 Windows 任务计划脚本、**开源原生 Android 提醒伴侣 App「日记播报（`JournalChime`）」**（纯离线、零联网/零录音/零无障碍权限，支持离线 TTS 语音/隐私模式/仅系统通知提示音/铃声），以及备选 MacroDroid 轻量脚本，支持 `(T` / `(T=mm` 待办精确提醒与满一小时写日记提醒。
 
 ---
 
@@ -244,7 +244,8 @@ tags:
 插件本体不依赖任何外部脚本即可独立使用。如果你希望在**关闭 Obsidian 后**依然按分钟收到待办 `(T` 提醒，或满 60 分钟未记录时收到写日记提醒，可按需启用仓库附带的纯离线脚本：
 
 - **Windows 端**：参见 [`scripts/windows-reminder/README.md`](scripts/windows-reminder/README.md)（基于 Windows 任务计划程序 + 系统原生通知，无黑框、零常驻进程）。
-- **Android 端**：参见 [`scripts/android-reminder/MACRODROID_SETUP.md`](scripts/android-reminder/MACRODROID_SETUP.md)（零 Root、零 Termux、零无障碍权限）。
+- **Android 端（推荐：原生伴侣 App `JournalChime`）**：参见 [`android-companion/README.md`](android-companion/README.md)（纯离线开源原生安卓 App，零联网、零录音、零无障碍权限；支持离线语音播报/隐私模式/仅系统通知提示音/导入音频或系统铃声，以及文件写入 2 秒防抖实时重排；可直接从 [Releases](https://github.com/Aemilia-Lia/obsidian-journal-timeline/releases) 下载 `JournalChime-v1.0.0-debug.apk` 安装）。
+- **Android 端（备选：MacroDroid 脚本）**：参见 [`scripts/android-reminder/MACRODROID_SETUP.md`](scripts/android-reminder/MACRODROID_SETUP.md)（零 Root、零 Termux、零无障碍权限）。
 
 ---
 

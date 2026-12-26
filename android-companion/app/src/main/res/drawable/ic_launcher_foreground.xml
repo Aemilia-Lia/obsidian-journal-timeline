@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer soft sound waves -->
+    <path
+        android:pathData="M30,36 A26,26 0 0,0 30,72"
+        android:strokeColor="#80FFFFFF"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M78,36 A26,26 0 0,1 78,72"
+        android:strokeColor="#80FFFFFF"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <!-- Clock face ring -->
+    <path
+        android:pathData="M54,32 A22,22 0 1,1 53.99,32 Z"
+        android:fillColor="#FFFFFF" />
+    <!-- Clock hands (10:10 aesthetic) -->
+    <path
+        android:pathData="M54,54 L54,41"
+        android:strokeColor="#1E3A5F"
+        android:strokeWidth="3.8"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M54,54 L64,59"
+        android:strokeColor="#0F766E"
+        android:strokeWidth="3.8"
+        android:strokeLineCap="round" />
+    <!-- Center pin -->
+    <path
+        android:pathData="M54,51 A3,3 0 1,1 53.99,51 Z"
+        android:fillColor="#1E3A5F" />
+</vector>
