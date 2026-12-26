@@ -239,6 +239,14 @@ function buildBundle() {
   const targets = [
     { dir: distDir, root: ROOT, label: "dist" },
   ];
+  const demoVaultRoot = path.join(ROOT, "demo-vault");
+  if (fs.existsSync(demoVaultRoot) && fs.lstatSync(demoVaultRoot).isDirectory()) {
+    const demoPluginDir = assertSafeRealPath(
+      path.join(demoVaultRoot, ".obsidian", "plugins", "obsidian-journal-timeline"),
+      ROOT
+    );
+    targets.push({ dir: demoPluginDir, root: ROOT, label: "demo-vault" });
+  }
   const customVaultEnv = String(process.env.OBSIDIAN_VAULT_PATH || "").trim();
   if (customVaultEnv) {
     const customVaultRoot = path.resolve(customVaultEnv);

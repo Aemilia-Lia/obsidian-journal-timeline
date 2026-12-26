@@ -1,0 +1,91 @@
+{
+  "main": {
+    "id": "demo-main-split",
+    "type": "split",
+    "children": [
+      {
+        "id": "demo-main-tabs",
+        "type": "tabs",
+        "currentTab": 0,
+        "children": [
+          {
+            "id": "demo-leaf-guide",
+            "type": "leaf",
+            "state": {
+              "type": "markdown",
+              "state": {
+                "file": "00-从这里开始（交互式使用指南）.md",
+                "mode": "source",
+                "source": false
+              }
+            }
+          },
+          {
+            "id": "demo-leaf-day1",
+            "type": "leaf",
+            "state": {
+              "type": "markdown",
+              "state": {
+                "file": "日记/2026/12/2026-12-07.md",
+                "mode": "source",
+                "source": false
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "vertical"
+  },
+  "left": {
+    "id": "demo-left-split",
+    "type": "split",
+    "children": [
+      {
+        "id": "demo-left-tabs",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "demo-leaf-files",
+            "type": "leaf",
+            "state": {
+              "type": "file-explorer",
+              "state": {}
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "horizontal",
+    "width": 260
+  },
+  "right": {
+    "id": "demo-right-split",
+    "type": "split",
+    "children": [
+      {
+        "id": "demo-right-tabs",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "demo-leaf-stats",
+            "type": "leaf",
+            "state": {
+              "type": "obsidian-journal-timeline-view",
+              "state": {}
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "horizontal",
+    "width": 420
+  },
+  "active": "demo-leaf-guide",
+  "lastOpenFiles": [
+    "00-从这里开始（交互式使用指南）.md",
+    "日记/2026/12/2026-12-07.md",
+    "日记/2026/12/2026-12-11.md",
+    "日记/2026/12/2026-12-13.md"
+  ]
+}
