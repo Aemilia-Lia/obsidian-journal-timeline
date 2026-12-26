@@ -1,0 +1,10 @@
+{
+  "id": "obsidian-journal-timeline",
+  "name": "日记时间轴与柳比歇夫统计",
+  "version": "0.2.0",
+  "minAppVersion": "1.5.0",
+  "description": "纯文本日记时间轴与柳比歇夫时间统计插件，支持伴随事项、每日待办延时自动打勾、月索引、周追踪、搜索与双端零常驻提醒。",
+  "author": "Aemilia-Lia",
+  "authorUrl": "https://github.com/Aemilia-Lia",
+  "isDesktopOnly": false
+}

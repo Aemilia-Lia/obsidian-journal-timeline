@@ -1,0 +1,817 @@
+"use strict";
+
+const { formatDuration, formatHHmm, dateKeyToDayIndex, extractMainTitle } = require("./parser.js");
+
+const DEFAULT_CATEGORIES = [
+  {
+    id: "core",
+    name: "工作学习",
+    color: "#3B82B8",
+    keywords: [],
+  },
+  {
+    id: "life",
+    name: "生活起居",
+    color: "#86BC60",
+    keywords: [],
+  },
+  {
+    id: "sleep",
+    name: "睡眠",
+    color: "#5C6B9E",
+    keywords: [],
+  },
+  {
+    id: "browse",
+    name: "休闲娱乐",
+    color: "#C4639A",
+    keywords: [],
+  },
+  {
+    id: "chores",
+    name: "日常杂务",
+    color: "#786E65",
+    keywords: [],
+  },
+];
+
+const LEGACY_PLAY_KEYWORDS = new Set(["游戏机", "玩游戏机", "游戏"]);
+const LEGACY_DIET_KEYWORDS = new Set([
+  "吃早餐",
+  "早饭",
+  "午饭",
+  "晚饭",
+  "吃饭",
+  "做饭",
+  "加餐",
+  "咖啡",
+  "泡茶",
+  "吃",
+  "蛋白粉",
+  "喝茶",
+  "奶茶",
+  "点心",
+  "零食",
+  "早餐",
+  "午餐",
+  "晚餐",
+  "夜宵",
+  "喝水",
+]);
+
+function migrateLegacyCategories(categories) {
+  if (!Array.isArray(categories) || categories.length === 0) return [];
+  const hasPlay = categories.some(
+    (c) => c.id === "play" || c.name === "专注娱乐" || c.name === "工作学习"
+  );
+  const hasDiet = categories.some(
+    (c) => c.id === "diet" || c.name === "饮食吃喝" || c.name === "生活起居"
+  );
+  const result = [];
+  for (const cat of categories) {
+    const keywords = Array.isArray(cat.keywords) ? [...cat.keywords] : [];
+    if (!hasPlay && cat.id === "core" && cat.name === "专注投入") {
+      const workKeywords = [];
+      const playKeywords = [];
+      for (const kw of keywords) {
+        if (LEGACY_PLAY_KEYWORDS.has(kw)) {
+          playKeywords.push(kw);
+        } else {
+          workKeywords.push(kw);
+        }
+      }
+      result.push({
+        ...cat,
+        name: "工作学习",
+        color: cat.color || "#3B82B8",
+        keywords: workKeywords,
+      });
+      result.push({
+        id: "play",
+        name: "专注娱乐",
+        color: "#C4639A",
+        keywords: playKeywords,
+      });
+      continue;
+    }
+    if (!hasDiet && cat.id === "life" && cat.name === "饮食起居") {
+      const dietKeywords = [];
+      const lifeKeywords = [];
+      for (const kw of keywords) {
+        if (LEGACY_DIET_KEYWORDS.has(kw)) {
+          dietKeywords.push(kw);
+        } else {
+          lifeKeywords.push(kw);
+        }
+      }
+      result.push({
+        id: "diet",
+        name: "饮食吃喝",
+        color: "#C8A03C",
+        keywords: dietKeywords,
+      });
+      result.push({
+        ...cat,
+        name: "生活起居",
+        color: cat.color || "#86BC60",
+        keywords: lifeKeywords,
+      });
+      continue;
+    }
+    result.push({ ...cat, keywords });
+  }
+  return result;
+}
+
+const UNCLASSIFIED_META = {
+  id: "unclassified",
+  name: "待归类",
+  color: "#CBD5E1",
+};
+
+/**
+ * Single source of truth for event classification (used by both stats & CM6 bold decoration).
+ * Policy: one-click classification permanently adds the title into the category dictionary.
+ */
+function classifyEventTitle(title, inlineCategory, categories, isSleepInBed) {
+  const cats = Array.isArray(categories) && categories.length ? categories : DEFAULT_CATEGORIES;
+  const cleanTitle = extractMainTitle(title);
+
+  // 1. Explicit inline tag `#分类`
+  if (inlineCategory) {
+    const byName = cats.find(
+      (c) => c.name === inlineCategory || c.id === inlineCategory
+    );
+    if (byName) return { ...byName, classified: true, source: "inline" };
+  }
+
+  // 2. Fixed dictionary exact match (no substring matching so compound titles like `起床喝药` stay unclassified)
+  for (const c of cats) {
+    if ((c.keywords || []).some((kw) => kw === cleanTitle)) {
+      return { ...c, classified: true, source: "dictionary" };
+    }
+  }
+
+  // 3. Nocturnal in-bed sleep fallback
+  if (isSleepInBed) {
+    const sleepCat = cats.find((c) => c.id === "sleep");
+    if (sleepCat) return { ...sleepCat, classified: true, source: "sleep-rule" };
+  }
+
+  return { ...UNCLASSIFIED_META, classified: false, source: "unclassified" };
+}
+
+function findExactKeywordCategoryId(categories, title) {
+  const cleanTitle = String(title || "").trim();
+  if (!cleanTitle) return null;
+  for (const c of categories || DEFAULT_CATEGORIES) {
+    if ((c.keywords || []).some((kw) => kw === cleanTitle)) {
+      return c.id;
+    }
+  }
+  return null;
+}
+
+function addKeywordPermanently(categories, categoryId, title) {
+  const cleanTitle = String(title || "").trim();
+  if (!cleanTitle) return categories;
+  return (categories || DEFAULT_CATEGORIES).map((c) => {
+    const filtered = (c.keywords || []).filter((kw) => kw !== cleanTitle);
+    if (c.id === categoryId) {
+      return { ...c, keywords: [...filtered, cleanTitle] };
+    }
+    return { ...c, keywords: filtered };
+  });
+}
+
+function removeKeywordPermanently(categories, title) {
+  const cleanTitle = String(title || "").trim();
+  if (!cleanTitle) return categories;
+  return (categories || DEFAULT_CATEGORIES).map((c) => ({
+    ...c,
+    keywords: (c.keywords || []).filter((kw) => kw !== cleanTitle),
+  }));
+}
+
+function enrichEventWithCategory(ev, categories) {
+  const cat = classifyEventTitle(
+    ev.title,
+    ev.inlineCategory,
+    categories,
+    ev.isSleepInBed
+  );
+  return {
+    ...ev,
+    categoryId: cat.id,
+    categoryName: cat.name,
+    categoryColor: cat.color,
+    classified: cat.classified,
+    categorySource: cat.source,
+  };
+}
+
+function enrichDaysWithCategories(days, categories) {
+  return (days || []).map((day) => {
+    const enrichedEvents = (day.events || []).map((ev) =>
+      enrichEventWithCategory(ev, categories)
+    );
+    const enriched = {
+      ...day,
+      events: enrichedEvents,
+    };
+    if (Array.isArray(day.dayBarSegments)) {
+      enriched.dayBarSegments = day.dayBarSegments.map((seg) =>
+        enrichEventWithCategory(seg, categories)
+      );
+    }
+    return enriched;
+  });
+}
+
+function aggregateRange(enrichedDays, categories) {
+  const cats = Array.isArray(categories) && categories.length ? categories : DEFAULT_CATEGORIES;
+  const catMap = new Map();
+  for (const c of cats) {
+    catMap.set(c.id, {
+      id: c.id,
+      name: c.name,
+      color: c.color,
+      minutes: 0,
+      count: 0,
+    });
+  }
+  catMap.set(UNCLASSIFIED_META.id, {
+    ...UNCLASSIFIED_META,
+    minutes: 0,
+    count: 0,
+  });
+
+  // A10: group topEvents by (mainTitle, categoryId) so sub-items roll up under their main item while explicit #tags never merge silently
+  const byEventCat = new Map();
+  // Deduplicate unclassified titles so one-click permanently classifies all instances of that title
+  const unclassifiedByTitle = new Map();
+  const planDeviations = [];
+  const dailySeries = [];
+
+  let totalMinutes = 0;
+  let activeMinutes = 0;
+  let wearableSum = 0;
+  let wearableCount = 0;
+  let inBedSum = 0;
+  let inBedCount = 0;
+
+  for (const day of enrichedDays) {
+    const dayCatMins = {};
+    let dayTotal = 0;
+    for (const ev of day.events) {
+      const effectiveMin = ev.effectiveDurationMin ?? ev.durationMin;
+      const bucket = catMap.get(ev.categoryId) || catMap.get(UNCLASSIFIED_META.id);
+      bucket.minutes += effectiveMin;
+      if (effectiveMin > 0 || !ev.isCompanion) {
+        bucket.count += 1;
+      }
+
+      if (effectiveMin > 0) {
+        dayCatMins[bucket.id] = (dayCatMins[bucket.id] || 0) + effectiveMin;
+        dayTotal += effectiveMin;
+        totalMinutes += effectiveMin;
+        if (bucket.id !== "sleep") {
+          activeMinutes += effectiveMin;
+        }
+      }
+
+      const mainTitle = extractMainTitle(ev.title);
+      const evKey = mainTitle + "::" + ev.categoryId;
+      const prevEv = byEventCat.get(evKey) || {
+        title: mainTitle,
+        categoryId: ev.categoryId,
+        categoryName: ev.categoryName,
+        categoryColor: ev.categoryColor,
+        minutes: 0,
+        count: 0,
+      };
+      prevEv.minutes += ev.durationMin;
+      prevEv.count += 1;
+      byEventCat.set(evKey, prevEv);
+
+      if (!ev.classified) {
+        const curU = unclassifiedByTitle.get(mainTitle) || {
+          title: mainTitle,
+          totalMinutes: 0,
+          count: 0,
+          latestDate: day.date,
+        };
+        curU.totalMinutes += ev.durationMin;
+        curU.count += 1;
+        curU.latestDate = day.date;
+        unclassifiedByTitle.set(mainTitle, curU);
+      }
+
+      if (ev.planStartDelta != null || ev.planEndDelta != null) {
+        planDeviations.push({
+          date: day.date,
+          title: ev.title,
+          startLabel: ev.startLabel,
+          endLabel: ev.endLabel,
+          planStartDelta: ev.planStartDelta,
+          planEndDelta: ev.planEndDelta,
+        });
+      }
+    }
+
+    if (day.wearableSleepMin != null) {
+      wearableSum += day.wearableSleepMin;
+      wearableCount += 1;
+    }
+    if (day.inBedSleepMin != null) {
+      inBedSum += day.inBedSleepMin;
+      inBedCount += 1;
+    }
+
+    dailySeries.push({
+      date: day.date,
+      weekday: day.weekday,
+      totalMinutes: dayTotal,
+      byCategory: dayCatMins,
+      nightSleepMin: day.nightSleepMin ?? null,
+      napSleepMin: day.napSleepMin ?? null,
+      wearableSleepMin: day.wearableSleepMin,
+      inBedSleepMin: day.inBedSleepMin,
+      sleepDiffMin: day.sleepDiffMin,
+    });
+  }
+
+  const categorySummary = Array.from(catMap.values())
+    .filter((c) => c.minutes > 0 || c.count > 0)
+    .sort((a, b) => b.minutes - a.minutes)
+    .map((c) => ({
+      ...c,
+      percent: totalMinutes > 0 ? Math.round((c.minutes / totalMinutes) * 1000) / 10 : 0,
+    }));
+
+  const allEvents = Array.from(byEventCat.values())
+    .sort((a, b) => b.minutes - a.minutes);
+  const topEvents = allEvents.slice(0, 15);
+
+  const unclassifiedItems = Array.from(unclassifiedByTitle.values()).sort(
+    (a, b) => b.totalMinutes - a.totalMinutes
+  );
+
+  return {
+    dayCount: enrichedDays.length,
+    totalMinutes,
+    activeMinutes,
+    categorySummary,
+    allEvents,
+    topEvents,
+    unclassifiedItems,
+    planDeviations,
+    dailySeries,
+    sleepSummary: {
+      avgWearableMin: wearableCount > 0 ? Math.round(wearableSum / wearableCount) : null,
+      avgInBedMin: inBedCount > 0 ? Math.round(inBedSum / inBedCount) : null,
+      wearableCount,
+      inBedCount,
+    },
+  };
+}
+
+const WEEKDAY_MON_FIRST = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+function escapeMdCell(value) {
+  return String(value ?? "").replace(/\r?\n/g, " ").replace(/\|/g, "\\|").trim();
+}
+
+function getWeekBounds(dateStr) {
+  const idx = dateKeyToDayIndex(dateStr);
+  if (idx == null) return null;
+  const dt = new Date(idx * 86400000);
+  const dow = dt.getUTCDay(); // 0=Sun..6=Sat
+  const offsetToMon = dow === 0 ? -6 : 1 - dow;
+  const formatByIdx = (dayIdx) => {
+    const d = new Date(dayIdx * 86400000);
+    return (
+      `${d.getUTCFullYear()}-` +
+      `${String(d.getUTCMonth() + 1).padStart(2, "0")}-` +
+      `${String(d.getUTCDate()).padStart(2, "0")}`
+    );
+  };
+  const startIdx = idx + offsetToMon;
+  return {
+    start: formatByIdx(startIdx),
+    end: formatByIdx(startIdx + 6),
+    dates: Array.from({ length: 7 }, (_, i) => formatByIdx(startIdx + i)),
+  };
+}
+
+function buildWeeklySleepMarkdown(tracking) {
+  const lines = ["| 日期 | 入睡 | 醒来 | 实睡 | 在床 | 差值 |", "| --- | --- | --- | --- | --- | --- |"];
+  const clock = (value) => value == null ? "--" : formatHHmm(value);
+  const append = (label, day) => lines.push("| " + [
+    label, clock(day.bedTimeMin), clock(day.wakeTimeMin),
+    formatDuration(day.wearableSleepMin), formatDuration(day.inBedSleepMin), formatDuration(day.sleepDiffMin),
+  ].join(" | ") + " |");
+  for (const day of tracking.days) append(day.date, day);
+  append("日均", tracking.means);
+  return lines.join("\n");
+}
+
+function buildWeeklyTrackingMarkdown(tracking, bounds) {
+  const startDate = bounds?.start || tracking.days?.[0]?.date || "";
+  const lines = [
+    "---",
+    `date: '${startDate}'`,
+    "tags:",
+    "- 周追踪",
+    "---",
+    "",
+    "## 每周任务打卡",
+    "",
+    `| 任务 | 周期 | ${WEEKDAY_MON_FIRST.join(" | ")} | 完成率 |`,
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+  ];
+  if (!tracking.rows.length) {
+    lines.push("| 本周暂无周期待办 | -- | -- | -- | -- | -- | -- | -- | -- | -- |");
+  } else {
+    for (const task of tracking.rows) {
+      const cells = task.cells.map(({ state, done, total }) => {
+        const mark = state === "done" ? "✓" : state === "missed" ? "✗" : state === "today" ? "○" : "·";
+        return total > 1 ? `${mark} (${done}/${total})` : mark;
+      });
+      lines.push(
+        "| " +
+          [escapeMdCell(task.title), escapeMdCell(task.label || "--"), ...cells, `${task.rate}%`].join(" | ") +
+          " |"
+      );
+    }
+  }
+
+  lines.push("", "## 周睡眠", "", buildWeeklySleepMarkdown(tracking));
+
+  lines.push(
+    "",
+    "## 周精神状态与日记字数",
+    "",
+    "| 日期 | 字数 | 状态 |",
+    "| --- | --- | --- |"
+  );
+  tracking.days.forEach((day, index) => {
+    const label = `${day.date} ${WEEKDAY_MON_FIRST[index] || ""}`.trim();
+    const words = day.bodyWordCount == null ? "--" : String(day.bodyWordCount);
+    const mood = day.mood ? escapeMdCell(day.mood) : "--";
+    lines.push(`| ${label} | ${words} | ${mood} |`);
+  });
+  const avgWords = tracking.means.bodyWordCount == null ? "--" : String(tracking.means.bodyWordCount);
+  const avgMoods = tracking.means.moods.length ? tracking.means.moods.map(escapeMdCell).join(" / ") : "--";
+  lines.push(`| 日均 / 高频 | ${avgWords} | ${avgMoods} |`, "");
+  return lines.join("\n");
+}
+
+function buildMonthIndexMarkdown({ month, monthDays, categories, todayStr }) {
+  const totalDays = daysInMonth(month);
+  const startDate = `${month}-01`;
+  const endDate = `${month}-${String(totalDays).padStart(2, "0")}`;
+  const elapsedDays = countElapsedNaturalDays(startDate, endDate, todayStr);
+  const coverageDays = todayStr
+    ? (monthDays || []).filter((day) => day.date <= todayStr)
+    : (monthDays || []);
+  const coverage = buildCoverageDonut(coverageDays, elapsedDays);
+  const agg = aggregateRange(monthDays || [], categories);
+  const tracking = buildMonthTracking(month, monthDays || []);
+
+  const lines = [
+    "---",
+    `date: '${startDate}'`,
+    "tags:",
+    "- 月索引",
+    "---",
+    "",
+  ];
+  for (let d = 1; d <= totalDays; d++) {
+    lines.push(`${String(d).padStart(2, "0")} `);
+  }
+  lines.push(
+    "",
+    "---",
+    "",
+    `## ${month} 月度统计`,
+    "",
+    `- 统计口径：${coverage.capacityDays} 天（${formatDuration(coverage.capacityMinutes)}） · 已有日记 ${(monthDays || []).length} / ${totalDays} 天 · 本月已记 ${formatDuration(coverage.recordedMinutes)}`,
+    "",
+    "### 本月分类耗时",
+    "",
+    "| 分类 | 时长 | 占比 |",
+    "| --- | --- | --- |"
+  );
+  if (!coverage.categorySummary.length) {
+    lines.push("| 暂无数据 | -- | -- |");
+  } else {
+    for (const c of coverage.categorySummary) {
+      lines.push(`| ${escapeMdCell(c.name)} | ${formatDuration(c.minutes)} | ${c.percent}% |`);
+    }
+  }
+
+  lines.push(
+    "",
+    "### 本月事项耗时排行",
+    "",
+    "| 事项 | 分类 | 时长 | 次数 |",
+    "| --- | --- | --- | --- |"
+  );
+  if (!agg.topEvents.length) {
+    lines.push("| 暂无记录 | -- | -- | -- |");
+  } else {
+    for (const ev of agg.topEvents) {
+      lines.push(
+        `| ${escapeMdCell(ev.title)} | ${escapeMdCell(ev.categoryName)} | ${formatDuration(ev.minutes)} | ${ev.count}次 |`
+      );
+    }
+  }
+
+  lines.push(
+    "",
+    "### 月睡眠（3日汇总）",
+    "",
+    "| 日期 | 实睡 | 在床 | 差值 |",
+    "| --- | --- | --- | --- |"
+  );
+  for (const g of tracking.groups) {
+    lines.push(
+      `| ${g.label} | ${formatDuration(g.wearableSleepMin)} | ${formatDuration(g.inBedSleepMin)} | ${formatDuration(g.sleepDiffMin)} |`
+    );
+  }
+  lines.push(
+    `| 月总计 | ${formatDuration(tracking.totals.wearableSleepMin)} | ${formatDuration(tracking.totals.inBedSleepMin)} | ${formatDuration(tracking.totals.sleepDiffMin)} |`,
+    `| 日均 | ${formatDuration(tracking.means.wearableSleepMin)} | ${formatDuration(tracking.means.inBedSleepMin)} | ${formatDuration(tracking.means.sleepDiffMin)} |`
+  );
+
+  lines.push(
+    "",
+    "### 月精神状态与日记字数（3日汇总）",
+    "",
+    "| 日期 | 字数 | 状态 |",
+    "| --- | --- | --- |"
+  );
+  for (const g of tracking.groups) {
+    const words = g.bodyWordCount == null ? "--" : String(g.bodyWordCount);
+    const moods = g.moods.length
+      ? g.dailyMoods.map((item) => (item.mood ? escapeMdCell(item.mood) : "--")).join(" ")
+      : "--";
+    lines.push(`| ${g.label} | ${words} | ${moods} |`);
+  }
+  lines.push(
+    `| 月总计 | ${tracking.totals.bodyWordCount == null ? "--" : String(tracking.totals.bodyWordCount)} | -- |`,
+    `| 日均 / 高频 | ${tracking.means.bodyWordCount == null ? "--" : String(tracking.means.bodyWordCount)} | ${tracking.means.moods.length ? tracking.means.moods.map(escapeMdCell).join(" / ") : "--"} |`,
+    ""
+  );
+  return lines.join("\n");
+}
+
+const MOOD_COLORS = Object.freeze({
+  平稳: "sage",
+  疲乏: "sand",
+  困倦: "lavender",
+  抑郁: "slate",
+  亢奋: "apricot",
+  波动: "mauve",
+  躁狂: "rose",
+  和谐: "teal",
+  愉悦: "mint",
+  激情: "peach",
+});
+
+function average(values) {
+  const known = values.filter((value) => Number.isFinite(value));
+  return known.length ? Math.round(known.reduce((sum, value) => sum + value, 0) / known.length) : null;
+}
+
+function averageClock(values, boundary) {
+  const mean = average(values.map((value) =>
+    value == null ? null : value < boundary ? value + 1440 : value
+  ));
+  return mean == null ? null : mean % 1440;
+}
+
+function buildWeekTracking(week, today) {
+  const taskRows = new Map();
+  const moods = new Map();
+  week.forEach((day, index) => {
+    for (const task of day.tasks || []) {
+      if (!task.name || (task.kind !== "daily" && task.kind !== "interval")) continue;
+      if (task.kind === "interval" && task.inactive && task.status !== "x") continue;
+      const key = JSON.stringify([task.kind, task.name, task.period]);
+      if (!taskRows.has(key)) {
+        taskRows.set(key, {
+          title: task.title,
+          label: task.kind === "interval" ? `每${task.period}天` : task.tag,
+          days: Array.from({ length: 7 }, () => ({ total: 0, done: 0 })),
+        });
+      }
+      const cell = taskRows.get(key).days[index];
+      cell.total++;
+      if (task.status === "x") cell.done++;
+      if (task.status === " ") cell.open = true;
+    }
+    if (day.mood) moods.set(day.mood, (moods.get(day.mood) ?? 0) + 1);
+  });
+
+  const rows = [...taskRows.values()].map((task) => {
+    const cells = task.days.map(({ total, done, open }, index) => {
+      if (!total) return { state: "none", done, total };
+      if (done === total) return { state: "done", done, total };
+      return { state: week[index].date >= today && open ? "today" : "missed", done, total };
+    });
+    const scheduled = cells.filter((cell) => cell.total).length;
+    const completed = cells.filter((cell) => cell.state === "done").length;
+    return { ...task, cells, rate: Math.round(completed * 100 / scheduled) };
+  });
+  const frequency = Math.max(0, ...moods.values());
+  return {
+    rows,
+    days: week,
+    means: {
+      bedTimeMin: averageClock(week.map((day) => day.bedTimeMin), 12 * 60),
+      wakeTimeMin: averageClock(week.map((day) => day.wakeTimeMin), 18 * 60),
+      wearableSleepMin: average(week.map((day) => day.wearableSleepMin)),
+      inBedSleepMin: average(week.map((day) => day.inBedSleepMin)),
+      sleepDiffMin: average(week.map((day) => day.sleepDiffMin)),
+      bodyWordCount: average(week.map((day) => day.bodyWordCount)),
+      moods: [...moods].filter(([, count]) => count === frequency).map(([mood]) => mood),
+    },
+  };
+}
+
+function sumKnown(values) {
+  const known = values.filter((value) => Number.isFinite(value));
+  return known.length ? known.reduce((sum, value) => sum + value, 0) : null;
+}
+
+function daysInMonth(monthPrefix) {
+  const m = /^(\d{4})-(\d{2})$/.exec(String(monthPrefix || "").trim());
+  if (!m) return 0;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  if (month < 1 || month > 12) return 0;
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+function countElapsedNaturalDays(startDate, endDate, todayStr) {
+  const startIdx = dateKeyToDayIndex(startDate);
+  const endIdx = dateKeyToDayIndex(endDate);
+  if (startIdx == null || endIdx == null || endIdx < startIdx) return 0;
+  const todayIdx = todayStr ? dateKeyToDayIndex(todayStr) : null;
+  if (todayIdx != null && todayIdx < startIdx) return 0;
+  const effectiveEnd = todayIdx != null ? Math.min(endIdx, todayIdx) : endIdx;
+  return Math.max(0, effectiveEnd - startIdx + 1);
+}
+
+function buildMonthTracking(monthPrefix, monthDays) {
+  const totalDays = daysInMonth(monthPrefix);
+  const mm = String(monthPrefix || "").slice(5, 7);
+  const dayByDate = new Map((monthDays || []).map((day) => [day.date, day]));
+  const fullDays = [];
+  const moods = new Map();
+
+  for (let d = 1; d <= totalDays; d++) {
+    const dd = String(d).padStart(2, "0");
+    const date = `${monthPrefix}-${dd}`;
+    const existing = dayByDate.get(date);
+    const day = existing || {
+      date,
+      weekday: "",
+      events: [],
+      warnings: [],
+      mood: "",
+      bodyWordCount: null,
+      nightSleepMin: null,
+      napSleepMin: null,
+      wearableSleepMin: null,
+      inBedSleepMin: null,
+      sleepDiffMin: null,
+      bedTimeMin: null,
+      wakeTimeMin: null,
+      hasTimeline: false,
+    };
+    fullDays.push(day);
+    if (day.mood) moods.set(day.mood, (moods.get(day.mood) ?? 0) + 1);
+  }
+
+  const groups = [];
+  for (let startDay = 1; startDay <= totalDays; startDay += 3) {
+    const endDay = Math.min(totalDays, startDay + 2);
+    const slice = fullDays.slice(startDay - 1, endDay);
+    const dd1 = String(startDay).padStart(2, "0");
+    const dd2 = String(endDay).padStart(2, "0");
+    const label = startDay === endDay ? `${mm}-${dd1}` : `${mm}-${dd1}~${dd2}`;
+    groups.push({
+      label,
+      startDate: `${monthPrefix}-${dd1}`,
+      endDate: `${monthPrefix}-${dd2}`,
+      dayCount: slice.length,
+      days: slice,
+      wearableSleepMin: sumKnown(slice.map((day) => day.wearableSleepMin)),
+      inBedSleepMin: sumKnown(slice.map((day) => day.inBedSleepMin)),
+      sleepDiffMin: sumKnown(slice.map((day) => day.sleepDiffMin)),
+      nightSleepMin: sumKnown(slice.map((day) => day.nightSleepMin)),
+      napSleepMin: sumKnown(slice.map((day) => day.napSleepMin)),
+      bodyWordCount: sumKnown(slice.map((day) => day.bodyWordCount)),
+      moods: slice.map((day) => String(day.mood || "").trim()).filter(Boolean),
+      dailyMoods: slice.map((day) => ({ date: day.date, mood: String(day.mood || "").trim() })),
+    });
+  }
+
+  const frequency = Math.max(0, ...moods.values());
+  return {
+    month: monthPrefix,
+    daysInMonth: totalDays,
+    days: fullDays,
+    groups,
+    totals: {
+      recordedDays: (monthDays || []).length,
+      wearableSleepMin: sumKnown(fullDays.map((day) => day.wearableSleepMin)),
+      inBedSleepMin: sumKnown(fullDays.map((day) => day.inBedSleepMin)),
+      sleepDiffMin: sumKnown(fullDays.map((day) => day.sleepDiffMin)),
+      nightSleepMin: sumKnown(fullDays.map((day) => day.nightSleepMin)),
+      napSleepMin: sumKnown(fullDays.map((day) => day.napSleepMin)),
+      bodyWordCount: sumKnown(fullDays.map((day) => day.bodyWordCount)),
+    },
+    means: {
+      wearableSleepMin: average(fullDays.map((day) => day.wearableSleepMin)),
+      inBedSleepMin: average(fullDays.map((day) => day.inBedSleepMin)),
+      sleepDiffMin: average(fullDays.map((day) => day.sleepDiffMin)),
+      nightSleepMin: average(fullDays.map((day) => day.nightSleepMin)),
+      napSleepMin: average(fullDays.map((day) => day.napSleepMin)),
+      bodyWordCount: average(fullDays.map((day) => day.bodyWordCount)),
+      moods: [...moods].filter(([, count]) => count === frequency).map(([mood]) => mood),
+    },
+  };
+}
+
+function buildCoverageDonut(days, totalDays = null) {
+  const categories = new Map();
+  const recordedDates = new Set();
+  let recordedMinutes = 0;
+  for (const day of days) {
+    if (recordedDates.has(day.date)) continue;
+    recordedDates.add(day.date);
+    const segments = [...(day.dayBarSegments ?? day.events ?? [])]
+      .sort((a, b) => a.startMinOfDay - b.startMinOfDay);
+    let recordedUntil = 0;
+    for (const segment of segments) {
+      const start = Math.max(recordedUntil, segment.startMinOfDay);
+      const end = Math.min(1440, segment.endMinOfDay);
+      if (!(end > start)) continue;
+      recordedUntil = end;
+      const bucket = categories.get(segment.categoryId) ?? {
+        id: segment.categoryId,
+        name: segment.categoryName,
+        color: segment.categoryColor,
+        minutes: 0,
+      };
+      bucket.minutes += end - start;
+      recordedMinutes += end - start;
+      categories.set(bucket.id, bucket);
+    }
+  }
+  const capacityDays = totalDays == null
+    ? recordedDates.size
+    : Math.max(0, Math.floor(Number(totalDays) || 0));
+  const capacity = capacityDays * 1440;
+  const slices = [...categories.values()].sort((a, b) => b.minutes - a.minutes);
+  if (capacity > recordedMinutes) {
+    slices.push({ id: "unrecorded", name: "未记录", color: "#A4A5A9", minutes: capacity - recordedMinutes });
+  }
+  return {
+    recordedMinutes,
+    capacityMinutes: capacity,
+    capacityDays,
+    categorySummary: capacity > 0
+      ? slices.map((slice) => ({
+          ...slice,
+          percent: Math.round(slice.minutes / capacity * 1000) / 10,
+        }))
+      : [],
+  };
+}
+
+module.exports = {
+  DEFAULT_CATEGORIES,
+  UNCLASSIFIED_META,
+  migrateLegacyCategories,
+  classifyEventTitle,
+  findExactKeywordCategoryId,
+  addKeywordPermanently,
+  removeKeywordPermanently,
+  enrichDaysWithCategories,
+  aggregateRange,
+  getWeekBounds,
+  buildWeeklySleepMarkdown,
+  buildWeeklyTrackingMarkdown,
+  buildMonthIndexMarkdown,
+  MOOD_COLORS,
+  daysInMonth,
+  countElapsedNaturalDays,
+  buildWeekTracking,
+  buildMonthTracking,
+  buildCoverageDonut,
+};
