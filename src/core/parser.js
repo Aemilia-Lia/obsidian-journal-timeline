@@ -3091,47 +3091,108 @@ function applyQuickTimeInsert(content, nowDate, mode, optionalTitle, options = {
       claimedMarkedKeys.has(item.title + "\0" + item.linkMarker);
     const isUnexecutedPlan = (item) =>
       item.kind === "plan-only" && !crossHourPairs.byPlanToken.has(item);
+    const isUntimestampedDraft = (item) =>
+      item.kind === "warning" && item.reason === "缺少时间戳前缀";
+    const isBareStartPairedPlan = (item, lastNonPlanActualIdx) => {
+      if (item.kind !== "plan-only") return false;
+      const pair = crossHourPairs.byPlanToken.get(item);
+      if (!pair || !pair.isBare || !pair.bareToken || !RE_BARE_START.test(pair.bareToken.raw)) {
+        return false;
+      }
+      if (pair.bareLine?.hour === target.hour) {
+        return lastNonPlanActualIdx >= 0 && pair.bareToken === target.tokens[lastNonPlanActualIdx];
+      }
+      return pair.bareLine?.hour < target.hour && lastNonPlanActualIdx === -1;
+    };
+    const tokenPrefix = mode === "end" ? "." + mm : mm;
+    const canPrefixDraft = (raw) => {
+      const parsed = parseEventToken(tokenPrefix + raw, targetHour);
+      return Boolean(parsed && (parsed.kind === "event" || parsed.kind === "companion-event"));
+    };
     const target = hourLines.find((line) => line.hour === targetHour);
     const needsBlank = section.separatorLine >= 0 && lines[section.endLine]?.trim();
     if (target) {
       cursorLine = target.lineNumber;
       const { cursor } = options;
-      const crossPaired = target.tokens.filter((item) => {
+      let lastNonPlanActualIdx = -1;
+      for (let i = 0; i < target.tokens.length; i++) {
+        const item = target.tokens[i];
+        if (item.kind !== "plan-only" && !isUntimestampedDraft(item)) {
+          lastNonPlanActualIdx = i;
+        }
+      }
+      const crossPaired = [];
+      const otherActualItems = [];
+      const sameHourTailPaired = [];
+      const trailingDrafts = [];
+      const unexecutedPlans = [];
+      for (let i = 0; i < target.tokens.length; i++) {
+        const item = target.tokens[i];
         const pair = crossHourPairs.byPlanToken.get(item);
-        return pair && pair.bareLine?.hour < target.hour;
-      });
-      const sameHourPaired = target.tokens.filter((item) => {
-        const pair = crossHourPairs.byPlanToken.get(item);
-        return pair && pair.bareLine?.hour === target.hour;
-      });
-      const otherActualItems = target.tokens.filter((item) => item.kind !== "plan-only" && !crossHourPairs.byPlanToken.has(item));
+        if (pair && pair.bareLine?.hour < target.hour) {
+          crossPaired.push(item);
+        } else if (
+          pair &&
+          pair.bareLine?.hour === target.hour &&
+          i > lastNonPlanActualIdx &&
+          (pair.isBare ||
+            (mode === "end" &&
+              !optionalTitle &&
+              pair.refToken &&
+              pair.refToken.actualStartMin != null &&
+              pair.refToken.actualEndMin == null &&
+              pair.refToken.actualStartMin <= dt.getMinutes()))
+        ) {
+          sameHourTailPaired.push(item);
+        } else if (isUnexecutedPlan(item)) {
+          unexecutedPlans.push(item);
+        } else if (isUntimestampedDraft(item)) {
+          trailingDrafts.push(item);
+        } else {
+          otherActualItems.push(item);
+        }
+      }
       const orderedActualItems = [...crossPaired, ...otherActualItems];
-      const hit = mode === "start" && !optionalTitle && cursor?.line === cursorLine &&
-        target.tokens.find((item) => isUnexecutedPlan(item) && !isLinkedMarkerPlan(item) &&
-          !upPairs.byPlanToken.has(item) && item.planStartMin != null &&
-          cursor.ch >= item.span.from && cursor.ch < item.span.to);
+      const hit = !optionalTitle && cursor?.line === cursorLine &&
+        target.tokens.find((item) => {
+          if (cursor.ch < item.span.from || cursor.ch > item.span.to) return false;
+          if (isUnexecutedPlan(item)) {
+            return !isLinkedMarkerPlan(item) && !upPairs.byPlanToken.has(item);
+          }
+          if (mode === "end" && isBareStartPairedPlan(item, lastNonPlanActualIdx)) {
+            return true;
+          }
+          if (isUntimestampedDraft(item) && canPrefixDraft(item.raw)) {
+            return true;
+          }
+          return false;
+        });
+      const hourPrefix = target.text.slice(0, target.hourSpan.to);
       if (hit) {
-        const hourPrefix = target.text.slice(0, target.hourSpan.to);
-        const actuals = orderedActualItems.map((item) => item.raw);
-        const remainingPlans = target.tokens
-          .filter((item) => isUnexecutedPlan(item) && item !== hit)
+        const actuals = orderedActualItems.filter((item) => item !== hit).map((item) => item.raw);
+        const remainingTailPairedItems = sameHourTailPaired.filter((item) => item !== hit);
+        const isClosedTailPair = (item) => {
+          const pair = crossHourPairs.byPlanToken.get(item);
+          return Boolean(pair && !(pair.isBare && pair.bareToken && RE_BARE_START.test(pair.bareToken.raw)));
+        };
+        const precedingTailPaired = remainingTailPairedItems
+          .filter((item) => mode === "start" || isClosedTailPair(item))
           .map((item) => item.raw);
-        const converted = mm + hit.raw;
-        const leftItems = [...actuals, converted, ...sameHourPaired.map((item) => item.raw)];
-        const newLeft = hourPrefix + " " + leftItems.join("  ");
-        const cursorLeft = hourPrefix + " " + [...actuals, converted].join("  ");
-        const updated = remainingPlans.length
-          ? newLeft + "  " + remainingPlans.join("  ")
-          : newLeft;
+        const followingTailPaired = remainingTailPairedItems
+          .filter((item) => !(mode === "start" || isClosedTailPair(item)))
+          .map((item) => item.raw);
+        const remainingDrafts = trailingDrafts.filter((item) => item !== hit).map((item) => item.raw);
+        const remainingPlans = unexecutedPlans.filter((item) => item !== hit).map((item) => item.raw);
+        const converted = tokenPrefix + hit.raw;
+        const leftActuals = [...actuals, ...precedingTailPaired, converted];
+        const cursorLeft = hourPrefix + " " + leftActuals.join("  ");
+        const allItems = [...leftActuals, ...followingTailPaired, ...remainingDrafts, ...remainingPlans];
+        const updated = hourPrefix + " " + allItems.join("  ");
         edits.push(lineEdit(cursorLine, target.text, updated));
         cursorCh = cursorLeft.length;
       } else {
-        const hourPrefix = target.text.slice(0, target.hourSpan.to);
         const actualItems = orderedActualItems;
         const actuals = actualItems.map((item) => item.raw);
-        const plans = target.tokens
-          .filter((item) => isUnexecutedPlan(item))
-          .map((item) => item.raw);
         const lastItem = actualItems[actualItems.length - 1];
         const lastActual = lastItem ? lastItem.raw : "";
         const nowMin = dt.getMinutes();
@@ -3144,7 +3205,7 @@ function applyQuickTimeInsert(content, nowDate, mode, optionalTitle, options = {
           mode === "end" &&
           !optionalTitle &&
           lastItem &&
-          lastItem.kind === "event" &&
+          (lastItem.kind === "event" || lastItem.kind === "companion-event") &&
           lastItem.actualStartMin != null &&
           lastItem.actualEndMin == null &&
           lastItem.actualStartMin <= nowMin &&
@@ -3157,8 +3218,13 @@ function applyQuickTimeInsert(content, nowDate, mode, optionalTitle, options = {
           actuals.push(token);
         }
         const cursorLeft = hourPrefix + " " + actuals.join("  ");
-        const newLeft = hourPrefix + " " + [...actuals, ...sameHourPaired.map((item) => item.raw)].join("  ");
-        const updated = plans.length ? newLeft + "  " + plans.join("  ") : newLeft;
+        const allItems = [
+          ...actuals,
+          ...sameHourTailPaired.map((item) => item.raw),
+          ...trailingDrafts.map((item) => item.raw),
+          ...unexecutedPlans.map((item) => item.raw),
+        ];
+        const updated = hourPrefix + " " + allItems.join("  ");
         edits.push(lineEdit(cursorLine, target.text, updated));
         cursorCh = cursorLeft.length;
       }

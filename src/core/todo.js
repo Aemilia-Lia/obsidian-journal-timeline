@@ -762,16 +762,30 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
 
   const rebuildRowLayout = (row, hour, ctx, obsoleteTokens, missing) => {
     const { pairedPlanTokens, upPlans, isUnexecutedPlan } = ctx;
-    const crossPaired = row.tokens.filter((token) => {
+    let lastNonPlanIdx = -1;
+    for (let i = 0; i < row.tokens.length; i++) {
+      if (row.tokens[i].kind !== "plan-only") lastNonPlanIdx = i;
+    }
+    const crossPaired = [];
+    const otherActuals = [];
+    const sameHourTailPaired = [];
+    for (let i = 0; i < row.tokens.length; i++) {
+      const token = row.tokens[i];
       const pair = pairedPlanTokens.get(token);
-      return pair && pair.bareLine?.hour < row.hour;
-    });
-    const sameHourPaired = row.tokens.filter((token) => {
-      const pair = pairedPlanTokens.get(token);
-      return pair && pair.bareLine?.hour === row.hour;
-    });
-    const otherActuals = row.tokens.filter((token) => token.kind !== "plan-only" && !pairedPlanTokens.has(token));
-    const keptActuals = [...crossPaired, ...otherActuals, ...sameHourPaired];
+      if (pair && pair.bareLine?.hour < row.hour) {
+        crossPaired.push(token);
+      } else if (
+        pair &&
+        pair.bareLine?.hour === row.hour &&
+        i > lastNonPlanIdx &&
+        (pair.isBare || (pair.refToken && pair.refToken.actualStartMin != null && pair.refToken.actualEndMin == null))
+      ) {
+        sameHourTailPaired.push(token);
+      } else if (token.kind !== "plan-only" || (pair && pair.bareLine?.hour === row.hour)) {
+        otherActuals.push(token);
+      }
+    }
+    const keptActuals = [...crossPaired, ...otherActuals, ...sameHourTailPaired];
     const keptPlans = row.tokens.filter((token) => isUnexecutedPlan(token) && !obsoleteTokens.has(token));
     // ↑ depends on left-to-right order. Keep the existing plan sequence
     // intact, including on rows rewritten for unrelated task edits.

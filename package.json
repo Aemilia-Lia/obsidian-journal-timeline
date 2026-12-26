@@ -1,6 +1,6 @@
 {
   "name": "obsidian-journal-timeline",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Plain-text Obsidian journal timeline, Lyubishchev time statistics, daily todo auto-check, search, and companion scripts (zero runtime dependencies, desktop + mobile).",
   "license": "MIT",
   "author": "Aemilia-Lia",

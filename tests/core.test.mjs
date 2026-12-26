@@ -7348,6 +7348,233 @@ test("Bare start `mm` followed by named close `.mmTitle` pairs directly without 
   }
 });
 
+test("quick end-time insert comprehensive audit fixes: cursor hit, drafts, companions, bare-start pairs & same-hour layout", async (t) => {
+  const lineOf = (doc, prefix) => doc.split("\n").findIndex((l) => l.startsWith(prefix));
+  const withCaret = (res) => {
+    const line = res.content.split("\n")[res.cursorLine];
+    return line.slice(0, res.cursorCh) + "|" + line.slice(res.cursorCh);
+  };
+
+  // 1) Cursor hit on unexecuted plans for mode="end" & mode="start", including end boundary and .mm end-only plans
+  const singlePlan = diary([], ["10 午餐30"]);
+  const singlePlanLine = lineOf(singlePlan, "10 ");
+  const endPos = singlePlan.split("\n")[singlePlanLine].length;
+  assert.equal(
+    withCaret(applyQuickTimeInsert(singlePlan, at(10, 25), "end", undefined, { cursor: { line: singlePlanLine, ch: 4 } })),
+    "10 .25午餐30|"
+  );
+  assert.equal(
+    withCaret(applyQuickTimeInsert(singlePlan, at(10, 25), "end", undefined, { cursor: { line: singlePlanLine, ch: endPos } })),
+    "10 .25午餐30|"
+  );
+  assert.equal(
+    withCaret(applyQuickTimeInsert(singlePlan, at(10, 25), "start", undefined, { cursor: { line: singlePlanLine, ch: endPos } })),
+    "10 25午餐30|"
+  );
+
+  const endOnlyPlan = diary([], ["10 交报告.30"]);
+  const endOnlyLine = lineOf(endOnlyPlan, "10 ");
+  assert.equal(
+    withCaret(applyQuickTimeInsert(endOnlyPlan, at(10, 25), "end", undefined, { cursor: { line: endOnlyLine, ch: 5 } })),
+    "10 .25交报告.30|"
+  );
+  assert.equal(
+    withCaret(applyQuickTimeInsert(endOnlyPlan, at(10, 25), "start", undefined, { cursor: { line: endOnlyLine, ch: 5 } })),
+    "10 25交报告.30|"
+  );
+
+  const twoPlans = diary([], ["10 00.15洗漱  刷牙20  吃早饭30"]);
+  const twoPlansLine = lineOf(twoPlans, "10 ");
+  const secondPlanCh = twoPlans.split("\n")[twoPlansLine].indexOf("吃早饭30") + 2;
+  assert.equal(
+    withCaret(applyQuickTimeInsert(twoPlans, at(10, 25), "end", undefined, { cursor: { line: twoPlansLine, ch: secondPlanCh } })),
+    "10 00.15洗漱  .25吃早饭30|  刷牙20"
+  );
+
+  // Cursor priority wins over cross-hour open event; cursor off plan keeps closing cross-hour open event
+  const crossOpenAndPlan = diary([], ["09 50编程", "10 午餐30"]);
+  const crossLine10 = lineOf(crossOpenAndPlan, "10 ");
+  assert.equal(
+    withCaret(applyQuickTimeInsert(crossOpenAndPlan, at(10, 25), "end", undefined, { cursor: { line: crossLine10, ch: 4 } })),
+    "10 .25午餐30|"
+  );
+  assert.equal(
+    withCaret(applyQuickTimeInsert(crossOpenAndPlan, at(10, 25), "end")),
+    "10 .25|  午餐30"
+  );
+
+  // Linked marker anchor & ↑-bound plan stay protected against cursor hit even in mode="end"
+  const linkedAnchor = diary([], ["08 50.58浇花1)", "09 浇花1)10"]);
+  assert.equal(
+    withCaret(applyQuickTimeInsert(linkedAnchor, at(9, 15), "end", undefined, { cursor: { line: lineOf(linkedAnchor, "09 "), ch: 4 } })),
+    "09 .15|  浇花1)10"
+  );
+  const upBound = diary([], ["08 倒水50", "09 05.10倒水↑"]);
+  assert.equal(
+    withCaret(applyQuickTimeInsert(upBound, at(8, 55), "end", undefined, { cursor: { line: lineOf(upBound, "08 "), ch: 4 } })),
+    "08 .55|  倒水50"
+  );
+
+  // 2) Untimestamped plain-text drafts
+  const draftOnly = diary([], ["10 午餐"]);
+  const draftLine = lineOf(draftOnly, "10 ");
+  assert.equal(
+    withCaret(applyQuickTimeInsert(draftOnly, at(10, 25), "end", undefined, { cursor: { line: draftLine, ch: 4 } })),
+    "10 .25午餐|"
+  );
+  assert.equal(
+    withCaret(applyQuickTimeInsert(draftOnly, at(10, 25), "start", undefined, { cursor: { line: draftLine, ch: 4 } })),
+    "10 25午餐|"
+  );
+  assert.equal(
+    withCaret(applyQuickTimeInsert(draftOnly, at(10, 25), "end")),
+    "10 .25|  午餐"
+  );
+
+  const openThenDraft = diary([], ["10 05编程  午餐"]);
+  const openDraftLine = lineOf(openThenDraft, "10 ");
+  assert.equal(
+    withCaret(applyQuickTimeInsert(openThenDraft, at(10, 25), "end")),
+    "10 05.25编程|  午餐"
+  );
+  assert.equal(
+    withCaret(applyQuickTimeInsert(openThenDraft, at(10, 25), "end", undefined, {
+      cursor: { line: openDraftLine, ch: openThenDraft.split("\n")[openDraftLine].indexOf("午餐") + 1 },
+    })),
+    "10 05编程  .25午餐|"
+  );
+
+  const bareSpacedDraft = diary([], ["10 05 编程"]);
+  const bareDraftLine = lineOf(bareSpacedDraft, "10 ");
+  assert.equal(
+    withCaret(applyQuickTimeInsert(bareSpacedDraft, at(10, 25), "end")),
+    "10 05.25|  编程"
+  );
+  const bareDraftOnWord = applyQuickTimeInsert(bareSpacedDraft, at(10, 25), "end", undefined, {
+    cursor: { line: bareDraftLine, ch: bareSpacedDraft.split("\n")[bareDraftLine].indexOf("编程") + 1 },
+  });
+  assert.equal(withCaret(bareDraftOnWord), "10 05  .25编程|");
+  const [parsedBareDraft] = parseMultiDayLogs([{ date: TODAY, content: bareDraftOnWord.content }]);
+  assert.equal(parsedBareDraft.warnings.length, 0);
+  assert.deepEqual(parsedBareDraft.events.map((e) => [e.title, e.startLabel, e.endLabel]), [["编程", "10:05", "10:25"]]);
+
+  // 3) Companion events: open companion joins, closed companion after open main preserves chronological order
+  const openComp = diary([], ["10 05+听播客  午餐30"]);
+  const openCompRes = applyQuickTimeInsert(openComp, at(10, 25), "end");
+  assert.equal(withCaret(openCompRes), "10 05.25+听播客|  午餐30");
+  const [parsedComp] = parseMultiDayLogs([{ date: TODAY, content: openCompRes.content }]);
+  assert.equal(parsedComp.warnings.length, 0);
+  assert.deepEqual(parsedComp.events.map((e) => [e.title, e.startLabel, e.endLabel, e.isCompanion]), [["听播客", "10:05", "10:25", true]]);
+
+  assert.equal(
+    withCaret(applyQuickTimeInsert(diary([], ["10 05编程  10+听播客"]), at(10, 25), "end")),
+    "10 05编程  10.25+听播客|"
+  );
+  assert.equal(
+    withCaret(applyQuickTimeInsert(diary([], ["10 05编程  10.20+听播客  午餐30"]), at(10, 25), "end")),
+    "10 05编程  10.20+听播客  .25|  午餐30"
+  );
+
+  // 4) Bare-start + paired plan (`10 05  午餐30` and `09 47` + `10 午餐30`)
+  const barePaired = diary(["- [ ] 午餐1030"], ["10 05  午餐30"]);
+  const barePairedLine = lineOf(barePaired, "10 ");
+  const barePairedOnLunch = applyQuickTimeInsert(barePaired, at(10, 25), "end", undefined, {
+    cursor: { line: barePairedLine, ch: barePaired.split("\n")[barePairedLine].indexOf("午餐30") + 1 },
+  });
+  assert.equal(withCaret(barePairedOnLunch), "10 05  .25午餐30|");
+  const [parsedBareLunch] = parseMultiDayLogs([{ date: TODAY, content: barePairedOnLunch.content }]);
+  assert.equal(parsedBareLunch.warnings.length, 0);
+  assert.deepEqual(parsedBareLunch.events.map((e) => [e.title, e.startLabel, e.endLabel]), [["午餐", "10:05", "10:25"]]);
+  assert.equal(
+    withCaret(applyQuickTimeInsert(barePaired, at(10, 25), "end")),
+    "10 05.25|  午餐30"
+  );
+
+  const crossBareStart = diary([], ["09 47", "10 午餐30"]);
+  const crossBareLine = lineOf(crossBareStart, "10 ");
+  const crossBareOnLunch = applyQuickTimeInsert(crossBareStart, at(10, 25), "end", undefined, {
+    cursor: { line: crossBareLine, ch: 4 },
+  });
+  assert.equal(withCaret(crossBareOnLunch), "10 .25午餐30|");
+  const [parsedCrossBare] = parseMultiDayLogs([{ date: TODAY, content: crossBareOnLunch.content }]);
+  assert.equal(parsedCrossBare.warnings.length, 0);
+  assert.deepEqual(parsedCrossBare.events.map((e) => [e.title, e.startLabel, e.endLabel]), [["午餐", "09:47", "10:25"]]);
+
+  // Closed bare range paired with `午餐30` MUST NOT hijack `午餐30` on cursor hit
+  const closedBarePaired = diary([], ["10 05.15  午餐30"]);
+  const closedBareLine = lineOf(closedBarePaired, "10 ");
+  assert.equal(
+    withCaret(applyQuickTimeInsert(closedBarePaired, at(10, 25), "end", undefined, {
+      cursor: { line: closedBareLine, ch: closedBarePaired.split("\n")[closedBareLine].indexOf("午餐30") + 1 },
+    })),
+    "10 05.15  .25|  午餐30"
+  );
+
+  // Two bare starts (`10 05  20  写代码30  午餐50`): only the active last bare start's paired plan (`午餐50`) accepts cursor hit
+  const twoBareStarts = diary([], ["10 05  20  写代码30  午餐50"]);
+  const twoBareLine = lineOf(twoBareStarts, "10 ");
+  assert.equal(
+    withCaret(applyQuickTimeInsert(twoBareStarts, at(10, 25), "end", undefined, {
+      cursor: { line: twoBareLine, ch: twoBareStarts.split("\n")[twoBareLine].indexOf("写代码30") + 1 },
+    })),
+    "10 05  20.25|  写代码30  午餐50"
+  );
+  assert.equal(
+    withCaret(applyQuickTimeInsert(twoBareStarts, at(10, 25), "end", undefined, {
+      cursor: { line: twoBareLine, ch: twoBareStarts.split("\n")[twoBareLine].indexOf("午餐50") + 1 },
+    })),
+    "10 05  20  .25午餐50|  写代码30"
+  );
+
+  // 5) Same-hour paired plans stay in-place instead of jumping behind later actuals or splitting closed `↓` pairs
+  const midPaired = diary(["- [ ] 写代码1030", "- [ ] 午餐1050"], ["10 05.15  写代码30  20编程  午餐50"]);
+  const midPairedRes = applyQuickTimeInsert(midPaired, at(10, 40), "end");
+  assert.equal(withCaret(midPairedRes), "10 05.15  写代码30  20.40编程|  午餐50");
+  assert.equal(reconcilePlans(midPairedRes.content, TODAY, planSnapshot(midPairedRes.content, TODAY)).edits.length, 0);
+
+  const downClosed = diary(["- [ ] 写代码1030", "- [ ] 午餐1050"], ["10 05.15↓  写代码30  午餐50"]);
+  const downClosedRes = applyQuickTimeInsert(downClosed, at(10, 25), "end");
+  assert.equal(withCaret(downClosedRes), "10 05.15↓  写代码30  .25|  午餐50");
+  assert.equal(reconcilePlans(downClosedRes.content, TODAY, planSnapshot(downClosedRes.content, TODAY)).edits.length, 0);
+
+  const downOpen = diary([], ["10 05↓  喝药30  午餐40"]);
+  assert.equal(withCaret(applyQuickTimeInsert(downOpen, at(10, 25), "end")), "10 05.25↓|  喝药30  午餐40");
+  const downOpenStart = applyQuickTimeInsert(downOpen, at(10, 25), "start");
+  assert.equal(withCaret(downOpenStart), "10 05↓  喝药30  25|  午餐40");
+  assert.equal(reconcilePlans(downOpenStart.content, TODAY, planSnapshot(downOpenStart.content, TODAY)).edits.length, 0);
+
+  // Closed bare pair + cursor hit on later plan keeps paired plan chronologically beside its bare range
+  const closedBareTwo = diary(["- [ ] 午餐1030", "- [ ] 午休1050"], ["10 05.15  午餐30  午休50"]);
+  const closedBareTwoLine = lineOf(closedBareTwo, "10 ");
+  const closedBareTwoCh = closedBareTwo.split("\n")[closedBareTwoLine].indexOf("午休50") + 1;
+  const closedBareStartHit = applyQuickTimeInsert(closedBareTwo, at(10, 25), "start", undefined, {
+    cursor: { line: closedBareTwoLine, ch: closedBareTwoCh },
+  });
+  assert.equal(withCaret(closedBareStartHit), "10 05.15  午餐30  25午休50|");
+  assert.equal(reconcilePlans(closedBareStartHit.content, TODAY, planSnapshot(closedBareStartHit.content, TODAY)).edits.length, 0);
+  const closedBareEndHit = applyQuickTimeInsert(closedBareTwo, at(10, 25), "end", undefined, {
+    cursor: { line: closedBareTwoLine, ch: closedBareTwoCh },
+  });
+  assert.equal(withCaret(closedBareEndHit), "10 05.15  午餐30  .25午休50|");
+  assert.equal(reconcilePlans(closedBareEndHit.content, TODAY, planSnapshot(closedBareEndHit.content, TODAY)).edits.length, 0);
+
+  // 6) Plugin integration smoke: cursor on `午餐30` in `10 05  午餐30` attaches `.25午餐30` and auto-checks todo
+  const { plugin, note, leaf, app } = await mockJournal(t);
+  plugin._autoCompleteDelayMs = 0;
+  const doc = diary(["- [ ] 午餐1030"], ["10 05  午餐30"]);
+  const file = note(plugin.todayPaths(TODAY).diary, doc);
+  await leaf.openFile(file);
+  app.workspace.setActiveLeaf(leaf);
+  await new Promise((r) => setTimeout(r, 10));
+  const row10 = lineOf(doc, "10 ");
+  leaf.view.editor.setCursor({ line: row10, ch: doc.split("\n")[row10].indexOf("午餐30") + 1 });
+  plugin.now = () => new Date(2026, 11, 13, 10, 25, 0);
+  await plugin.insertQuickTimeToToday("end", undefined, { skipViewRefresh: true });
+  const afterPlugin = leaf.view.editor.getValue();
+  assert.match(afterPlugin, /10 05  \.25午餐30/);
+  assert.match(afterPlugin, /- \[x\] 午餐1030/);
+});
+
 
 
 
