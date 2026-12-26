@@ -7575,6 +7575,142 @@ test("quick end-time insert comprehensive audit fixes: cursor hit, drafts, compa
   assert.match(afterPlugin, /- \[x\] 午餐1030/);
 });
 
+test("Standalone companion starts bound visual gaps for `int` insertion and resolution", async (t) => {
+  // 1) Open standalone companion before next main event (`17 .14编程  36+听歌` -> `18 00游戏` -> `19 .49游戏+听歌`)
+  const sampleDoc = diary([], [
+    "16 .02编程  int刷手机  15.21休息",
+    "17 .14编程  36+听歌",
+    "18 00游戏",
+    "19 .49游戏+听歌",
+    "20 .08吃:晚餐",
+  ]);
+  const [day1] = parseMultiDayLogs([{ date: TODAY, content: sampleDoc }]);
+  assert.equal(day1.warnings.length, 0);
+  const { padL, trackW, rows } = DAY_TIMELINE_LAYOUT;
+  const xAt1723 = padL + ((17 * 60 + 23 - rows[1].startMin) / (rows[1].endMin - rows[1].startMin)) * trackW;
+  const hit = resolveDayTimelinePointer(day1, xAt1723, rows[1].barY + 10);
+  assert.equal(hit.segment, null);
+  assert.deepEqual([hit.gap.startMin, hit.gap.endMin], [17 * 60 + 14, 17 * 60 + 36]);
+  assert.ok(
+    day1.intGapAnchors.some((a) => a.startMin === 17 * 60 + 14 && a.endMin === 17 * 60 + 36),
+    "companion start 17:36 must create exact 17:14-17:36 gap anchor"
+  );
+
+  // Clicking 17:14-17:36 inserts `int` right before `36+听歌`, dedupes on repeat click, and resolves strictly to 17:14-17:36
+  const ins1 = applyGapIntInsert(sampleDoc, TODAY, hit.gap);
+  assert.equal(ins1.blocked, false);
+  assert.equal(ins1.alreadyExists, false);
+  const lines1 = ins1.content.split("\n");
+  assert.equal(lines1[ins1.cursorLine], "17 .14编程  int  36+听歌");
+  assert.equal(lines1[ins1.cursorLine].slice(0, ins1.cursorCh), "17 .14编程  int");
+
+  const ins1Repeat = applyGapIntInsert(ins1.content, TODAY, hit.gap);
+  assert.equal(ins1Repeat.blocked, false);
+  assert.equal(ins1Repeat.alreadyExists, true);
+  assert.equal(ins1Repeat.edits.length, 0);
+  assert.equal(ins1Repeat.cursorLine, ins1.cursorLine);
+  assert.equal(ins1Repeat.cursorCh, ins1.cursorCh);
+
+  lines1[ins1.cursorLine] =
+    lines1[ins1.cursorLine].slice(0, ins1.cursorCh) +
+    "刷手机" +
+    lines1[ins1.cursorLine].slice(ins1.cursorCh);
+  const [filled1] = parseMultiDayLogs([{ date: TODAY, content: lines1.join("\n") }]);
+  assert.equal(filled1.warnings.length, 0);
+  const gapEv = filled1.events.find((e) => e.title === "刷手机" && e.startMinOfDay === 17 * 60 + 14);
+  assert.ok(gapEv && gapEv.isInterpolated && gapEv.endMinOfDay === 17 * 60 + 36 && gapEv.durationMin === 22);
+  const musicEv = filled1.events.find((e) => e.title === "听歌");
+  assert.ok(musicEv && musicEv.isCompanion && musicEv.startMinOfDay === 17 * 60 + 36 && musicEv.endMinOfDay === 19 * 60 + 49);
+  assert.equal(musicEv.effectiveDurationMin, 24);
+  const hitAfter = resolveDayTimelinePointer(filled1, xAt1723, rows[1].barY + 10);
+  assert.equal(hitAfter.gap, null);
+  assert.equal(hitAfter.segment.title, "刷手机");
+
+  // 2) Writing `int` AFTER `36+听歌` still spans across companion to 18:00 (main overrides companion coloring)
+  const afterCompDoc = diary([], [
+    "16 15.21休息",
+    "17 .14编程  36+听歌  int刷手机",
+    "18 00游戏",
+    "19 .49游戏+听歌",
+  ]);
+  const [afterCompDay] = parseMultiDayLogs([{ date: TODAY, content: afterCompDoc }]);
+  assert.equal(afterCompDay.warnings.length, 0);
+  const spanEv = afterCompDay.events.find((e) => e.title === "刷手机");
+  assert.ok(spanEv && spanEv.startMinOfDay === 17 * 60 + 14 && spanEv.endMinOfDay === 18 * 60 && spanEv.durationMin === 46);
+  assert.equal(afterCompDay.events.find((e) => e.title === "听歌").effectiveDurationMin, 0);
+
+  // 3) Closed standalone companion inside a main gap splits into two fillable blank gaps (08:10-08:20 & 08:30-08:50)
+  const splitDoc = diary([], ["08 00.10早饭  20.30+听歌  50.55出门"]);
+  const splitLeft = applyGapIntInsert(splitDoc, TODAY, { startMin: 8 * 60 + 10, endMin: 8 * 60 + 20 });
+  assert.equal(splitLeft.blocked, false);
+  assert.equal(splitLeft.content.split("\n")[splitLeft.cursorLine], "08 00.10早饭  int  20.30+听歌  50.55出门");
+  const withLeft = splitLeft.content.replace("08 00.10早饭  int  20.30+听歌", "08 00.10早饭  int甲  20.30+听歌");
+  const splitRight = applyGapIntInsert(withLeft, TODAY, { startMin: 8 * 60 + 30, endMin: 8 * 60 + 50 });
+  assert.equal(splitRight.blocked, false);
+  assert.equal(splitRight.content.split("\n")[splitRight.cursorLine], "08 00.10早饭  int甲  20.30+听歌  int  50.55出门");
+  const withBoth = splitRight.content.replace("20.30+听歌  int  50.55出门", "20.30+听歌  int乙  50.55出门");
+  const [bothDay] = parseMultiDayLogs([{ date: TODAY, content: withBoth }]);
+  assert.equal(bothDay.warnings.length, 0);
+  assert.deepEqual(
+    bothDay.dayBarSegments.map((s) => [s.title, s.startLabel, s.endLabel]),
+    [
+      ["早饭", "08:00", "08:10"],
+      ["甲", "08:10", "08:20"],
+      ["听歌", "08:20", "08:30"],
+      ["乙", "08:30", "08:50"],
+      ["出门", "08:50", "08:55"],
+    ]
+  );
+
+  // 4) Cross-hour standalone companion inserts before trailing plan on previous hour line and dedupes cleanly
+  const crossCompDoc = diary([], [
+    "16 00.50编程  整理55",
+    "17 36+听歌",
+    "18 00游戏",
+    "19 .49游戏+听歌",
+  ]);
+  const crossIns = applyGapIntInsert(crossCompDoc, TODAY, { startMin: 16 * 60 + 50, endMin: 17 * 60 + 36 });
+  assert.equal(crossIns.blocked, false);
+  assert.equal(crossIns.content.split("\n")[crossIns.cursorLine], "16 00.50编程  int  整理55");
+  const crossRepeat = applyGapIntInsert(crossIns.content, TODAY, { startMin: 16 * 60 + 50, endMin: 17 * 60 + 36 });
+  assert.equal(crossRepeat.alreadyExists, true);
+  const [crossFilled] = parseMultiDayLogs([
+    { date: TODAY, content: crossIns.content.replace("16 00.50编程  int  整理55", "16 00.50编程  int休息  整理55") },
+  ]);
+  assert.equal(crossFilled.warnings.length, 0);
+  const restEv = crossFilled.events.find((e) => e.title === "休息");
+  assert.ok(restEv && restEv.startMinOfDay === 16 * 60 + 50 && restEv.endMinOfDay === 17 * 60 + 36);
+
+  // 5) Guards: companion closing during active `int`, retroactive companion before `int`, and companion during open main event
+  const [closeDuringInt] = parseMultiDayLogs([
+    { date: TODAY, content: diary([], ["08 00+听歌  10.20早饭  int发呆  30.+  40.50出门"]) },
+  ]);
+  assert.equal(closeDuringInt.warnings.length, 0);
+  const dazeEv = closeDuringInt.events.find((e) => e.title === "发呆");
+  assert.ok(dazeEv && dazeEv.startMinOfDay === 8 * 60 + 20 && dazeEv.endMinOfDay === 8 * 60 + 40);
+
+  const [retroComp] = parseMultiDayLogs([
+    { date: TODAY, content: diary([], ["08 10.40吃饭  int刷手机  15.25+听歌  55.58发呆"]) },
+  ]);
+  assert.equal(retroComp.warnings.length, 0);
+  const phoneEv = retroComp.events.find((e) => e.title === "刷手机");
+  assert.ok(phoneEv && phoneEv.startMinOfDay === 8 * 60 + 40 && phoneEv.endMinOfDay === 8 * 60 + 55);
+
+  const [duringOpen] = parseMultiDayLogs([
+    { date: TODAY, content: diary([], ["08 10吃饭  20+看视频  40.  50.+"]) },
+  ]);
+  assert.equal(duringOpen.intGapAnchors.length, 0);
+
+  // 6) Plugin end-to-end insertGapIntForDate inserts `int` cleanly on the companion-bounded gap
+  const { plugin, note, leaf, records } = await mockJournal(t);
+  const file = note(plugin.todayPaths(TODAY).diary, sampleDoc);
+  const ok = await plugin.insertGapIntForDate(TODAY, hit.gap, { skipViewRefresh: true });
+  assert.equal(ok, true);
+  assert.match(records.get(file.path).content, /17 \.14编程  int  36\+听歌/);
+  const cur = leaf.view.editor.getCursor();
+  assert.equal(leaf.view.editor.getValue().split("\n")[cur.line].slice(0, cur.ch), "17 .14编程  int");
+});
+
 
 
 

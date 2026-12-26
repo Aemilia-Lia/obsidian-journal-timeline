@@ -1682,7 +1682,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
   };
   const advanceEndAnchorFromCompanion = (endAbs, hl, token) => {
     recordTime(endAbs);
-    if (!pendingOpen && (lastEndAbs == null || endAbs > lastEndAbs)) {
+    if (!pendingOpen && !pendingInt && (lastEndAbs == null || endAbs > lastEndAbs)) {
       lastEndAbs = endAbs;
       producedEndAbs = endAbs;
       setLastEndSource(endAbs, hl, token);
@@ -2016,6 +2016,12 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             });
             continue;
           }
+          if (!pendingOpen) {
+            recordIntGapAnchor(startAbs, hl, token);
+            if (pendingInt && startAbs >= pendingInt.startAbs) {
+              resolvePendingInt(startAbs);
+            }
+          }
           for (const comp of comps) {
             emitClosedCompanionItem(comp, startAbs, endAbs, hl, token, tokIdx);
           }
@@ -2023,6 +2029,12 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         }
         if (token.actualStartMin != null && token.actualEndMin == null) {
           const startAbs = lineBaseAbs + token.actualStartMin;
+          if (!pendingOpen) {
+            recordIntGapAnchor(startAbs, hl, token);
+            if (pendingInt && startAbs >= pendingInt.startAbs) {
+              resolvePendingInt(startAbs);
+            }
+          }
           for (const comp of comps) {
             openCompanionItem(comp, startAbs, hl, token, tokIdx);
           }
@@ -2035,7 +2047,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             if (matchIdx !== -1) {
               closeCompanionAt(matchIdx, endAbs, hl, token, comp, tokIdx);
             } else {
-              const canInherit = !pendingOpen && lastEndAbs != null && endAbs >= lastEndAbs && endAbs - lastEndAbs <= 1440;
+              const canInherit = !pendingOpen && !pendingInt && lastEndAbs != null && endAbs >= lastEndAbs && endAbs - lastEndAbs <= 1440;
               emitClosedCompanionItem(
                 comp,
                 canInherit ? lastEndAbs : endAbs,
