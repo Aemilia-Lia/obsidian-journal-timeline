@@ -7500,6 +7500,75 @@ test("quick end-time insert comprehensive audit fixes: cursor hit, drafts, compa
   assert.equal(parsedCrossBare.warnings.length, 0);
   assert.deepEqual(parsedCrossBare.events.map((e) => [e.title, e.startLabel, e.endLabel]), [["午餐", "09:47", "10:25"]]);
 
+  // Cross-hour open bare start (`11 07.19↑  59` + `12 蛋白粉00`) when cursor is OFF `蛋白粉00` (e.g. still on hour 11):
+  // `.05` MUST land BEFORE `蛋白粉00` (`12 .05|  蛋白粉00`), NOT after it (`12 蛋白粉00  .05`), and reconcilePlans must keep it stable
+  const crossBareOffDoc = diary(["- [ ] 蛋白粉1200"], ["10 散步30", "11 07.19↑  59", "12 蛋白粉00"]);
+  const crossBareOffRes = applyQuickTimeInsert(crossBareOffDoc, at(12, 5), "end", undefined, {
+    cursor: { line: lineOf(crossBareOffDoc, "11 "), ch: crossBareOffDoc.split("\n")[lineOf(crossBareOffDoc, "11 ")].length },
+  });
+  assert.equal(withCaret(crossBareOffRes), "12 .05|  蛋白粉00");
+  const [parsedCrossBareOff] = parseMultiDayLogs([{ date: TODAY, content: crossBareOffRes.content }]);
+  assert.equal(parsedCrossBareOff.warnings.length, 0);
+  assert.deepEqual(
+    parsedCrossBareOff.events.map((e) => [e.title, e.startLabel, e.endLabel, e.planStartDelta]),
+    [
+      ["散步", "11:07", "11:19", 37],
+      ["蛋白粉", "11:59", "12:05", -1],
+    ]
+  );
+  // reconcilePlans must NOT drag `蛋白粉00` back ahead of `.05`
+  assert.equal(reconcilePlans(crossBareOffRes.content, TODAY, planSnapshot(crossBareOffRes.content, TODAY)).edits.length, 0);
+  // Typing a different title at the cursor (`12 .05厕所  蛋白粉00`) leaves `蛋白粉00` cleanly as unexecuted plan on the right
+  const crossBareRetyped = crossBareOffRes.content.replace("12 .05  蛋白粉00", "12 .05厕所  蛋白粉00");
+  const [parsedCrossRetyped] = parseMultiDayLogs([{ date: TODAY, content: crossBareRetyped }]);
+  assert.equal(parsedCrossRetyped.warnings.length, 0);
+  assert.deepEqual(
+    parsedCrossRetyped.events.map((e) => [e.title, e.startLabel, e.endLabel]),
+    [
+      ["散步", "11:07", "11:19"],
+      ["厕所", "11:59", "12:05"],
+    ]
+  );
+  assert.equal(reconcilePlans(crossBareRetyped, TODAY, planSnapshot(crossBareRetyped, TODAY)).edits.length, 0);
+  // After `12 .05  蛋白粉00` is closed, a later quick-insert lands chronologically after `蛋白粉00`
+  const afterCrossClosed = applyQuickTimeInsert(crossBareOffRes.content, at(12, 20), "end");
+  assert.equal(withCaret(afterCrossClosed), "12 .05  蛋白粉00  .20|");
+  assert.equal(reconcilePlans(afterCrossClosed.content, TODAY, planSnapshot(afterCrossClosed.content, TODAY)).edits.length, 0);
+  // Cross-hour open bare start with `mode="start"` keeps `蛋白粉00` before new start `05`
+  assert.equal(withCaret(applyQuickTimeInsert(crossBareOffDoc, at(12, 5), "start")), "12 蛋白粉00  05|");
+  // Mixed closed + open cross-hour bare pairs (`11 47.57  59` + `12 洗漱00  蛋白粉10  午饭30`):
+  // closed `洗漱00` stays left of `.05`, while open `蛋白粉10` stays right of `.05`
+  const mixedCrossDoc = diary(
+    ["- [ ] 洗漱1200", "- [ ] 蛋白粉1210", "- [ ] 午饭1230"],
+    ["11 47.57  59", "12 洗漱00  蛋白粉10  午饭30"]
+  );
+  const mixedCrossEnd = applyQuickTimeInsert(mixedCrossDoc, at(12, 5), "end");
+  assert.equal(withCaret(mixedCrossEnd), "12 洗漱00  .05|  蛋白粉10  午饭30");
+  assert.equal(reconcilePlans(mixedCrossEnd.content, TODAY, planSnapshot(mixedCrossEnd.content, TODAY)).edits.length, 0);
+  // Cross-hour open `↓` (`11 59↓` + `12 蛋白粉00`) also puts `.05` before `蛋白粉00`
+  const crossDownOpenDoc = diary(["- [ ] 蛋白粉1200"], ["11 59↓", "12 蛋白粉00"]);
+  const crossDownOpenEnd = applyQuickTimeInsert(crossDownOpenDoc, at(12, 5), "end");
+  assert.equal(withCaret(crossDownOpenEnd), "12 .05|  蛋白粉00");
+  assert.equal(reconcilePlans(crossDownOpenEnd.content, TODAY, planSnapshot(crossDownOpenEnd.content, TODAY)).edits.length, 0);
+  // Multi-hour bare start ALREADY closed before hour 12 (`10 50` + `11 .10` + `12 蛋白粉00`):
+  // `蛋白粉00` is closed before hour 12 -> stays left of `.05` and cannot be hijacked by cursor hit
+  const closedPrevCrossDoc = diary(["- [ ] 蛋白粉1200"], ["10 50", "11 .10", "12 蛋白粉00"]);
+  const closedPrevLine = lineOf(closedPrevCrossDoc, "12 ");
+  assert.equal(
+    withCaret(applyQuickTimeInsert(closedPrevCrossDoc, at(12, 5), "end", undefined, {
+      cursor: { line: closedPrevLine, ch: 4 },
+    })),
+    "12 蛋白粉00  .05|"
+  );
+  // Cross-hour open bare start + cursor on a LATER unexecuted plan (`午饭30`) moves `蛋白粉00` behind `.05午饭30`
+  const crossOpenTwoPlans = diary(["- [ ] 蛋白粉1200", "- [ ] 午饭1230"], ["11 59", "12 蛋白粉00  午饭30"]);
+  const crossTwoLine = lineOf(crossOpenTwoPlans, "12 ");
+  const crossHitSecond = applyQuickTimeInsert(crossOpenTwoPlans, at(12, 5), "end", undefined, {
+    cursor: { line: crossTwoLine, ch: crossOpenTwoPlans.split("\n")[crossTwoLine].indexOf("午饭30") + 1 },
+  });
+  assert.equal(withCaret(crossHitSecond), "12 .05午饭30|  蛋白粉00");
+  assert.equal(reconcilePlans(crossHitSecond.content, TODAY, planSnapshot(crossHitSecond.content, TODAY)).edits.length, 0);
+
   // Closed bare range paired with `午餐30` MUST NOT hijack `午餐30` on cursor hit
   const closedBarePaired = diary([], ["10 05.15  午餐30"]);
   const closedBareLine = lineOf(closedBarePaired, "10 ");

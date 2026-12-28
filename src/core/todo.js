@@ -772,7 +772,7 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     for (let i = 0; i < row.tokens.length; i++) {
       const token = row.tokens[i];
       const pair = pairedPlanTokens.get(token);
-      if (pair && pair.bareLine?.hour < row.hour) {
+      if (pair && pair.bareLine?.hour < row.hour && pair.endHour != null && pair.endHour < row.hour) {
         crossPaired.push(token);
       } else if (
         pair &&
@@ -781,7 +781,7 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
         (pair.isBare || (pair.refToken && pair.refToken.actualStartMin != null && pair.refToken.actualEndMin == null))
       ) {
         sameHourTailPaired.push(token);
-      } else if (token.kind !== "plan-only" || (pair && pair.bareLine?.hour === row.hour)) {
+      } else if (token.kind !== "plan-only" || pair) {
         otherActuals.push(token);
       }
     }

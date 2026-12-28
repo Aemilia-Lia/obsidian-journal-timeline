@@ -1431,6 +1431,7 @@ function createDownRefMatcher(slots, dayBaseAbs, consumedPlans) {
       planEndMin: end.planToken.planEndMin,
       inlineCategory: plan.inlineCategory || end.planToken.inlineCategory || null,
       isBare,
+      endHour: null,
     };
   }
 
@@ -1449,6 +1450,7 @@ function createDownRefMatcher(slots, dayBaseAbs, consumedPlans) {
     },
     release(pair) {
       if (!pair) return;
+      pair.endHour = null;
       byRefToken.delete(pair.refToken);
       byDownToken.delete(pair.refToken);
       if (pair.isBare) byBareToken.delete(pair.refToken);
@@ -1556,6 +1558,11 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     up.commit(upPair);
     down.commit(downPair);
     if (markedPlan) consumedPlans.add(markedPlan);
+  };
+  const markDownPairClosed = (pair, endAbs) => {
+    if (pair && typeof endAbs === "number") {
+      pair.endHour = Math.floor((endAbs - dayBaseAbs) / 60);
+    }
   };
   const releaseRefs = (entry) => {
     if (!entry) return;
@@ -1748,6 +1755,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     const { effectiveSpec, cUp, cDown, cMarked } = resolveCompanionRefs(compSpec, hl, tokIdx, startAbs, endAbs, false);
     if (!effectiveSpec.title) return;
     commitRefs(cUp, cDown, cMarked);
+    markDownPairClosed(cDown, endAbs);
     const linked = cUp || cDown || cMarked;
     const plan = resolvePlanFields(effectiveSpec, linked, rowBaseAbs);
     const crossDay = startAbs < dayBaseAbs;
@@ -1831,6 +1839,8 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       return false;
     }
     commitRefs(cUp, cDown, cMarked);
+    markDownPairClosed(openComp.downPair, endAbs);
+    markDownPairClosed(cDown, endAbs);
     pendingCompanions.splice(idx, 1);
     events.push({ ...finalized.event, isCompanion: true });
     advanceEndAnchorFromCompanion(endAbs, hl, token);
@@ -1934,6 +1944,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         );
       }
     }
+    markDownPairClosed(pendingInt.downPair, nextStartAbs);
     advanceEndAnchorFromMain(nextStartAbs, null, null);
     pendingInt = null;
     return true;
@@ -1960,6 +1971,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         reason: fallbackWarnReason || finalized.error,
       });
     } else {
+      markDownPairClosed(pendingOpen.downPair, nextStartAbs);
       events.push(finalized.event);
       advanceEndAnchorFromMain(nextStartAbs, null, null);
     }
@@ -2403,6 +2415,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
               reason: finalized.error,
             });
           } else {
+            markDownPairClosed(pendingOpen.downPair, endAbs);
             events.push(finalized.event);
             advanceEndAnchorFromMain(endAbs, hl, token);
             pendingOpen = null;
@@ -2483,6 +2496,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
 
         const markedPlan = upPair || downPair ? null : lookupMarkedPlan(parsed, startAbs, { refEndAbs: endAbs });
         commitRefs(upPair, downPair, markedPlan);
+        markDownPairClosed(downPair, endAbs);
         const linkedRangePlan = upPair || downPair || markedPlan;
         const plan = resolvePlanFields(parsed, linkedRangePlan, lineBaseAbs);
         const planStartAbs = parsed.planStartMin != null
@@ -2591,6 +2605,8 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
           continue;
         }
         commitRefs(upPair, downPair, markedPlan);
+        markDownPairClosed(pendingOpen.downPair, endAbs);
+        markDownPairClosed(downPair, endAbs);
         if (pendingOpen.isBareStart && pendingOpen.bareToken) {
           down.pairs.byBareToken.set(pendingOpen.bareToken, {
             isBare: true,
@@ -2681,6 +2697,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         if (!matchesCurrentHour) markedPlan = null;
       }
       commitRefs(upPair, downPair, markedPlan);
+      markDownPairClosed(downPair, endAbs);
       const linkedPointPlan = upPair || downPair || markedPlan;
       const plan = resolvePlanFields(parsed, linkedPointPlan, lineBaseAbs);
       const planStartAbs = parsed.planStartMin != null
@@ -3111,10 +3128,11 @@ function applyQuickTimeInsert(content, nowDate, mode, optionalTitle, options = {
       if (!pair || !pair.isBare || !pair.bareToken || !RE_BARE_START.test(pair.bareToken.raw)) {
         return false;
       }
+      if (pair.endHour != null) return false;
       if (pair.bareLine?.hour === target.hour) {
         return lastNonPlanActualIdx >= 0 && pair.bareToken === target.tokens[lastNonPlanActualIdx];
       }
-      return pair.bareLine?.hour < target.hour && lastNonPlanActualIdx === -1;
+      return pair.bareLine?.hour < target.hour;
     };
     const tokenPrefix = mode === "end" ? "." + mm : mm;
     const canPrefixDraft = (raw) => {
@@ -3141,8 +3159,26 @@ function applyQuickTimeInsert(content, nowDate, mode, optionalTitle, options = {
       for (let i = 0; i < target.tokens.length; i++) {
         const item = target.tokens[i];
         const pair = crossHourPairs.byPlanToken.get(item);
-        if (pair && pair.bareLine?.hour < target.hour) {
+        const isCrossClosed = Boolean(
+          pair &&
+            pair.bareLine?.hour < target.hour &&
+            pair.endHour != null &&
+            pair.endHour < target.hour
+        );
+        const isCrossOpen = Boolean(
+          pair &&
+            pair.bareLine?.hour < target.hour &&
+            pair.endHour == null
+        );
+        if (isCrossClosed) {
           crossPaired.push(item);
+        } else if (
+          isCrossOpen &&
+          i > lastNonPlanActualIdx &&
+          mode === "end" &&
+          !optionalTitle
+        ) {
+          sameHourTailPaired.push(item);
         } else if (
           pair &&
           pair.bareLine?.hour === target.hour &&
