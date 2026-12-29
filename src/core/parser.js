@@ -249,6 +249,78 @@ function extractMainTitle(title) {
   return index > 0 ? text.slice(0, index).trimEnd() : text;
 }
 
+function extractSubTitle(title) {
+  const text = String(title || "").trim();
+  const index = text.search(/[:：]/);
+  return index > 0 ? text.slice(index + 1).trim() : "";
+}
+
+function splitDualSubProjectTitle(title) {
+  const text = String(title || "").trim();
+  const colonIdx = text.search(/[:：]/);
+  if (colonIdx <= 0) return null;
+  const mainPart = text.slice(0, colonIdx);
+  const colonChar = text[colonIdx];
+  const subPart = text.slice(colonIdx + 1);
+  if (!mainPart.trim() || !subPart.includes("/")) return null;
+  const rawParts = subPart.split("/");
+  if (rawParts.length !== 2) return null;
+  const first = rawParts[0].trim();
+  const second = rawParts[1].trim();
+  if (!first || !second || (/^\d+$/.test(first) && /^\d/.test(second))) return null;
+  return [`${mainPart}${colonChar}${first}`, `${mainPart}${colonChar}${second}`];
+}
+
+// Both halves share the unsplit event, including its original plan and clock boundaries.
+function logicalEvents(events) {
+  return [...new Set(events.map((ev) => ev.sourceEvent || ev))];
+}
+
+function expandDualSubProjectEvents(events, dayBaseAbs) {
+  const expanded = [];
+  for (const ev of events || []) {
+    const pair = splitDualSubProjectTitle(ev.title);
+    if (!pair || !(ev.durationMin >= 2) || ev.startAbs == null || ev.endAbs == null) {
+      expanded.push(ev);
+      continue;
+    }
+    const firstDur = Math.floor(ev.durationMin / 2);
+    const secondDur = ev.durationMin - firstDur;
+    const midAbs = ev.startAbs + firstDur;
+
+    const makeHalf = (title, hStartAbs, hEndAbs, dur, isFirst) => {
+      const startCrossDay = hStartAbs < dayBaseAbs;
+      const endCrossDay = hEndAbs < dayBaseAbs;
+      return {
+        ...ev,
+        title,
+        sourceTitle: ev.title,
+        sourceEvent: ev,
+        startAbs: hStartAbs,
+        endAbs: hEndAbs,
+        startMinOfDay: startCrossDay ? 0 : hStartAbs - dayBaseAbs,
+        endMinOfDay: hEndAbs <= dayBaseAbs ? 0 : hEndAbs - dayBaseAbs,
+        durationMin: dur,
+        crossDay: startCrossDay,
+        startLabel: (startCrossDay ? "前日 " : "") + formatHHmm(hStartAbs),
+        endLabel: (endCrossDay ? "前日 " : "") + formatHHmm(hEndAbs),
+        planStartMin: isFirst ? ev.planStartMin : null,
+        planStartAbs: isFirst ? ev.planStartAbs : null,
+        planStartDelta: isFirst ? ev.planStartDelta : null,
+        planEndMin: isFirst ? null : ev.planEndMin,
+        planEndAbs: isFirst ? null : ev.planEndAbs,
+        planEndDelta: isFirst ? null : ev.planEndDelta,
+      };
+    };
+
+    expanded.push(
+      makeHalf(pair[0], ev.startAbs, midAbs, firstDur, true),
+      makeHalf(pair[1], midAbs, ev.endAbs, secondDur, false)
+    );
+  }
+  return expanded;
+}
+
 function isProtectedPrefixForPlan(prefix) {
   // Guard against numbers, delimiters, and version tags like `v20` / `V12` (A6)
   if (!prefix) return true;
@@ -1057,7 +1129,7 @@ function parseClockMinutes(value) {
 function isTimestampProtected(fm, section, line) {
   const text = fm.lines[line]?.trim() || "";
   return fm.unclosed || line <= fm.endLine ||
-    (section.found && line >= section.headingLine && line <= section.endLine) ||
+    (section.found && line <= section.endLine) ||
     RE_ANY_HEADING.test(text) || RE_HR.test(text);
 }
 
@@ -1066,38 +1138,195 @@ function bodyStartLine(section, fmEndLine) {
   return section.separatorLine >= 0 ? section.separatorLine + 1 : section.endLine + 1;
 }
 
-function latestBodyStamp(lines, start) {
+// A list marker contributes to the indentation of its closing fence.
+function readBodyFence(line, fence) {
+  if (fence) {
+    const close = /^(\s*)(~{3,}|[\x60]{3,})\s*$/.exec(line);
+    if (close && close[1].length >= fence.indent && close[1].length <= fence.indent + 3 &&
+        close[2][0] === fence.marker[0] && close[2].length >= fence.marker.length) return null;
+    return fence;
+  }
+  const open = /^(?:(\s*(?:[-*+]|\d+[.)])\s+)| {0,3})(~{3,}|[\x60]{3,})/.exec(line);
+  return open ? { marker: open[2], indent: open[1]?.length || 0 } : null;
+}
+
+function scanBodyStamps(lines, start, target = -1) {
+  let fenceStart = -1;
   let latest = null;
   let fence = null;
   for (let i = start; i < lines.length; i++) {
-    const marker = /^ {0,3}(~{3,}|[\x60]{3,})(.*)$/.exec(lines[i]);
-    if (marker) {
-      if (!fence) fence = marker[1];
-      else if (fence[0] === marker[1][0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
-      continue;
-    }
-    if (fence) continue;
+    const wasInside = Boolean(fence);
+    fence = readBodyFence(lines[i], fence);
+    if (fence && !wasInside) fenceStart = i;
+    if (wasInside && !fence && target >= fenceStart && target <= i) return { fenceEnd: i };
+    if (wasInside || fence) continue;
     const stamp = RE_BODY_STAMP.exec(lines[i]);
     if (stamp) latest = Math.max(latest ?? 0, parseClockMinutes(stamp[0]));
   }
-  return latest;
+  return { latest, unclosedAt: fence && target >= fenceStart ? fenceStart : null };
 }
 
 function applyBodyTimestamp(content, cursor, now) {
   const fm = extractFrontmatter(content);
   const section = findTimelineSection(fm.lines, fm.endLine);
-  if (isTimestampProtected(fm, section, cursor.line)) return { blocked: true };
   const stamp = formatClockHHmm(now);
-  const line = fm.lines[cursor.line];
-  const blank = !line.trim();
-  const end = { line: cursor.line, ch: line.length };
+  const lines = fm.lines;
+  const lastIdx = Math.max(0, lines.length - 1);
+  let curLine = Math.max(0, Math.min(lastIdx, Number(cursor?.line) || 0));
+  const bodyStart = bodyStartLine(section, fm.endLine);
+  if (!fm.unclosed && bodyStart <= lastIdx) {
+    // A redirect from the header can also land inside an unfinished fence.
+    const target = curLine < bodyStart ? lastIdx : curLine;
+    const { fenceEnd, unclosedAt } = scanBodyStamps(lines, bodyStart, target);
+    if (unclosedAt != null) {
+      const pos = { line: unclosedAt, ch: 0 };
+      return {
+        blocked: false,
+        edits: [{ from: pos, to: pos, text: stamp + "\n" }],
+        cursorLine: unclosedAt,
+        cursorCh: stamp.length,
+      };
+    }
+    if (fenceEnd != null && curLine >= bodyStart) curLine = fenceEnd;
+  }
+
+  // Cursor already in normal body line: insert directly at cursor line
+  if (!isTimestampProtected(fm, section, curLine)) {
+    const line = lines[curLine];
+    const blank = !line.trim();
+    const end = { line: curLine, ch: line.length };
+    return {
+      blocked: false,
+      edits: [{
+        from: blank ? { line: curLine, ch: 0 } : end,
+        to: end,
+        text: blank ? stamp : "\n" + stamp,
+      }],
+      cursorLine: curLine + (blank ? 0 : 1),
+      cursorCh: stamp.length,
+    };
+  }
+
+  // Unclosed frontmatter fallback: append to document end without blocking
+  if (fm.unclosed) {
+    const line = lines[lastIdx];
+    const blank = !line.trim();
+    const end = { line: lastIdx, ch: line.length };
+    return {
+      blocked: false,
+      edits: [{
+        from: blank ? { line: lastIdx, ch: 0 } : end,
+        to: end,
+        text: blank ? stamp : "\n" + stamp,
+      }],
+      cursorLine: lastIdx + (blank ? 0 : 1),
+      cursorCh: stamp.length,
+    };
+  }
+
+  // Cursor is already in body region (e.g., on a body heading or horizontal rule): insert right below
+  if (curLine >= bodyStart) {
+    const line = lines[curLine];
+    const end = { line: curLine, ch: line.length };
+    return {
+      blocked: false,
+      edits: [{
+        from: end,
+        to: end,
+        text: "\n" + stamp,
+      }],
+      cursorLine: curLine + 1,
+      cursorCh: stamp.length,
+    };
+  }
+
+  // Cursor is inside frontmatter, timeline, or timeline separator: redirect insertion into body
+  if (section.found && section.separatorLine === -1 && bodyStart >= lines.length) {
+    const lastLine = lines[lastIdx];
+    const lastBlank = !lastLine.trim();
+    const prevBlank = lastIdx > 0 && !lines[lastIdx - 1].trim();
+    const end = { line: lastIdx, ch: lastLine.length };
+    let prefix;
+    let addedLines;
+    if (lastBlank) {
+      prefix = prevBlank ? "---\n" : "\n---\n";
+      addedLines = prevBlank ? 1 : 2;
+    } else {
+      prefix = "\n\n---\n";
+      addedLines = 3;
+    }
+    return {
+      blocked: false,
+      edits: [{
+        from: lastBlank ? { line: lastIdx, ch: 0 } : end,
+        to: end,
+        text: prefix + stamp,
+      }],
+      cursorLine: lastIdx + addedLines,
+      cursorCh: stamp.length,
+    };
+  }
+
+  if (bodyStart >= lines.length) {
+    const end = { line: lastIdx, ch: lines[lastIdx].length };
+    return {
+      blocked: false,
+      edits: [{
+        from: end,
+        to: end,
+        text: "\n" + stamp,
+      }],
+      cursorLine: lastIdx + 1,
+      cursorCh: stamp.length,
+    };
+  }
+
+  let lastNonBlank = -1;
+  for (let i = lastIdx; i >= bodyStart; i--) {
+    if (lines[i].trim()) {
+      lastNonBlank = i;
+      break;
+    }
+  }
+  if (lastNonBlank === -1) {
+    const line = lines[bodyStart];
+    return {
+      blocked: false,
+      edits: [{
+        from: { line: bodyStart, ch: 0 },
+        to: { line: bodyStart, ch: line.length },
+        text: stamp,
+      }],
+      cursorLine: bodyStart,
+      cursorCh: stamp.length,
+    };
+  }
+
+  const nextLineIdx = lastNonBlank + 1;
+  if (nextLineIdx < lines.length && !lines[nextLineIdx].trim()) {
+    const nextLine = lines[nextLineIdx];
+    return {
+      blocked: false,
+      edits: [{
+        from: { line: nextLineIdx, ch: 0 },
+        to: { line: nextLineIdx, ch: nextLine.length },
+        text: stamp,
+      }],
+      cursorLine: nextLineIdx,
+      cursorCh: stamp.length,
+    };
+  }
+
+  const targetLine = lines[lastNonBlank];
+  const end = { line: lastNonBlank, ch: targetLine.length };
   return {
+    blocked: false,
     edits: [{
-      from: blank ? { line: cursor.line, ch: 0 } : end,
+      from: end,
       to: end,
-      text: blank ? stamp : "\n" + stamp,
+      text: "\n" + stamp,
     }],
-    cursorLine: cursor.line + (blank ? 0 : 1),
+    cursorLine: lastNonBlank + 1,
     cursorCh: stamp.length,
   };
 }
@@ -1255,13 +1484,9 @@ function extractDocumentTags(lines, fmEndLine, bodyStart) {
   const reInlineTag = /(?:^|[\s(（[【,;，；])#([^\s#.,;:!?()[\]{}<>"'`，。；：！？（）【】]+)/g;
   for (let i = bodyStart; i < lines.length; i++) {
     const line = lines[i] || "";
-    const marker = /^ {0,3}(~{3,}|[`]{3,})(.*)$/.exec(line);
-    if (marker) {
-      if (!fence) fence = marker[1];
-      else if (fence[0] === marker[1][0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
-      continue;
-    }
-    if (fence) continue;
+    const wasInside = Boolean(fence);
+    fence = readBodyFence(line, fence);
+    if (wasInside || fence) continue;
     const withoutCode = line.replace(/`[^`]*`/g, " ");
     let m;
     while ((m = reInlineTag.exec(withoutCode)) !== null) {
@@ -1571,6 +1796,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     if (entry.markedPlan) consumedPlans.delete(entry.markedPlan);
   };
   const events = [];
+  const closedByNextStart = new Set();
   const warnings = [];
   const markedPlanCandidates = new Map();
   const todayMarkedMap = new Map();
@@ -1973,6 +2199,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     } else {
       markDownPairClosed(pendingOpen.downPair, nextStartAbs);
       events.push(finalized.event);
+      closedByNextStart.add(finalized.event);
       advanceEndAnchorFromMain(nextStartAbs, null, null);
     }
     pendingOpen = null;
@@ -2773,7 +3000,8 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     failPendingInt("int 之后缺少带开始时间的后续事项");
   }
 
-  events.sort(
+  const expandedEvents = expandDualSubProjectEvents(events, dayBaseAbs);
+  expandedEvents.sort(
     (a, b) =>
       a.endAbs - b.endAbs ||
       Number(Boolean(a.isCompanion)) - Number(Boolean(b.isCompanion)) ||
@@ -2787,7 +3015,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     else markedPlans.set(key, entry);
   }
   return {
-    events, warnings, latestTimelineMin, intGapAnchors, upPairs: up.pairs, downPairs: down.pairs,
+    events: expandedEvents, sourceEvents: events, closedByNextStart, warnings, latestTimelineMin, intGapAnchors, upPairs: up.pairs, downPairs: down.pairs,
     claimedMarkedKeys,
     carry: {
       dayIndex: doc.dayIndex, date: doc.date, endAbs: producedEndAbs,
@@ -2818,12 +3046,17 @@ function parseMultiDayLogs(dayFiles) {
     .sort((a, b) => a.dayIndex - b.dayIndex);
 
   const days = [];
+  const companionOrder = new Map();
   let previous;
   for (const doc of normalized) {
     const section = findTimelineSection(doc.lines, doc.fmEndLine);
     const hourLines = extractHourLines(doc.lines, section);
     const prior = previous?.dayIndex === doc.dayIndex - 1 ? previous : undefined;
-    const { events, warnings, latestTimelineMin, intGapAnchors, carry } = parseTimelineRows(doc, hourLines, null, prior);
+    const { events, sourceEvents, warnings, latestTimelineMin, intGapAnchors, carry } =
+      parseTimelineRows(doc, hourLines, null, prior);
+    for (const ev of sourceEvents) {
+      if (ev.isCompanion) companionOrder.set(ev, companionOrder.size);
+    }
     previous = carry;
     if (section.truncatedByStampLine !== -1) {
       const stampRaw = doc.lines[section.truncatedByStampLine].trim();
@@ -2863,8 +3096,13 @@ function parseMultiDayLogs(dayFiles) {
     }
 
     // Single primary nocturnal in-bed segment (supports both cross-day and same-day sleep)
-    const primaryInBed = selectPrimaryInBedSleep(events);
-    if (primaryInBed) primaryInBed.isSleepInBed = true;
+    const primaryInBed = selectPrimaryInBedSleep(logicalEvents(events));
+    if (primaryInBed) {
+      primaryInBed.isSleepInBed = true;
+      for (const ev of events) {
+        if (ev.sourceEvent === primaryInBed) ev.isSleepInBed = true;
+      }
+    }
     const inBedSleepMin = primaryInBed ? primaryInBed.durationMin : null;
 
     const bodyStart = bodyStartLine(section, doc.fmEndLine);
@@ -2874,7 +3112,7 @@ function parseMultiDayLogs(dayFiles) {
       path: doc.path,
       weekday: doc.props["星期"] || "",
       latestTimelineMin,
-      latestBodyMin: latestBodyStamp(doc.lines, bodyStart),
+      latestBodyMin: scanBodyStamps(doc.lines, bodyStart).latest,
       createdMin: section.found
         ? parseClockMinutes(RE_HEADING_TIMELINE.exec(doc.lines[section.headingLine].trim())?.[1])
         : null,
@@ -2903,8 +3141,11 @@ function parseMultiDayLogs(dayFiles) {
     });
   }
 
-  // A7: split cross-midnight events into natural-day bar segments for SVG rendering,
-  // enforcing main-over-companion coloring priority (earlier companion wins among companions).
+  // A7: enforce main-over-companion priority on the global absolute-minute axis
+  // (earlier companion wins among companions), splitting companion events into
+  // covered pieces (`isCompanion: true`, `effectiveDurationMin: 0`) and uncovered
+  // pieces (`isCompanion: false`, equal to main events in details and statistics),
+  // while projecting natural-day slices into `dayBarSegments`.
   const addOccupiedInterval = (occupied, start, end) => {
     if (!(end > start)) return;
     occupied.push([start, end]);
@@ -2919,106 +3160,158 @@ function parseMultiDayLogs(dayFiles) {
     occupied.length = 0;
     occupied.push(...merged);
   };
-  const subtractOccupiedIntervals = (start, end, occupied) => {
-    if (!(end > start)) return [];
+  const partitionIntervalByOccupied = (start, end, occupied, zeroPoints) => {
+    if (!(end > start)) {
+      const isCoveredZero =
+        zeroPoints.has(start) ||
+        occupied.some(([occS, occE]) => occS < start && start < occE);
+      return [{ start, end, covered: isCoveredZero }];
+    }
+    const pieces = [];
     let cursor = start;
-    const remainders = [];
-    for (const [occStart, occEnd] of occupied) {
-      if (occEnd <= cursor) continue;
-      if (occStart >= end) break;
-      if (occStart > cursor) remainders.push([cursor, Math.min(occStart, end)]);
-      cursor = Math.max(cursor, occEnd);
+    for (const [occS, occE] of occupied) {
+      if (occE <= cursor) continue;
+      if (occS >= end) break;
+      if (occS > cursor) {
+        pieces.push({ start: cursor, end: Math.min(occS, end), covered: false });
+      }
+      const covStart = Math.max(cursor, occS);
+      const covEnd = Math.min(end, occE);
+      if (covEnd > covStart) {
+        pieces.push({ start: covStart, end: covEnd, covered: true });
+      }
+      cursor = Math.max(cursor, covEnd);
       if (cursor >= end) break;
     }
-    if (cursor < end) remainders.push([cursor, end]);
-    return remainders;
+    if (cursor < end) {
+      pieces.push({ start: cursor, end, covered: false });
+    }
+    return pieces;
   };
 
   const dayByIndex = new Map();
-  const bucketsByDay = new Map();
   for (const day of days) {
     day.dayBarSegments = [];
     dayByIndex.set(day.dayIndex, day);
-    bucketsByDay.set(day.dayIndex, { main: [], companions: [] });
   }
-  let compSeq = 0;
-  const pushNaturalSeg = (targetDayIndex, seg, sourceEvent) => {
-    const bucket = bucketsByDay.get(targetDayIndex);
-    if (!bucket) return;
-    if (sourceEvent.isCompanion) {
-      bucket.companions.push({ seg, sourceEvent, seq: ++compSeq });
-    } else {
-      bucket.main.push(seg);
+  const pushNaturalBarSlices = (seg, anchorDayIndex) => {
+    const startDayIndex = Math.floor(seg.startAbs / 1440);
+    const endDayIndex = seg.endAbs > seg.startAbs ? Math.floor((seg.endAbs - 1) / 1440) : startDayIndex;
+    const minDay = Math.min(startDayIndex, anchorDayIndex);
+    const maxDay = Math.max(endDayIndex, anchorDayIndex);
+    for (let dIdx = minDay; dIdx <= maxDay; dIdx++) {
+      const targetDay = dayByIndex.get(dIdx);
+      if (!targetDay) continue;
+      const baseAbs = dIdx * 1440;
+      const s = Math.max(0, seg.startAbs - baseAbs);
+      const e = Math.min(1440, seg.endAbs - baseAbs);
+      if (!(e > s)) continue;
+      targetDay.dayBarSegments.push({
+        ...seg,
+        startMinOfDay: s,
+        endMinOfDay: e,
+        durationMin: e - s,
+        startLabel: formatHHmm(s),
+        endLabel: e === 1440 ? "24:00" : formatHHmm(e),
+      });
     }
   };
+
+  const absOccupied = [];
+  const mainZeroPoints = new Set();
+  const pendingCompanionEntries = [];
+  const nextEventsByDay = new Map();
+  let seqCounter = 0;
+
   for (const day of days) {
-    const dayBaseAbs = day.dayIndex * 1440;
-    const prevDay = dayByIndex.get(day.dayIndex - 1) || null;
-    const prevDayBaseAbs = prevDay ? prevDay.dayIndex * 1440 : null;
+    const bucket = [];
+    nextEventsByDay.set(day.dayIndex, bucket);
     for (const ev of day.events) {
-      ev.effectiveDurationMin = ev.isCompanion ? 0 : ev.durationMin;
-      if (ev.crossDay === true) {
-        if (prevDay && ev.startAbs < dayBaseAbs) {
-          const prevStart = Math.max(0, ev.startAbs - prevDayBaseAbs);
-          pushNaturalSeg(
-            prevDay.dayIndex,
-            {
-              ...ev,
-              startMinOfDay: prevStart,
-              endMinOfDay: 1440,
-              durationMin: 1440 - prevStart,
-              startLabel: formatHHmm(prevStart),
-              endLabel: "24:00",
-            },
-            ev
-          );
-        }
-        if (ev.endMinOfDay > 0) {
-          pushNaturalSeg(
-            day.dayIndex,
-            {
-              ...ev,
-              startMinOfDay: 0,
-              endMinOfDay: ev.endMinOfDay,
-              durationMin: ev.endMinOfDay,
-              startLabel: "00:00",
-              endLabel: ev.endLabel,
-            },
-            ev
-          );
+      const origSeq = seqCounter++;
+      if (!ev.isCompanion) {
+        ev.effectiveDurationMin = ev.durationMin;
+        bucket.push({ ev, origSeq });
+        if (ev.endAbs > ev.startAbs) {
+          addOccupiedInterval(absOccupied, ev.startAbs, ev.endAbs);
+          pushNaturalBarSlices(ev, day.dayIndex);
+        } else if (ev.endAbs === ev.startAbs) {
+          mainZeroPoints.add(ev.startAbs);
         }
       } else {
-        pushNaturalSeg(day.dayIndex, ev, ev);
+        pendingCompanionEntries.push({
+          day,
+          ev,
+          owner: ev.sourceEvent || ev,
+          origSeq,
+        });
       }
     }
   }
-  for (const day of days) {
-    const bucket = bucketsByDay.get(day.dayIndex);
-    const occupied = [];
-    for (const seg of bucket.main) {
-      day.dayBarSegments.push(seg);
-      addOccupiedInterval(occupied, seg.startMinOfDay, seg.endMinOfDay);
-    }
-    bucket.companions.sort(
-      (a, b) => a.sourceEvent.startAbs - b.sourceEvent.startAbs || a.seq - b.seq
-    );
-    for (const { seg, sourceEvent } of bucket.companions) {
-      const remainders = subtractOccupiedIntervals(seg.startMinOfDay, seg.endMinOfDay, occupied);
-      for (const [s, e] of remainders) {
-        const dur = e - s;
-        if (!(dur > 0)) continue;
-        day.dayBarSegments.push({
-          ...seg,
-          startMinOfDay: s,
-          endMinOfDay: e,
-          durationMin: dur,
-          startLabel: formatHHmm(s),
-          endLabel: e === 1440 ? "24:00" : formatHHmm(e),
-        });
-        sourceEvent.effectiveDurationMin += dur;
-        addOccupiedInterval(occupied, s, e);
+
+  pendingCompanionEntries.sort(
+    // Both halves of a dual companion keep the priority of the original unsplit occurrence.
+    (a, b) =>
+      a.owner.startAbs - b.owner.startAbs ||
+      a.owner.endAbs - b.owner.endAbs ||
+      (companionOrder.get(a.owner) ?? 0) - (companionOrder.get(b.owner) ?? 0) ||
+      a.ev.startAbs - b.ev.startAbs ||
+      a.ev.endAbs - b.ev.endAbs ||
+      a.origSeq - b.origSeq
+  );
+
+  for (const { day, ev, owner, origSeq } of pendingCompanionEntries) {
+    const dayBaseAbs = day.dayIndex * 1440;
+    const pieces = partitionIntervalByOccupied(ev.startAbs, ev.endAbs, absOccupied, mainZeroPoints);
+    const bucket = nextEventsByDay.get(day.dayIndex);
+    pieces.forEach((piece, idx) => {
+      const dur = piece.end - piece.start;
+      const startCrossDay = piece.start < dayBaseAbs;
+      const endCrossDay = piece.end < dayBaseAbs;
+      const isFirst = idx === 0;
+      const isLast = idx === pieces.length - 1;
+      const pieceEv = {
+        ...ev,
+        sourceEvent: owner,
+        fromCompanion: true,
+        isCompanion: piece.covered,
+        startAbs: piece.start,
+        endAbs: piece.end,
+        startMinOfDay: startCrossDay ? 0 : piece.start - dayBaseAbs,
+        endMinOfDay: piece.end <= dayBaseAbs ? 0 : piece.end - dayBaseAbs,
+        durationMin: dur,
+        effectiveDurationMin: piece.covered ? 0 : dur,
+        crossDay: startCrossDay,
+        startLabel: (startCrossDay ? "前日 " : "") + formatHHmm(piece.start),
+        endLabel: (endCrossDay ? "前日 " : "") + formatHHmm(piece.end),
+        planStartMin: isFirst ? ev.planStartMin : null,
+        planStartAbs: isFirst ? ev.planStartAbs : null,
+        planStartDelta: isFirst ? ev.planStartDelta : null,
+        planEndMin: isLast ? ev.planEndMin : null,
+        planEndAbs: isLast ? ev.planEndAbs : null,
+        planEndDelta: isLast ? ev.planEndDelta : null,
+      };
+      bucket.push({ ev: pieceEv, origSeq });
+      if (!piece.covered) {
+        if (dur > 0) {
+          addOccupiedInterval(absOccupied, piece.start, piece.end);
+          pushNaturalBarSlices(pieceEv, day.dayIndex);
+        } else {
+          mainZeroPoints.add(piece.start);
+        }
       }
-    }
+    });
+  }
+
+  for (const day of days) {
+    const bucket = nextEventsByDay.get(day.dayIndex) || [];
+    bucket.sort(
+      (a, b) =>
+        a.ev.startAbs - b.ev.startAbs ||
+        Number(Boolean(a.ev.isCompanion)) - Number(Boolean(b.ev.isCompanion)) ||
+        a.ev.endAbs - b.ev.endAbs ||
+        a.origSeq - b.origSeq
+    );
+    day.events = bucket.map((item) => item.ev);
     day.dayBarSegments.sort(
       (a, b) => a.startMinOfDay - b.startMinOfDay || a.endMinOfDay - b.endMinOfDay
     );
@@ -3472,6 +3765,10 @@ module.exports = {
   findTimelineSection,
   parseEventToken,
   extractMainTitle,
+  extractSubTitle,
+  splitDualSubProjectTitle,
+  logicalEvents,
+  resolvePriorContext,
   stripTrailingLinkMarker,
   formatEventDisplayTitle,
   validateProjectShortName,

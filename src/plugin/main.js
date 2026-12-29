@@ -56,6 +56,7 @@ const {
   addMonthTasks,
   planSnapshot,
   reconcilePlans,
+  sortTimelineHourLines,
   todoCompletionSnapshot,
   reconcilePendingWithDocument,
   reconcileTodoAutoComplete,
@@ -370,10 +371,16 @@ class JournalTimelinePlugin extends Plugin {
     });
     this.addCommand({
       id: "insert-timestamp-line",
-      name: "插入四位时间戳（新起一行，待办/时间轴区块内自动跳过）",
+      name: "插入四位时间戳（正文新起一行）",
       icon: "clock",
       hotkeys: [{ modifiers: ["Shift"], key: "Enter" }],
       editorCallback: (editor) => this.insertBodyTimestamp(editor),
+    });
+    this.addCommand({
+      id: "sort-timeline-hours",
+      name: "整理当前日记时间轴排序",
+      icon: "arrow-up-narrow-wide",
+      callback: () => this.sortActiveDiaryTimeline(),
     });
     this.addCommand({
       id: "toggle-hourly-dnd",
@@ -997,13 +1004,14 @@ class JournalTimelinePlugin extends Plugin {
 
   insertBodyTimestamp(editor) {
     const result = applyBodyTimestamp(editor.getValue(), editor.getCursor(), this.now());
-    if (result.blocked) {
-      new Notice("当前位置属于标题、属性或待办时间轴区，已跳过四位时间戳插入。");
-      return;
-    }
+    if (!result.edits || !result.edits.length) return;
     const [edit] = result.edits;
     editor.replaceRange(edit.text, edit.from, edit.to);
-    editor.setCursor({ line: result.cursorLine, ch: result.cursorCh });
+    const pos = { line: result.cursorLine, ch: result.cursorCh };
+    editor.setCursor(pos);
+    if (typeof editor.scrollIntoView === "function") {
+      editor.scrollIntoView({ from: pos, to: pos }, true);
+    }
   }
 
   diaryFiles() {
@@ -1462,6 +1470,64 @@ class JournalTimelinePlugin extends Plugin {
       const created = await this.app.vault.create(targetPath, content);
       await this.focusDiary(created);
       return { path: created.path, created: true };
+    });
+  }
+
+  sortActiveDiaryTimeline() {
+    return this.runDiaryAction(async () => {
+      if (this._unloaded) return false;
+      const activeFile =
+        this.app.workspace?.getActiveFile?.() ?? this._lastMarkdownView?.file ?? null;
+      const diaryDate = this.getDiaryDateFromFile(activeFile);
+      if (!activeFile || !diaryDate) {
+        new Notice("请先打开一篇日记，再整理时间轴排序。");
+        return false;
+      }
+      const prior = await this.resolvePriorForDate(diaryDate);
+      if (this._unloaded) return false;
+      this.clearPlanTimer();
+      this._applyingPlans = true;
+      let sortResult;
+      try {
+        sortResult = await this.changeDiary(
+          activeFile,
+          (content) => sortTimelineHourLines(content, diaryDate, { prior }),
+          () => !this._unloaded
+        );
+      } finally {
+        this._applyingPlans = false;
+      }
+      if (sortResult.skippedProtected || sortResult.skippedConflict) {
+        new Notice(sortResult.reason || "当前日记受保护，已跳过时间轴排序。");
+        return false;
+      }
+      if (sortResult.deferred) {
+        new Notice("日记编辑窗格存在冲突，时间轴排序已暂缓。");
+        return false;
+      }
+      if (this._watchedDiary?.path === activeFile.path) {
+        const watched = this._watchedDiary;
+        const latestContent = sortResult.content ?? (await this.readDiary(activeFile, false));
+        watched.snapshotRev = (watched.snapshotRev ?? 0) + 1;
+        watched.previous = planSnapshot(latestContent, diaryDate, { prior });
+        const synced = reconcilePendingWithDocument(
+          latestContent,
+          diaryDate,
+          this.getPendingAutoCompletes(activeFile.path),
+          { prior }
+        );
+        watched.completion = synced.completion;
+        this.setPendingAutoCompletes(activeFile.path, synced.nextPending);
+        this._planSnapshots.set(activeFile.path, watched.previous);
+        watched.retry = false;
+      }
+      if (sortResult.edits?.length) {
+        this.scheduleViewRefresh({ source: "diary" });
+        new Notice("已整理时间轴排序（更新 " + sortResult.changedHours.length + " 行）。");
+      } else {
+        new Notice("当前日记时间轴已是正确顺序。");
+      }
+      return true;
     });
   }
 

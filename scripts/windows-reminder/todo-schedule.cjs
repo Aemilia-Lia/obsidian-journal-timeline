@@ -253,6 +253,78 @@ function extractMainTitle(title) {
   return index > 0 ? text.slice(0, index).trimEnd() : text;
 }
 
+function extractSubTitle(title) {
+  const text = String(title || "").trim();
+  const index = text.search(/[:：]/);
+  return index > 0 ? text.slice(index + 1).trim() : "";
+}
+
+function splitDualSubProjectTitle(title) {
+  const text = String(title || "").trim();
+  const colonIdx = text.search(/[:：]/);
+  if (colonIdx <= 0) return null;
+  const mainPart = text.slice(0, colonIdx);
+  const colonChar = text[colonIdx];
+  const subPart = text.slice(colonIdx + 1);
+  if (!mainPart.trim() || !subPart.includes("/")) return null;
+  const rawParts = subPart.split("/");
+  if (rawParts.length !== 2) return null;
+  const first = rawParts[0].trim();
+  const second = rawParts[1].trim();
+  if (!first || !second || (/^\d+$/.test(first) && /^\d/.test(second))) return null;
+  return [`${mainPart}${colonChar}${first}`, `${mainPart}${colonChar}${second}`];
+}
+
+// Both halves share the unsplit event, including its original plan and clock boundaries.
+function logicalEvents(events) {
+  return [...new Set(events.map((ev) => ev.sourceEvent || ev))];
+}
+
+function expandDualSubProjectEvents(events, dayBaseAbs) {
+  const expanded = [];
+  for (const ev of events || []) {
+    const pair = splitDualSubProjectTitle(ev.title);
+    if (!pair || !(ev.durationMin >= 2) || ev.startAbs == null || ev.endAbs == null) {
+      expanded.push(ev);
+      continue;
+    }
+    const firstDur = Math.floor(ev.durationMin / 2);
+    const secondDur = ev.durationMin - firstDur;
+    const midAbs = ev.startAbs + firstDur;
+
+    const makeHalf = (title, hStartAbs, hEndAbs, dur, isFirst) => {
+      const startCrossDay = hStartAbs < dayBaseAbs;
+      const endCrossDay = hEndAbs < dayBaseAbs;
+      return {
+        ...ev,
+        title,
+        sourceTitle: ev.title,
+        sourceEvent: ev,
+        startAbs: hStartAbs,
+        endAbs: hEndAbs,
+        startMinOfDay: startCrossDay ? 0 : hStartAbs - dayBaseAbs,
+        endMinOfDay: hEndAbs <= dayBaseAbs ? 0 : hEndAbs - dayBaseAbs,
+        durationMin: dur,
+        crossDay: startCrossDay,
+        startLabel: (startCrossDay ? "前日 " : "") + formatHHmm(hStartAbs),
+        endLabel: (endCrossDay ? "前日 " : "") + formatHHmm(hEndAbs),
+        planStartMin: isFirst ? ev.planStartMin : null,
+        planStartAbs: isFirst ? ev.planStartAbs : null,
+        planStartDelta: isFirst ? ev.planStartDelta : null,
+        planEndMin: isFirst ? null : ev.planEndMin,
+        planEndAbs: isFirst ? null : ev.planEndAbs,
+        planEndDelta: isFirst ? null : ev.planEndDelta,
+      };
+    };
+
+    expanded.push(
+      makeHalf(pair[0], ev.startAbs, midAbs, firstDur, true),
+      makeHalf(pair[1], midAbs, ev.endAbs, secondDur, false)
+    );
+  }
+  return expanded;
+}
+
 function isProtectedPrefixForPlan(prefix) {
   // Guard against numbers, delimiters, and version tags like `v20` / `V12` (A6)
   if (!prefix) return true;
@@ -1061,7 +1133,7 @@ function parseClockMinutes(value) {
 function isTimestampProtected(fm, section, line) {
   const text = fm.lines[line]?.trim() || "";
   return fm.unclosed || line <= fm.endLine ||
-    (section.found && line >= section.headingLine && line <= section.endLine) ||
+    (section.found && line <= section.endLine) ||
     RE_ANY_HEADING.test(text) || RE_HR.test(text);
 }
 
@@ -1070,38 +1142,195 @@ function bodyStartLine(section, fmEndLine) {
   return section.separatorLine >= 0 ? section.separatorLine + 1 : section.endLine + 1;
 }
 
-function latestBodyStamp(lines, start) {
+// A list marker contributes to the indentation of its closing fence.
+function readBodyFence(line, fence) {
+  if (fence) {
+    const close = /^(\s*)(~{3,}|[\x60]{3,})\s*$/.exec(line);
+    if (close && close[1].length >= fence.indent && close[1].length <= fence.indent + 3 &&
+        close[2][0] === fence.marker[0] && close[2].length >= fence.marker.length) return null;
+    return fence;
+  }
+  const open = /^(?:(\s*(?:[-*+]|\d+[.)])\s+)| {0,3})(~{3,}|[\x60]{3,})/.exec(line);
+  return open ? { marker: open[2], indent: open[1]?.length || 0 } : null;
+}
+
+function scanBodyStamps(lines, start, target = -1) {
+  let fenceStart = -1;
   let latest = null;
   let fence = null;
   for (let i = start; i < lines.length; i++) {
-    const marker = /^ {0,3}(~{3,}|[\x60]{3,})(.*)$/.exec(lines[i]);
-    if (marker) {
-      if (!fence) fence = marker[1];
-      else if (fence[0] === marker[1][0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
-      continue;
-    }
-    if (fence) continue;
+    const wasInside = Boolean(fence);
+    fence = readBodyFence(lines[i], fence);
+    if (fence && !wasInside) fenceStart = i;
+    if (wasInside && !fence && target >= fenceStart && target <= i) return { fenceEnd: i };
+    if (wasInside || fence) continue;
     const stamp = RE_BODY_STAMP.exec(lines[i]);
     if (stamp) latest = Math.max(latest ?? 0, parseClockMinutes(stamp[0]));
   }
-  return latest;
+  return { latest, unclosedAt: fence && target >= fenceStart ? fenceStart : null };
 }
 
 function applyBodyTimestamp(content, cursor, now) {
   const fm = extractFrontmatter(content);
   const section = findTimelineSection(fm.lines, fm.endLine);
-  if (isTimestampProtected(fm, section, cursor.line)) return { blocked: true };
   const stamp = formatClockHHmm(now);
-  const line = fm.lines[cursor.line];
-  const blank = !line.trim();
-  const end = { line: cursor.line, ch: line.length };
+  const lines = fm.lines;
+  const lastIdx = Math.max(0, lines.length - 1);
+  let curLine = Math.max(0, Math.min(lastIdx, Number(cursor?.line) || 0));
+  const bodyStart = bodyStartLine(section, fm.endLine);
+  if (!fm.unclosed && bodyStart <= lastIdx) {
+    // A redirect from the header can also land inside an unfinished fence.
+    const target = curLine < bodyStart ? lastIdx : curLine;
+    const { fenceEnd, unclosedAt } = scanBodyStamps(lines, bodyStart, target);
+    if (unclosedAt != null) {
+      const pos = { line: unclosedAt, ch: 0 };
+      return {
+        blocked: false,
+        edits: [{ from: pos, to: pos, text: stamp + "\n" }],
+        cursorLine: unclosedAt,
+        cursorCh: stamp.length,
+      };
+    }
+    if (fenceEnd != null && curLine >= bodyStart) curLine = fenceEnd;
+  }
+
+  // Cursor already in normal body line: insert directly at cursor line
+  if (!isTimestampProtected(fm, section, curLine)) {
+    const line = lines[curLine];
+    const blank = !line.trim();
+    const end = { line: curLine, ch: line.length };
+    return {
+      blocked: false,
+      edits: [{
+        from: blank ? { line: curLine, ch: 0 } : end,
+        to: end,
+        text: blank ? stamp : "\n" + stamp,
+      }],
+      cursorLine: curLine + (blank ? 0 : 1),
+      cursorCh: stamp.length,
+    };
+  }
+
+  // Unclosed frontmatter fallback: append to document end without blocking
+  if (fm.unclosed) {
+    const line = lines[lastIdx];
+    const blank = !line.trim();
+    const end = { line: lastIdx, ch: line.length };
+    return {
+      blocked: false,
+      edits: [{
+        from: blank ? { line: lastIdx, ch: 0 } : end,
+        to: end,
+        text: blank ? stamp : "\n" + stamp,
+      }],
+      cursorLine: lastIdx + (blank ? 0 : 1),
+      cursorCh: stamp.length,
+    };
+  }
+
+  // Cursor is already in body region (e.g., on a body heading or horizontal rule): insert right below
+  if (curLine >= bodyStart) {
+    const line = lines[curLine];
+    const end = { line: curLine, ch: line.length };
+    return {
+      blocked: false,
+      edits: [{
+        from: end,
+        to: end,
+        text: "\n" + stamp,
+      }],
+      cursorLine: curLine + 1,
+      cursorCh: stamp.length,
+    };
+  }
+
+  // Cursor is inside frontmatter, timeline, or timeline separator: redirect insertion into body
+  if (section.found && section.separatorLine === -1 && bodyStart >= lines.length) {
+    const lastLine = lines[lastIdx];
+    const lastBlank = !lastLine.trim();
+    const prevBlank = lastIdx > 0 && !lines[lastIdx - 1].trim();
+    const end = { line: lastIdx, ch: lastLine.length };
+    let prefix;
+    let addedLines;
+    if (lastBlank) {
+      prefix = prevBlank ? "---\n" : "\n---\n";
+      addedLines = prevBlank ? 1 : 2;
+    } else {
+      prefix = "\n\n---\n";
+      addedLines = 3;
+    }
+    return {
+      blocked: false,
+      edits: [{
+        from: lastBlank ? { line: lastIdx, ch: 0 } : end,
+        to: end,
+        text: prefix + stamp,
+      }],
+      cursorLine: lastIdx + addedLines,
+      cursorCh: stamp.length,
+    };
+  }
+
+  if (bodyStart >= lines.length) {
+    const end = { line: lastIdx, ch: lines[lastIdx].length };
+    return {
+      blocked: false,
+      edits: [{
+        from: end,
+        to: end,
+        text: "\n" + stamp,
+      }],
+      cursorLine: lastIdx + 1,
+      cursorCh: stamp.length,
+    };
+  }
+
+  let lastNonBlank = -1;
+  for (let i = lastIdx; i >= bodyStart; i--) {
+    if (lines[i].trim()) {
+      lastNonBlank = i;
+      break;
+    }
+  }
+  if (lastNonBlank === -1) {
+    const line = lines[bodyStart];
+    return {
+      blocked: false,
+      edits: [{
+        from: { line: bodyStart, ch: 0 },
+        to: { line: bodyStart, ch: line.length },
+        text: stamp,
+      }],
+      cursorLine: bodyStart,
+      cursorCh: stamp.length,
+    };
+  }
+
+  const nextLineIdx = lastNonBlank + 1;
+  if (nextLineIdx < lines.length && !lines[nextLineIdx].trim()) {
+    const nextLine = lines[nextLineIdx];
+    return {
+      blocked: false,
+      edits: [{
+        from: { line: nextLineIdx, ch: 0 },
+        to: { line: nextLineIdx, ch: nextLine.length },
+        text: stamp,
+      }],
+      cursorLine: nextLineIdx,
+      cursorCh: stamp.length,
+    };
+  }
+
+  const targetLine = lines[lastNonBlank];
+  const end = { line: lastNonBlank, ch: targetLine.length };
   return {
+    blocked: false,
     edits: [{
-      from: blank ? { line: cursor.line, ch: 0 } : end,
+      from: end,
       to: end,
-      text: blank ? stamp : "\n" + stamp,
+      text: "\n" + stamp,
     }],
-    cursorLine: cursor.line + (blank ? 0 : 1),
+    cursorLine: lastNonBlank + 1,
     cursorCh: stamp.length,
   };
 }
@@ -1259,13 +1488,9 @@ function extractDocumentTags(lines, fmEndLine, bodyStart) {
   const reInlineTag = /(?:^|[\s(（[【,;，；])#([^\s#.,;:!?()[\]{}<>"'`，。；：！？（）【】]+)/g;
   for (let i = bodyStart; i < lines.length; i++) {
     const line = lines[i] || "";
-    const marker = /^ {0,3}(~{3,}|[`]{3,})(.*)$/.exec(line);
-    if (marker) {
-      if (!fence) fence = marker[1];
-      else if (fence[0] === marker[1][0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
-      continue;
-    }
-    if (fence) continue;
+    const wasInside = Boolean(fence);
+    fence = readBodyFence(line, fence);
+    if (wasInside || fence) continue;
     const withoutCode = line.replace(/`[^`]*`/g, " ");
     let m;
     while ((m = reInlineTag.exec(withoutCode)) !== null) {
@@ -1575,6 +1800,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     if (entry.markedPlan) consumedPlans.delete(entry.markedPlan);
   };
   const events = [];
+  const closedByNextStart = new Set();
   const warnings = [];
   const markedPlanCandidates = new Map();
   const todayMarkedMap = new Map();
@@ -1977,6 +2203,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     } else {
       markDownPairClosed(pendingOpen.downPair, nextStartAbs);
       events.push(finalized.event);
+      closedByNextStart.add(finalized.event);
       advanceEndAnchorFromMain(nextStartAbs, null, null);
     }
     pendingOpen = null;
@@ -2777,7 +3004,8 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     failPendingInt("int 之后缺少带开始时间的后续事项");
   }
 
-  events.sort(
+  const expandedEvents = expandDualSubProjectEvents(events, dayBaseAbs);
+  expandedEvents.sort(
     (a, b) =>
       a.endAbs - b.endAbs ||
       Number(Boolean(a.isCompanion)) - Number(Boolean(b.isCompanion)) ||
@@ -2791,7 +3019,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     else markedPlans.set(key, entry);
   }
   return {
-    events, warnings, latestTimelineMin, intGapAnchors, upPairs: up.pairs, downPairs: down.pairs,
+    events: expandedEvents, sourceEvents: events, closedByNextStart, warnings, latestTimelineMin, intGapAnchors, upPairs: up.pairs, downPairs: down.pairs,
     claimedMarkedKeys,
     carry: {
       dayIndex: doc.dayIndex, date: doc.date, endAbs: producedEndAbs,
@@ -2822,12 +3050,17 @@ function parseMultiDayLogs(dayFiles) {
     .sort((a, b) => a.dayIndex - b.dayIndex);
 
   const days = [];
+  const companionOrder = new Map();
   let previous;
   for (const doc of normalized) {
     const section = findTimelineSection(doc.lines, doc.fmEndLine);
     const hourLines = extractHourLines(doc.lines, section);
     const prior = previous?.dayIndex === doc.dayIndex - 1 ? previous : undefined;
-    const { events, warnings, latestTimelineMin, intGapAnchors, carry } = parseTimelineRows(doc, hourLines, null, prior);
+    const { events, sourceEvents, warnings, latestTimelineMin, intGapAnchors, carry } =
+      parseTimelineRows(doc, hourLines, null, prior);
+    for (const ev of sourceEvents) {
+      if (ev.isCompanion) companionOrder.set(ev, companionOrder.size);
+    }
     previous = carry;
     if (section.truncatedByStampLine !== -1) {
       const stampRaw = doc.lines[section.truncatedByStampLine].trim();
@@ -2867,8 +3100,13 @@ function parseMultiDayLogs(dayFiles) {
     }
 
     // Single primary nocturnal in-bed segment (supports both cross-day and same-day sleep)
-    const primaryInBed = selectPrimaryInBedSleep(events);
-    if (primaryInBed) primaryInBed.isSleepInBed = true;
+    const primaryInBed = selectPrimaryInBedSleep(logicalEvents(events));
+    if (primaryInBed) {
+      primaryInBed.isSleepInBed = true;
+      for (const ev of events) {
+        if (ev.sourceEvent === primaryInBed) ev.isSleepInBed = true;
+      }
+    }
     const inBedSleepMin = primaryInBed ? primaryInBed.durationMin : null;
 
     const bodyStart = bodyStartLine(section, doc.fmEndLine);
@@ -2878,7 +3116,7 @@ function parseMultiDayLogs(dayFiles) {
       path: doc.path,
       weekday: doc.props["星期"] || "",
       latestTimelineMin,
-      latestBodyMin: latestBodyStamp(doc.lines, bodyStart),
+      latestBodyMin: scanBodyStamps(doc.lines, bodyStart).latest,
       createdMin: section.found
         ? parseClockMinutes(RE_HEADING_TIMELINE.exec(doc.lines[section.headingLine].trim())?.[1])
         : null,
@@ -2907,8 +3145,11 @@ function parseMultiDayLogs(dayFiles) {
     });
   }
 
-  // A7: split cross-midnight events into natural-day bar segments for SVG rendering,
-  // enforcing main-over-companion coloring priority (earlier companion wins among companions).
+  // A7: enforce main-over-companion priority on the global absolute-minute axis
+  // (earlier companion wins among companions), splitting companion events into
+  // covered pieces (`isCompanion: true`, `effectiveDurationMin: 0`) and uncovered
+  // pieces (`isCompanion: false`, equal to main events in details and statistics),
+  // while projecting natural-day slices into `dayBarSegments`.
   const addOccupiedInterval = (occupied, start, end) => {
     if (!(end > start)) return;
     occupied.push([start, end]);
@@ -2923,106 +3164,158 @@ function parseMultiDayLogs(dayFiles) {
     occupied.length = 0;
     occupied.push(...merged);
   };
-  const subtractOccupiedIntervals = (start, end, occupied) => {
-    if (!(end > start)) return [];
+  const partitionIntervalByOccupied = (start, end, occupied, zeroPoints) => {
+    if (!(end > start)) {
+      const isCoveredZero =
+        zeroPoints.has(start) ||
+        occupied.some(([occS, occE]) => occS < start && start < occE);
+      return [{ start, end, covered: isCoveredZero }];
+    }
+    const pieces = [];
     let cursor = start;
-    const remainders = [];
-    for (const [occStart, occEnd] of occupied) {
-      if (occEnd <= cursor) continue;
-      if (occStart >= end) break;
-      if (occStart > cursor) remainders.push([cursor, Math.min(occStart, end)]);
-      cursor = Math.max(cursor, occEnd);
+    for (const [occS, occE] of occupied) {
+      if (occE <= cursor) continue;
+      if (occS >= end) break;
+      if (occS > cursor) {
+        pieces.push({ start: cursor, end: Math.min(occS, end), covered: false });
+      }
+      const covStart = Math.max(cursor, occS);
+      const covEnd = Math.min(end, occE);
+      if (covEnd > covStart) {
+        pieces.push({ start: covStart, end: covEnd, covered: true });
+      }
+      cursor = Math.max(cursor, covEnd);
       if (cursor >= end) break;
     }
-    if (cursor < end) remainders.push([cursor, end]);
-    return remainders;
+    if (cursor < end) {
+      pieces.push({ start: cursor, end, covered: false });
+    }
+    return pieces;
   };
 
   const dayByIndex = new Map();
-  const bucketsByDay = new Map();
   for (const day of days) {
     day.dayBarSegments = [];
     dayByIndex.set(day.dayIndex, day);
-    bucketsByDay.set(day.dayIndex, { main: [], companions: [] });
   }
-  let compSeq = 0;
-  const pushNaturalSeg = (targetDayIndex, seg, sourceEvent) => {
-    const bucket = bucketsByDay.get(targetDayIndex);
-    if (!bucket) return;
-    if (sourceEvent.isCompanion) {
-      bucket.companions.push({ seg, sourceEvent, seq: ++compSeq });
-    } else {
-      bucket.main.push(seg);
+  const pushNaturalBarSlices = (seg, anchorDayIndex) => {
+    const startDayIndex = Math.floor(seg.startAbs / 1440);
+    const endDayIndex = seg.endAbs > seg.startAbs ? Math.floor((seg.endAbs - 1) / 1440) : startDayIndex;
+    const minDay = Math.min(startDayIndex, anchorDayIndex);
+    const maxDay = Math.max(endDayIndex, anchorDayIndex);
+    for (let dIdx = minDay; dIdx <= maxDay; dIdx++) {
+      const targetDay = dayByIndex.get(dIdx);
+      if (!targetDay) continue;
+      const baseAbs = dIdx * 1440;
+      const s = Math.max(0, seg.startAbs - baseAbs);
+      const e = Math.min(1440, seg.endAbs - baseAbs);
+      if (!(e > s)) continue;
+      targetDay.dayBarSegments.push({
+        ...seg,
+        startMinOfDay: s,
+        endMinOfDay: e,
+        durationMin: e - s,
+        startLabel: formatHHmm(s),
+        endLabel: e === 1440 ? "24:00" : formatHHmm(e),
+      });
     }
   };
+
+  const absOccupied = [];
+  const mainZeroPoints = new Set();
+  const pendingCompanionEntries = [];
+  const nextEventsByDay = new Map();
+  let seqCounter = 0;
+
   for (const day of days) {
-    const dayBaseAbs = day.dayIndex * 1440;
-    const prevDay = dayByIndex.get(day.dayIndex - 1) || null;
-    const prevDayBaseAbs = prevDay ? prevDay.dayIndex * 1440 : null;
+    const bucket = [];
+    nextEventsByDay.set(day.dayIndex, bucket);
     for (const ev of day.events) {
-      ev.effectiveDurationMin = ev.isCompanion ? 0 : ev.durationMin;
-      if (ev.crossDay === true) {
-        if (prevDay && ev.startAbs < dayBaseAbs) {
-          const prevStart = Math.max(0, ev.startAbs - prevDayBaseAbs);
-          pushNaturalSeg(
-            prevDay.dayIndex,
-            {
-              ...ev,
-              startMinOfDay: prevStart,
-              endMinOfDay: 1440,
-              durationMin: 1440 - prevStart,
-              startLabel: formatHHmm(prevStart),
-              endLabel: "24:00",
-            },
-            ev
-          );
-        }
-        if (ev.endMinOfDay > 0) {
-          pushNaturalSeg(
-            day.dayIndex,
-            {
-              ...ev,
-              startMinOfDay: 0,
-              endMinOfDay: ev.endMinOfDay,
-              durationMin: ev.endMinOfDay,
-              startLabel: "00:00",
-              endLabel: ev.endLabel,
-            },
-            ev
-          );
+      const origSeq = seqCounter++;
+      if (!ev.isCompanion) {
+        ev.effectiveDurationMin = ev.durationMin;
+        bucket.push({ ev, origSeq });
+        if (ev.endAbs > ev.startAbs) {
+          addOccupiedInterval(absOccupied, ev.startAbs, ev.endAbs);
+          pushNaturalBarSlices(ev, day.dayIndex);
+        } else if (ev.endAbs === ev.startAbs) {
+          mainZeroPoints.add(ev.startAbs);
         }
       } else {
-        pushNaturalSeg(day.dayIndex, ev, ev);
+        pendingCompanionEntries.push({
+          day,
+          ev,
+          owner: ev.sourceEvent || ev,
+          origSeq,
+        });
       }
     }
   }
-  for (const day of days) {
-    const bucket = bucketsByDay.get(day.dayIndex);
-    const occupied = [];
-    for (const seg of bucket.main) {
-      day.dayBarSegments.push(seg);
-      addOccupiedInterval(occupied, seg.startMinOfDay, seg.endMinOfDay);
-    }
-    bucket.companions.sort(
-      (a, b) => a.sourceEvent.startAbs - b.sourceEvent.startAbs || a.seq - b.seq
-    );
-    for (const { seg, sourceEvent } of bucket.companions) {
-      const remainders = subtractOccupiedIntervals(seg.startMinOfDay, seg.endMinOfDay, occupied);
-      for (const [s, e] of remainders) {
-        const dur = e - s;
-        if (!(dur > 0)) continue;
-        day.dayBarSegments.push({
-          ...seg,
-          startMinOfDay: s,
-          endMinOfDay: e,
-          durationMin: dur,
-          startLabel: formatHHmm(s),
-          endLabel: e === 1440 ? "24:00" : formatHHmm(e),
-        });
-        sourceEvent.effectiveDurationMin += dur;
-        addOccupiedInterval(occupied, s, e);
+
+  pendingCompanionEntries.sort(
+    // Both halves of a dual companion keep the priority of the original unsplit occurrence.
+    (a, b) =>
+      a.owner.startAbs - b.owner.startAbs ||
+      a.owner.endAbs - b.owner.endAbs ||
+      (companionOrder.get(a.owner) ?? 0) - (companionOrder.get(b.owner) ?? 0) ||
+      a.ev.startAbs - b.ev.startAbs ||
+      a.ev.endAbs - b.ev.endAbs ||
+      a.origSeq - b.origSeq
+  );
+
+  for (const { day, ev, owner, origSeq } of pendingCompanionEntries) {
+    const dayBaseAbs = day.dayIndex * 1440;
+    const pieces = partitionIntervalByOccupied(ev.startAbs, ev.endAbs, absOccupied, mainZeroPoints);
+    const bucket = nextEventsByDay.get(day.dayIndex);
+    pieces.forEach((piece, idx) => {
+      const dur = piece.end - piece.start;
+      const startCrossDay = piece.start < dayBaseAbs;
+      const endCrossDay = piece.end < dayBaseAbs;
+      const isFirst = idx === 0;
+      const isLast = idx === pieces.length - 1;
+      const pieceEv = {
+        ...ev,
+        sourceEvent: owner,
+        fromCompanion: true,
+        isCompanion: piece.covered,
+        startAbs: piece.start,
+        endAbs: piece.end,
+        startMinOfDay: startCrossDay ? 0 : piece.start - dayBaseAbs,
+        endMinOfDay: piece.end <= dayBaseAbs ? 0 : piece.end - dayBaseAbs,
+        durationMin: dur,
+        effectiveDurationMin: piece.covered ? 0 : dur,
+        crossDay: startCrossDay,
+        startLabel: (startCrossDay ? "前日 " : "") + formatHHmm(piece.start),
+        endLabel: (endCrossDay ? "前日 " : "") + formatHHmm(piece.end),
+        planStartMin: isFirst ? ev.planStartMin : null,
+        planStartAbs: isFirst ? ev.planStartAbs : null,
+        planStartDelta: isFirst ? ev.planStartDelta : null,
+        planEndMin: isLast ? ev.planEndMin : null,
+        planEndAbs: isLast ? ev.planEndAbs : null,
+        planEndDelta: isLast ? ev.planEndDelta : null,
+      };
+      bucket.push({ ev: pieceEv, origSeq });
+      if (!piece.covered) {
+        if (dur > 0) {
+          addOccupiedInterval(absOccupied, piece.start, piece.end);
+          pushNaturalBarSlices(pieceEv, day.dayIndex);
+        } else {
+          mainZeroPoints.add(piece.start);
+        }
       }
-    }
+    });
+  }
+
+  for (const day of days) {
+    const bucket = nextEventsByDay.get(day.dayIndex) || [];
+    bucket.sort(
+      (a, b) =>
+        a.ev.startAbs - b.ev.startAbs ||
+        Number(Boolean(a.ev.isCompanion)) - Number(Boolean(b.ev.isCompanion)) ||
+        a.ev.endAbs - b.ev.endAbs ||
+        a.origSeq - b.origSeq
+    );
+    day.events = bucket.map((item) => item.ev);
     day.dayBarSegments.sort(
       (a, b) => a.startMinOfDay - b.startMinOfDay || a.endMinOfDay - b.endMinOfDay
     );
@@ -3476,6 +3769,10 @@ module.exports = {
   findTimelineSection,
   parseEventToken,
   extractMainTitle,
+  extractSubTitle,
+  splitDualSubProjectTitle,
+  logicalEvents,
+  resolvePriorContext,
   stripTrailingLinkMarker,
   formatEventDisplayTitle,
   validateProjectShortName,
@@ -3506,7 +3803,7 @@ const {
   resolveTimelinePairs, stripTrailingLinkMarker,
   dateKeyToDayIndex, parseClockMinutes, parseEventToken, validateProjectShortName,
   applyTextEdits, insertLinesEdit, lineEdit, buildTimelineSectionLines,
-  parseTimelineRows, parseMultiDayLogs, formatHHmm,
+  parseTimelineRows, parseMultiDayLogs, logicalEvents, resolvePriorContext, formatHHmm,
 } = __localRequire("./core/parser.js");
 
 const RE_CLOCK = "(?:[01]\\d|2[0-3]):?[0-5]\\d";
@@ -4051,6 +4348,104 @@ function planSnapshot(content, date, options = {}) {
   return current;
 }
 
+const RE_BARE_RANGE_SORT = /^([0-5]\d)\.([0-5]\d)$/;
+const RE_BARE_START_SORT = /^([0-5]\d)$/;
+
+function getActualTokenTiming(token) {
+  if (!token) return null;
+  if (token.kind === "close-only" || token.kind === "companion-close") {
+    const m = token.endMin ?? token.actualEndMin;
+    return m != null ? { minute: m, isClose: true } : null;
+  }
+  if (token.kind === "event" || (token.kind === "companion-event" && !token.isInterpolated)) {
+    if (token.actualStartMin != null) {
+      return { minute: token.actualStartMin, isClose: false };
+    }
+    if (token.actualEndMin != null) {
+      return { minute: token.actualEndMin, isClose: true };
+    }
+    return null;
+  }
+  if (token.kind === "warning") {
+    let m = RE_BARE_RANGE_SORT.exec(token.raw);
+    if (m) return { minute: Number(m[1]), isClose: false };
+    m = RE_BARE_START_SORT.exec(token.raw);
+    if (m) return { minute: Number(m[1]), isClose: false };
+  }
+  return null;
+}
+
+function isInterpolatedActualToken(token) {
+  if (!token) return false;
+  return (
+    token.kind === "interpolated" ||
+    (token.kind === "companion-event" && Boolean(token.isInterpolated)) ||
+    (token.kind === "warning" && token.raw === "int")
+  );
+}
+
+function sortActualTokens(tokens, pairedPlanTokens = null, earlierEnds = null, misplaced = new Set(), keepCompanions = false) {
+  if (!Array.isArray(tokens) || tokens.length <= 1) return tokens || [];
+  const groups = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (isInterpolatedActualToken(token)) {
+      const prev = groups[groups.length - 1];
+      if (prev && prev.bucket <= 1) {
+        prev.tokens.push(token);
+      } else {
+        groups.push({ bucket: 0, minute: -1, closeRank: 0, order: i, tokens: [token] });
+      }
+      continue;
+    }
+    if (token.kind === "plan-only" && pairedPlanTokens?.has(token)) {
+      const pair = pairedPlanTokens.get(token);
+      const ownerGroup = pair?.refToken
+        ? groups.find((g) => g.tokens.some((tok) => tok === pair.refToken || tok.companions?.includes(pair.refToken)))
+        : null;
+      if (ownerGroup) {
+        ownerGroup.tokens.push(token);
+        continue;
+      }
+      const prev = groups[groups.length - 1];
+      if (prev && prev.bucket <= 1) {
+        prev.tokens.push(token);
+      } else {
+        groups.push({ bucket: 0, minute: -1, closeRank: 0, order: i, tokens: [token] });
+      }
+      continue;
+    }
+    const timing = getActualTokenTiming(token);
+    if (timing) {
+      groups.push({
+        bucket: 1,
+        minute: timing.minute,
+        closeRank: timing.isClose && (misplaced.has(token) ||
+          (token.kind === "close-only" && earlierEnds?.has(timing.minute))) ? 0 : 1,
+        order: i,
+        tokens: [token],
+      });
+    } else {
+      groups.push({ bucket: 2, minute: 99, closeRank: 2, order: i, tokens: [token] });
+    }
+  }
+  const compare = (a, b) =>
+    a.bucket - b.bucket || a.minute - b.minute || a.closeRank - b.closeRank || a.order - b.order;
+  if (!keepCompanions) return groups.sort(compare).flatMap((g) => g.tokens);
+
+  // Moving a standalone companion can change the anchor for int, a named
+  // end or a bare start. Retry only the runs on either side of each one.
+  const ordered = [];
+  let start = 0;
+  for (let i = 0; i <= groups.length; i++) {
+    if (i < groups.length && !groups[i].tokens[0].kind.startsWith("companion-")) continue;
+    ordered.push(...groups.slice(start, i).sort(compare));
+    if (i < groups.length) ordered.push(groups[i]);
+    start = i + 1;
+  }
+  return ordered.flatMap((g) => g.tokens);
+}
+
 function planTokenSortKey(token) {
   const primary = token?.planStartMin ?? token?.planEndMin ?? 99;
   const secondary = token?.planEndMin ?? token?.planStartMin ?? 99;
@@ -4068,6 +4463,175 @@ function sortPlanRaws(raws, hour) {
     .map((raw, order) => ({ raw, order, parsed: parseEventToken(raw, hour) }))
     .sort(comparePlanItems)
     .map((item) => item.raw);
+}
+
+function formatHourRow(row, tokens) {
+  const prefix = row.text.slice(0, row.hourSpan.to);
+  return prefix + " " + tokens.map((token) => token.raw).join("  ");
+}
+
+function orderHourTokens(row, parsed, keepCompanions = false) {
+  const paired = parsed.downPairs.byPlanToken;
+  const leading = [], actual = [], trailing = [], plans = [];
+  let lastActual = row.tokens.length - 1;
+  while (lastActual >= 0 && row.tokens[lastActual].kind === "plan-only") lastActual--;
+  row.tokens.forEach((token, i) => {
+    const pair = paired.get(token);
+    if (!pair && token.kind === "plan-only") {
+      plans.push({ parsed: token, order: i });
+    } else if (pair && pair.bareLine.hour < row.hour && pair.endHour != null && pair.endHour < row.hour) {
+      leading.push(token);
+    } else if (pair && pair.bareLine.hour === row.hour && i > lastActual &&
+      (pair.isBare || (pair.refToken.actualStartMin != null && pair.refToken.actualEndMin == null))) {
+      trailing.push(token);
+    } else {
+      actual.push(token);
+    }
+  });
+  if (!plans.some(({ parsed: token }) => parsed.upPairs.byPlanToken.has(token))) {
+    plans.sort(comparePlanItems);
+  }
+
+  // A same-minute close normally follows its own start. Only give priority
+  // to a close at the boundary of an earlier open (including a carried one).
+  const earlierEnds = new Set();
+  for (const ev of logicalEvents(parsed.events)) {
+    if (ev.closeLineNumber === row.lineNumber && ev.startAbs < ev.endAbs && !ev.isCompanion) {
+      earlierEnds.add(ev.endMinOfDay % 60);
+    }
+  }
+  // A late end may itself have been rejected, or may have interrupted
+  // the start at the same minute. Leave valid zero-length pairs in order.
+  const warned = new Set(parsed.warnings.filter((w) => w.lineNumber === row.lineNumber).map((w) => w.raw));
+  const interruptedStarts = new Set(actual.filter((t) => warned.has(t.raw) && t.actualStartMin != null && t.actualEndMin == null)
+    .map((t) => t.actualStartMin));
+  const misplaced = new Set(actual.filter((t) => warned.has(t.raw) || interruptedStarts.has(t.actualEndMin)));
+  return [...leading, ...sortActualTokens(actual, paired, earlierEnds, misplaced, keepCompanions), ...trailing,
+    ...plans.map((item) => item.parsed)];
+}
+
+function keepsReferenceTargets(before, after) {
+  for (const pairs of ["downPairs", "upPairs"]) {
+    for (const [ref, pair] of before[pairs].byRefToken) {
+      const next = after[pairs].byRefToken.get(ref);
+      if (!next || next.planTokens.length !== pair.planTokens.length ||
+          pair.planTokens.some((plan, i) => next.planTokens[i] !== plan)) return false;
+    }
+  }
+  return true;
+}
+
+function timelineMeaning(parsed) {
+  const { endAbs, mainEndAbs, open, companions } = parsed.carry;
+  // Omit source positions and parser back-references on unfinished items.
+  const pending = (item) => item && [
+    item.title, item.startAbs, item.linkMarker, item.inlineCategory, item.planStartMin,
+    item.planEndMin, item.linkedPlanStartAbs, item.linkedPlanEndAbs, item.raw,
+  ];
+  return JSON.stringify([parsed.events, endAbs, mainEndAbs, pending(open), companions.map(pending)]);
+}
+
+function containsAll(items, subset, key) {
+  const counts = new Map();
+  for (const item of items) {
+    const id = key(item);
+    counts.set(id, (counts.get(id) || 0) + 1);
+  }
+  for (const item of subset) {
+    const id = key(item);
+    if (!counts.get(id)) return false;
+    counts.set(id, counts.get(id) - 1);
+  }
+  return true;
+}
+
+// A repair can add missing intervals. Compare resolved occurrences one by
+// one, including duplicates, independently of display order and split points.
+function keepsHourMeaning(before, after, original, row) {
+  if (!containsAll(before.warnings, after.warnings,
+    (w) => JSON.stringify([w.date, w.lineNumber, w.raw, w.reason]))) return false;
+  if (!keepsReferenceTargets(before, after)) return false;
+  if (timelineMeaning(before) === timelineMeaning(after)) return true;
+
+  const fixedStart = (ev) => original.warnings.some((w) =>
+    w.date === ev.originDate && w.lineNumber === ev.lineNumber && w.raw === ev.raw);
+  const repairedStarts = new Set(after.sourceEvents.filter(fixedStart).map((ev) => ev.startAbs));
+  const recovered = before.sourceEvents.filter((ev) => before.closedByNextStart.has(ev) &&
+    ev.closeLineNumber === row.lineNumber && fixedStart(ev));
+  if (after.warnings.length === before.warnings.length && !recovered.length) return false;
+
+  const required = before.sourceEvents.filter((ev) => {
+    // Inserting a previously rejected start can move a provisional end.
+    if (before.closedByNextStart.has(ev) && after.sourceEvents.some((next) =>
+      after.closedByNextStart.has(next) && next.raw === ev.raw && next.startAbs === ev.startAbs &&
+      repairedStarts.has(next.endAbs))) return false;
+    // A recovered cross-hour open can reclaim its bare close from a
+    // simultaneous start only if that start itself survives.
+    if (ev.durationMin === 0 && recovered.some((open) => open.endAbs === ev.startAbs) &&
+        row.tokens.some((t) => t.kind === "close-only" && ev.raw.endsWith(" -> " + t.raw)) &&
+        after.sourceEvents.some((next) => after.closedByNextStart.has(next) &&
+          next.title === ev.title && next.startAbs === ev.startAbs)) return false;
+    // A point orphaned by an interrupted start may regain its predecessor.
+    if (!ev.hasReliableStart && ev.lineNumber === row.lineNumber &&
+        after.sourceEvents.some((next) => next.hasReliableStart &&
+          next.raw === ev.raw && next.lineNumber === ev.lineNumber &&
+          next.title === ev.title && next.endAbs === ev.endAbs)) return false;
+    return true;
+  });
+  return containsAll(after.sourceEvents, required, (ev) => JSON.stringify([
+    ev.originDate, ev.lineNumber, ev.title, ev.isCompanion, ev.linkMarker, ev.inlineCategory,
+    ev.startAbs, ev.endAbs, ev.hasReliableStart, ev.planStartMin, ev.planEndMin,
+    ev.planStartAbs, ev.planEndAbs, ev.planStartDelta, ev.planEndDelta,
+  ]));
+}
+
+// Use the same parser as statistics and reminders. A candidate can affect
+// later hours through implicit starts, int, companion anchors and plan slots.
+// Reuse token identities so equal titles cannot hide a changed reference.
+function planHourLayout(rows, options, busy = new Set()) {
+  const { date, dayIndex, prior } = resolvePriorContext(options);
+  const draft = rows.slice();
+  const parse = () => parseTimelineRows({ date, dayIndex }, draft, null, prior);
+  const counts = new Map();
+  for (const row of rows) counts.set(row.hour, (counts.get(row.hour) || 0) + 1);
+  const original = parse();
+  let parsed = original;
+  const changed = new Map();
+  const seen = new Set();
+  for (let round = 0; round <= rows.length + 1; round++) {
+    let progress = false;
+    for (let i = 0; i < draft.length; i++) {
+      const row = draft[i];
+      if (row.tokens.length < 2 || counts.get(row.hour) > 1) continue;
+      let tokens, next;
+      const hasCompanion = row.tokens.some((token) => token.kind.startsWith("companion-"));
+      for (const keepCompanions of hasCompanion ? [false, true] : [false]) {
+        const candidate = orderHourTokens(row, parsed, keepCompanions);
+        if (candidate.every((t, idx) => t === row.tokens[idx])) break;
+        draft[i] = { ...row, tokens: candidate };
+        next = parse();
+        if (keepsHourMeaning(parsed, next, original, row)) {
+          tokens = candidate;
+          break;
+        }
+        draft[i] = row;
+      }
+      if (!tokens) continue;
+      changed.set(row.lineNumber, formatHourRow(row, tokens));
+      if (busy.has(row.lineNumber)) {
+        draft[i] = row;
+        continue;
+      }
+      parsed = next;
+      progress = true;
+    }
+    if (!progress) return { original, sorted: changed };
+    const state = JSON.stringify([...changed]);
+    if (seen.has(state)) break;
+    seen.add(state);
+  }
+  // Never write an intermediate permutation if a layout cannot settle.
+  return { original, sorted: new Map() };
 }
 
 function reconcilePlans(content, date, previous = new Map(), busy = new Set(), options = {}) {
@@ -4088,8 +4652,11 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
   const isReversed = (token) => token.actualStartMin != null && token.actualEndMin != null &&
     token.actualEndMin < token.actualStartMin;
 
-  const buildRowContext = (rows) => {
-    const { downPairs, upPairs, claimedMarkedKeys } = resolveTimelinePairs(rows, pairOptions);
+  const buildRowContext = (rows, busyLines = busy) => {
+    const { original, sorted } = cleanupOnly
+      ? { original: resolveTimelinePairs(rows, pairOptions), sorted: new Map() }
+      : planHourLayout(rows, pairOptions, busyLines);
+    const { downPairs, upPairs, claimedMarkedKeys } = original;
     const pairedPlanTokens = downPairs.byPlanToken;
     const upPlans = upPairs.byPlanToken;
     const pairedHours = [
@@ -4121,8 +4688,8 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
       pairedPlanTokens,
       upPlans,
       pairedHours,
+      sorted,
       isLinkedMarkerPlan,
-      isUnexecutedPlan,
       matchesPlanSlot,
     };
   };
@@ -4258,50 +4825,16 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
       if (!actual || exists) known.set(raw, meta);
     }
 
-    return { desired, obsolete, known, obsoleteTokens, missing };
+    return { known, obsoleteTokens, missing };
   };
 
-  const rebuildRowLayout = (row, hour, ctx, obsoleteTokens, missing) => {
-    const { pairedPlanTokens, upPlans, isUnexecutedPlan } = ctx;
-    let lastNonPlanIdx = -1;
-    for (let i = 0; i < row.tokens.length; i++) {
-      if (row.tokens[i].kind !== "plan-only") lastNonPlanIdx = i;
-    }
-    const crossPaired = [];
-    const otherActuals = [];
-    const sameHourTailPaired = [];
-    for (let i = 0; i < row.tokens.length; i++) {
-      const token = row.tokens[i];
-      const pair = pairedPlanTokens.get(token);
-      if (pair && pair.bareLine?.hour < row.hour && pair.endHour != null && pair.endHour < row.hour) {
-        crossPaired.push(token);
-      } else if (
-        pair &&
-        pair.bareLine?.hour === row.hour &&
-        i > lastNonPlanIdx &&
-        (pair.isBare || (pair.refToken && pair.refToken.actualStartMin != null && pair.refToken.actualEndMin == null))
-      ) {
-        sameHourTailPaired.push(token);
-      } else if (token.kind !== "plan-only" || pair) {
-        otherActuals.push(token);
-      }
-    }
-    const keptActuals = [...crossPaired, ...otherActuals, ...sameHourTailPaired];
-    const keptPlans = row.tokens.filter((token) => isUnexecutedPlan(token) && !obsoleteTokens.has(token));
-    // ↑ depends on left-to-right order. Keep the existing plan sequence
-    // intact, including on rows rewritten for unrelated task edits.
-    const preserveOrder = keptPlans.some((token) => upPlans.has(token));
-    const mergedPlans = [
-      ...keptPlans.map((tok, order) => ({ raw: tok.raw, order, parsed: tok })),
-      ...missing.map((raw, i) => ({ raw, order: keptPlans.length + i, parsed: parseEventToken(raw, hour) })),
-    ];
-    if (!preserveOrder) mergedPlans.sort(comparePlanItems);
-    const hourPrefix = row.text.slice(0, row.hourSpan.to);
-    const combined = [...keptActuals.map((tok) => tok.raw), ...mergedPlans.map((tok) => tok.raw)];
-    const rebuilt = combined.length
-      ? hourPrefix + " " + combined.join("  ")
-      : hourPrefix + " ";
-    return { crossPaired, keptPlans, preserveOrder, rebuilt };
+  const rebuildRowLayout = (row, ctx, obsoleteTokens, missing) => {
+    if (!obsoleteTokens.size && !missing.length) return ctx.sorted.get(row.lineNumber) ?? row.text;
+    // First materialize explicit plan edits in place. The stabilization pass
+    // then orders the resulting slots with the new bindings in scope.
+    const kept = row.tokens.filter((tok) => !obsoleteTokens.has(tok));
+    const added = sortPlanRaws(missing, row.hour).map((raw) => ({ raw }));
+    return formatHourRow(row, [...kept, ...added]);
   };
 
   const initCtx = buildRowContext(hourLines);
@@ -4309,58 +4842,33 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
   const rowRewrites = new Map();
   const lockedHours = new Set();
 
-  for (const hour of [...new Set([...previous.keys(), ...hours.keys(), ...initCtx.pairedHours])].sort((a, b) => a - b)) {
+  const candidateHours = [
+    ...new Set([
+      ...previous.keys(),
+      ...hours.keys(),
+      ...initCtx.pairedHours,
+      ...hourLines.map((item) => item.hour),
+    ]),
+  ].sort((a, b) => a - b);
+
+  for (const hour of candidateHours) {
     const matches = hourLines.filter((item) => item.hour === hour);
     const row = matches[0];
     if (matches.length > 1) {
       lockedHours.add(hour);
       continue;
     }
-    const { desired, obsolete, known, obsoleteTokens, missing } = evaluateHourRow(row, hour, initCtx);
+    const { known, obsoleteTokens, missing } = evaluateHourRow(row, hour, initCtx);
 
     if (row) {
-      const { crossPaired, keptPlans, preserveOrder, rebuilt } = rebuildRowLayout(
-        row,
-        hour,
-        initCtx,
-        obsoleteTokens,
-        missing
-      );
-      const pairedNotAtFront =
-        crossPaired.length > 0 &&
-        crossPaired.some((tok, idx) => row.tokens[idx] !== tok);
-      const existingPlansUnsorted = !preserveOrder && keptPlans.some((tok, idx) => {
-        if (idx === 0) return false;
-        return comparePlanItems(
-          { parsed: keptPlans[idx - 1], order: idx - 1 },
-          { parsed: tok, order: idx }
-        ) > 0;
-      });
-      let seenPlan = false;
-      let plansBeforeActual = false;
-      for (const tok of row.tokens) {
-        if (obsoleteTokens.has(tok)) continue;
-        if (initCtx.isUnexecutedPlan(tok)) seenPlan = true;
-        else if (seenPlan) {
-          plansBeforeActual = true;
-          break;
-        }
-      }
-      const needsRewrite = cleanupOnly
-        ? obsoleteTokens.size > 0
-        : (
-          obsoleteTokens.size > 0 ||
-          missing.length > 0 ||
-          pairedNotAtFront ||
-          existingPlansUnsorted ||
-          (!preserveOrder && plansBeforeActual && (desired.size > 0 || obsolete.size > 0))
-        );
+      const rebuilt = rebuildRowLayout(row, initCtx, obsoleteTokens, missing);
+      const needsRewrite = rebuilt !== row.text;
       if (busy.has(row.lineNumber)) {
         deferred ||= needsRewrite;
         lockedHours.add(hour);
         continue;
       }
-      if (needsRewrite && rebuilt !== row.text) {
+      if (needsRewrite) {
         rowRewrites.set(row.lineNumber, { origText: row.text, rebuilt });
       }
     } else if (missing.length) {
@@ -4398,45 +4906,44 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
   // `previous` are cleanly removed without becoming permanent orphans.
   if (edits.length) {
     const origRowsByHour = new Map();
-    const origHourByLine = new Map();
     for (const row of hourLines) {
       const list = origRowsByHour.get(row.hour) ?? [];
       list.push(row);
       origRowsByHour.set(row.hour, list);
-      origHourByLine.set(row.lineNumber, row.hour);
     }
     const insertedByHour = new Map();
     for (const entries of inserts.values()) {
       for (const entry of entries) insertedByHour.set(entry.hour, entry);
     }
 
-    const MAX_STABILIZE_ROUNDS = 6;
+    const seenDrafts = new Set([content]);
+    const maxRounds = Math.max(6, hourLines.length + insertedByHour.size + 1);
     const seenPairedHours = new Set(initCtx.pairedHours);
     let lastDraftCtx = null;
 
-    for (let round = 0; round < MAX_STABILIZE_ROUNDS; round++) {
+    for (let round = 0; ; round++) {
+      if (seenDrafts.has(finalContent) || round >= maxRounds) {
+        // Keep the original text and baseline together if plan edits cycle.
+        return { edits: [], next: new Map(previous), invalid, deferred, content };
+      }
+      seenDrafts.add(finalContent);
       const draftFm = extractFrontmatter(finalContent);
       const draftSection = findTimelineSection(
         draftFm.lines,
         draftFm.unclosed ? draftFm.lines.length - 1 : draftFm.endLine
       );
       const draftHourLines = extractHourLines(draftFm.lines, draftSection);
-      const draftCtx = buildRowContext(draftHourLines);
+      // Inserted hours move line numbers. Keep the cursor lock on its original hour.
+      const draftBusy = new Set(draftHourLines
+        .filter((row) => lockedHours.has(row.hour))
+        .map((row) => row.lineNumber));
+      const draftCtx = buildRowContext(draftHourLines, draftBusy);
       lastDraftCtx = draftCtx;
       for (const h of draftCtx.pairedHours) seenPairedHours.add(h);
 
-      const touchedHours = new Set([
-        ...seenPairedHours,
-        ...insertedByHour.keys(),
-      ]);
-      for (const lineNo of rowRewrites.keys()) {
-        const origHour = origHourByLine.get(lineNo);
-        if (origHour != null) touchedHours.add(origHour);
-      }
-
+      // A changed plan may also release a previously protected row.
       let stabilizedChanged = false;
       for (const dRow of draftHourLines) {
-        if (!touchedHours.has(dRow.hour)) continue;
         const origList = origRowsByHour.get(dRow.hour) || [];
         if (origList.length > 1) continue;
         const origRow = origList[0] || null;
@@ -4445,7 +4952,7 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
 
         const { obsoleteTokens, missing } = evaluateHourRow(dRow, dRow.hour, draftCtx);
         if (cleanupOnly && obsoleteTokens.size === 0) continue;
-        const { rebuilt } = rebuildRowLayout(dRow, dRow.hour, draftCtx, obsoleteTokens, missing);
+        const rebuilt = rebuildRowLayout(dRow, draftCtx, obsoleteTokens, missing);
         if (rebuilt === dRow.text) continue;
 
         if (origRow) {
@@ -4565,6 +5072,19 @@ function taskCompletionBaseKey(task) {
   return JSON.stringify([task.kind, task.targetDate || "", task.name, planSig]);
 }
 
+function taskEventPool(events, date, todayBaseAbs) {
+  return logicalEvents(events)
+    .filter((ev) => !eventBelongsToPrevDayPlan(ev, date, todayBaseAbs))
+    .map((ev) => ({ ev, ...eventClaimedPlanAbs(ev), consumed: false }));
+}
+
+function consumeUnplannedEvent(usableEvents, title, linkMarker) {
+  const hit = usableEvents.find(({ consumed, ev }) => !consumed &&
+    ev.title === title && (ev.linkMarker || null) === (linkMarker || null));
+  if (hit) hit.consumed = true;
+  return hit;
+}
+
 function buildActiveTaskCompletionRecords(content, date, options = {}) {
   const todayIndex = dateKeyToDayIndex(date);
   const { fm, section, tasks } = readDiaryTodos(content, date);
@@ -4574,12 +5094,7 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
 
   const todayBaseAbs = todayIndex * 1440;
   const events = resolveDayClosedEvents(content, date, fm, section, options);
-  const usableEvents = events
-    .filter((ev) => !eventBelongsToPrevDayPlan(ev, date, todayBaseAbs))
-    .map((ev) => {
-      const { startPlanAbs, endPlanAbs } = eventClaimedPlanAbs(ev);
-      return { ev, startPlanAbs, endPlanAbs, consumed: false };
-    });
+  const usableEvents = taskEventPool(events, date, todayBaseAbs);
 
   const records = [];
   const dupCounts = new Map();
@@ -4720,13 +5235,8 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
   };
 
   const matchUnplannedSegment = (seg) => {
-    const hit = usableEvents.find((entry) => {
-      if (entry.consumed) return false;
-      const ev = entry.ev;
-      return ev.title === seg.title && markerMatches(ev, seg.linkMarker);
-    });
+    const hit = consumeUnplannedEvent(usableEvents, seg.title, seg.linkMarker);
     if (hit) {
-      hit.consumed = true;
       seg.matched = true;
       seg.matchedSig = eventSignature(hit.ev);
       return true;
@@ -5312,13 +5822,23 @@ function collectTodayTodoReminders(content, date, options = {}) {
 
   const candidates = [];
   const checkedSlots = [];
-  const openUnmarkedTitleCounts = new Map();
+  const checkedUnplanned = [];
+  const unmarkedTitleCounts = new Map();
 
   for (const task of tasks) {
     if (task.inactive) continue;
     if (task.targetDate && task.targetDate !== date) continue;
     const plans = task.plans && task.plans.length ? task.plans : (task.plan ? [task.plan] : []);
-    if (!plans.length) continue;
+    if (!plans.length) {
+      if (task.status === "x" || task.status === " ") {
+        const linkMarker = extractBareTaskMarker(task);
+        if (!linkMarker) {
+          unmarkedTitleCounts.set(task.title, (unmarkedTitleCounts.get(task.title) || 0) + 1);
+        }
+        if (task.status === "x") checkedUnplanned.push({ title: task.title, linkMarker });
+      }
+      continue;
+    }
 
     if (task.status === "x") {
       for (const seg of plans) {
@@ -5342,7 +5862,7 @@ function collectTodayTodoReminders(content, date, options = {}) {
       const hasEnd = seg.end != null;
       if (!hasStart && !hasEnd) continue;
       if (!seg.linkMarker) {
-        openUnmarkedTitleCounts.set(task.title, (openUnmarkedTitleCounts.get(task.title) || 0) + 1);
+        unmarkedTitleCounts.set(task.title, (unmarkedTitleCounts.get(task.title) || 0) + 1);
       }
       if (!task.reminder) continue;
       const mode = hasStart ? "start" : "end";
@@ -5384,12 +5904,7 @@ function collectTodayTodoReminders(content, date, options = {}) {
   const openAtDayEnd = todayDay?.openAtDayEnd || null;
 
   // Use parseMultiDayLogs authoritative resolved events & openAtDayEnd only (prevents double-consuming prev-day opens)
-  const usableEvents = events
-    .filter((ev) => !eventBelongsToPrevDayPlan(ev, date, todayBaseAbs))
-    .map((ev) => {
-      const { startPlanAbs, endPlanAbs } = eventClaimedPlanAbs(ev);
-      return { ev, startPlanAbs, endPlanAbs, consumed: false };
-    });
+  const usableEvents = taskEventPool(events, date, todayBaseAbs);
 
   let openConsumed = false;
   const openPlanStartAbs =
@@ -5496,10 +6011,16 @@ function collectTodayTodoReminders(content, date, options = {}) {
     matchFallbackSlot(slot, false);
   }
 
+  // A checked task without a plan still owns one closed occurrence.
+  // Pending unplanned tasks also make a cross-hour guess ambiguous.
+  for (const slot of checkedUnplanned) {
+    consumeUnplannedEvent(usableEvents, slot.title, slot.linkMarker);
+  }
+
   // Pass 3: Fallback match remaining open reminder candidates (cross-hour allowed only for unique unmarked title)
   for (const cand of candidates) {
     if (cand.completed) continue;
-    const isUniqueUnmarked = !cand.linkMarker && (openUnmarkedTitleCounts.get(cand.title) || 0) === 1;
+    const isUniqueUnmarked = !cand.linkMarker && (unmarkedTitleCounts.get(cand.title) || 0) === 1;
     if (matchFallbackSlot(cand, isUniqueUnmarked)) cand.completed = true;
   }
 
@@ -5540,9 +6061,34 @@ function formatTodoReminderDigest(items) {
     .join("\n");
 }
 
+function sortTimelineHourLines(content, date, options = {}) {
+  const fm = extractFrontmatter(content);
+  const section = findTimelineSection(fm.lines, fm.unclosed ? fm.lines.length - 1 : fm.endLine);
+  if (!section.found) return { edits: [], content, changedHours: [] };
+  const pairOptions = {
+    date,
+    prior: options.prior,
+    prevContent: options.prevContent,
+    prevDate: options.prevDate,
+  };
+  const rows = extractHourLines(fm.lines, section);
+  const { sorted } = planHourLayout(rows, pairOptions);
+  const edits = [];
+  const changedHours = [];
+  for (const row of rows) {
+    const rebuilt = sorted.get(row.lineNumber);
+    if (rebuilt == null || rebuilt === row.text) continue;
+    edits.push(lineEdit(row.lineNumber, row.text, rebuilt));
+    changedHours.push(row.hour);
+  }
+  changedHours.sort((a, b) => a - b);
+  return { edits, content: edits.length ? applyTextEdits(content, edits) : content, changedHours };
+}
+
 module.exports = {
   stripTrailingReminder, splitTaskPlan, parseTaskLine, readDiaryTodos, targetCountdown, parseMonthIndex,
   closePendingTasks, buildTodayTaskLines, addMonthTasks, planSnapshot, reconcilePlans,
+  sortActualTokens, sortTimelineHourLines,
   todoCompletionSnapshot, reconcilePendingWithDocument, reconcileTodoAutoComplete, reconcileAutoCompleteAfterEdits,
   reconcilePlansWithAutoComplete,
   collectTodayTodoReminders, formatTodoReminderDigest,

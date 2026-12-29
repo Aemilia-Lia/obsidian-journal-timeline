@@ -253,6 +253,78 @@ function extractMainTitle(title) {
   return index > 0 ? text.slice(0, index).trimEnd() : text;
 }
 
+function extractSubTitle(title) {
+  const text = String(title || "").trim();
+  const index = text.search(/[:：]/);
+  return index > 0 ? text.slice(index + 1).trim() : "";
+}
+
+function splitDualSubProjectTitle(title) {
+  const text = String(title || "").trim();
+  const colonIdx = text.search(/[:：]/);
+  if (colonIdx <= 0) return null;
+  const mainPart = text.slice(0, colonIdx);
+  const colonChar = text[colonIdx];
+  const subPart = text.slice(colonIdx + 1);
+  if (!mainPart.trim() || !subPart.includes("/")) return null;
+  const rawParts = subPart.split("/");
+  if (rawParts.length !== 2) return null;
+  const first = rawParts[0].trim();
+  const second = rawParts[1].trim();
+  if (!first || !second || (/^\d+$/.test(first) && /^\d/.test(second))) return null;
+  return [`${mainPart}${colonChar}${first}`, `${mainPart}${colonChar}${second}`];
+}
+
+// Both halves share the unsplit event, including its original plan and clock boundaries.
+function logicalEvents(events) {
+  return [...new Set(events.map((ev) => ev.sourceEvent || ev))];
+}
+
+function expandDualSubProjectEvents(events, dayBaseAbs) {
+  const expanded = [];
+  for (const ev of events || []) {
+    const pair = splitDualSubProjectTitle(ev.title);
+    if (!pair || !(ev.durationMin >= 2) || ev.startAbs == null || ev.endAbs == null) {
+      expanded.push(ev);
+      continue;
+    }
+    const firstDur = Math.floor(ev.durationMin / 2);
+    const secondDur = ev.durationMin - firstDur;
+    const midAbs = ev.startAbs + firstDur;
+
+    const makeHalf = (title, hStartAbs, hEndAbs, dur, isFirst) => {
+      const startCrossDay = hStartAbs < dayBaseAbs;
+      const endCrossDay = hEndAbs < dayBaseAbs;
+      return {
+        ...ev,
+        title,
+        sourceTitle: ev.title,
+        sourceEvent: ev,
+        startAbs: hStartAbs,
+        endAbs: hEndAbs,
+        startMinOfDay: startCrossDay ? 0 : hStartAbs - dayBaseAbs,
+        endMinOfDay: hEndAbs <= dayBaseAbs ? 0 : hEndAbs - dayBaseAbs,
+        durationMin: dur,
+        crossDay: startCrossDay,
+        startLabel: (startCrossDay ? "前日 " : "") + formatHHmm(hStartAbs),
+        endLabel: (endCrossDay ? "前日 " : "") + formatHHmm(hEndAbs),
+        planStartMin: isFirst ? ev.planStartMin : null,
+        planStartAbs: isFirst ? ev.planStartAbs : null,
+        planStartDelta: isFirst ? ev.planStartDelta : null,
+        planEndMin: isFirst ? null : ev.planEndMin,
+        planEndAbs: isFirst ? null : ev.planEndAbs,
+        planEndDelta: isFirst ? null : ev.planEndDelta,
+      };
+    };
+
+    expanded.push(
+      makeHalf(pair[0], ev.startAbs, midAbs, firstDur, true),
+      makeHalf(pair[1], midAbs, ev.endAbs, secondDur, false)
+    );
+  }
+  return expanded;
+}
+
 function isProtectedPrefixForPlan(prefix) {
   // Guard against numbers, delimiters, and version tags like `v20` / `V12` (A6)
   if (!prefix) return true;
@@ -1061,7 +1133,7 @@ function parseClockMinutes(value) {
 function isTimestampProtected(fm, section, line) {
   const text = fm.lines[line]?.trim() || "";
   return fm.unclosed || line <= fm.endLine ||
-    (section.found && line >= section.headingLine && line <= section.endLine) ||
+    (section.found && line <= section.endLine) ||
     RE_ANY_HEADING.test(text) || RE_HR.test(text);
 }
 
@@ -1070,38 +1142,195 @@ function bodyStartLine(section, fmEndLine) {
   return section.separatorLine >= 0 ? section.separatorLine + 1 : section.endLine + 1;
 }
 
-function latestBodyStamp(lines, start) {
+// A list marker contributes to the indentation of its closing fence.
+function readBodyFence(line, fence) {
+  if (fence) {
+    const close = /^(\s*)(~{3,}|[\x60]{3,})\s*$/.exec(line);
+    if (close && close[1].length >= fence.indent && close[1].length <= fence.indent + 3 &&
+        close[2][0] === fence.marker[0] && close[2].length >= fence.marker.length) return null;
+    return fence;
+  }
+  const open = /^(?:(\s*(?:[-*+]|\d+[.)])\s+)| {0,3})(~{3,}|[\x60]{3,})/.exec(line);
+  return open ? { marker: open[2], indent: open[1]?.length || 0 } : null;
+}
+
+function scanBodyStamps(lines, start, target = -1) {
+  let fenceStart = -1;
   let latest = null;
   let fence = null;
   for (let i = start; i < lines.length; i++) {
-    const marker = /^ {0,3}(~{3,}|[\x60]{3,})(.*)$/.exec(lines[i]);
-    if (marker) {
-      if (!fence) fence = marker[1];
-      else if (fence[0] === marker[1][0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
-      continue;
-    }
-    if (fence) continue;
+    const wasInside = Boolean(fence);
+    fence = readBodyFence(lines[i], fence);
+    if (fence && !wasInside) fenceStart = i;
+    if (wasInside && !fence && target >= fenceStart && target <= i) return { fenceEnd: i };
+    if (wasInside || fence) continue;
     const stamp = RE_BODY_STAMP.exec(lines[i]);
     if (stamp) latest = Math.max(latest ?? 0, parseClockMinutes(stamp[0]));
   }
-  return latest;
+  return { latest, unclosedAt: fence && target >= fenceStart ? fenceStart : null };
 }
 
 function applyBodyTimestamp(content, cursor, now) {
   const fm = extractFrontmatter(content);
   const section = findTimelineSection(fm.lines, fm.endLine);
-  if (isTimestampProtected(fm, section, cursor.line)) return { blocked: true };
   const stamp = formatClockHHmm(now);
-  const line = fm.lines[cursor.line];
-  const blank = !line.trim();
-  const end = { line: cursor.line, ch: line.length };
+  const lines = fm.lines;
+  const lastIdx = Math.max(0, lines.length - 1);
+  let curLine = Math.max(0, Math.min(lastIdx, Number(cursor?.line) || 0));
+  const bodyStart = bodyStartLine(section, fm.endLine);
+  if (!fm.unclosed && bodyStart <= lastIdx) {
+    // A redirect from the header can also land inside an unfinished fence.
+    const target = curLine < bodyStart ? lastIdx : curLine;
+    const { fenceEnd, unclosedAt } = scanBodyStamps(lines, bodyStart, target);
+    if (unclosedAt != null) {
+      const pos = { line: unclosedAt, ch: 0 };
+      return {
+        blocked: false,
+        edits: [{ from: pos, to: pos, text: stamp + "\n" }],
+        cursorLine: unclosedAt,
+        cursorCh: stamp.length,
+      };
+    }
+    if (fenceEnd != null && curLine >= bodyStart) curLine = fenceEnd;
+  }
+
+  // Cursor already in normal body line: insert directly at cursor line
+  if (!isTimestampProtected(fm, section, curLine)) {
+    const line = lines[curLine];
+    const blank = !line.trim();
+    const end = { line: curLine, ch: line.length };
+    return {
+      blocked: false,
+      edits: [{
+        from: blank ? { line: curLine, ch: 0 } : end,
+        to: end,
+        text: blank ? stamp : "\n" + stamp,
+      }],
+      cursorLine: curLine + (blank ? 0 : 1),
+      cursorCh: stamp.length,
+    };
+  }
+
+  // Unclosed frontmatter fallback: append to document end without blocking
+  if (fm.unclosed) {
+    const line = lines[lastIdx];
+    const blank = !line.trim();
+    const end = { line: lastIdx, ch: line.length };
+    return {
+      blocked: false,
+      edits: [{
+        from: blank ? { line: lastIdx, ch: 0 } : end,
+        to: end,
+        text: blank ? stamp : "\n" + stamp,
+      }],
+      cursorLine: lastIdx + (blank ? 0 : 1),
+      cursorCh: stamp.length,
+    };
+  }
+
+  // Cursor is already in body region (e.g., on a body heading or horizontal rule): insert right below
+  if (curLine >= bodyStart) {
+    const line = lines[curLine];
+    const end = { line: curLine, ch: line.length };
+    return {
+      blocked: false,
+      edits: [{
+        from: end,
+        to: end,
+        text: "\n" + stamp,
+      }],
+      cursorLine: curLine + 1,
+      cursorCh: stamp.length,
+    };
+  }
+
+  // Cursor is inside frontmatter, timeline, or timeline separator: redirect insertion into body
+  if (section.found && section.separatorLine === -1 && bodyStart >= lines.length) {
+    const lastLine = lines[lastIdx];
+    const lastBlank = !lastLine.trim();
+    const prevBlank = lastIdx > 0 && !lines[lastIdx - 1].trim();
+    const end = { line: lastIdx, ch: lastLine.length };
+    let prefix;
+    let addedLines;
+    if (lastBlank) {
+      prefix = prevBlank ? "---\n" : "\n---\n";
+      addedLines = prevBlank ? 1 : 2;
+    } else {
+      prefix = "\n\n---\n";
+      addedLines = 3;
+    }
+    return {
+      blocked: false,
+      edits: [{
+        from: lastBlank ? { line: lastIdx, ch: 0 } : end,
+        to: end,
+        text: prefix + stamp,
+      }],
+      cursorLine: lastIdx + addedLines,
+      cursorCh: stamp.length,
+    };
+  }
+
+  if (bodyStart >= lines.length) {
+    const end = { line: lastIdx, ch: lines[lastIdx].length };
+    return {
+      blocked: false,
+      edits: [{
+        from: end,
+        to: end,
+        text: "\n" + stamp,
+      }],
+      cursorLine: lastIdx + 1,
+      cursorCh: stamp.length,
+    };
+  }
+
+  let lastNonBlank = -1;
+  for (let i = lastIdx; i >= bodyStart; i--) {
+    if (lines[i].trim()) {
+      lastNonBlank = i;
+      break;
+    }
+  }
+  if (lastNonBlank === -1) {
+    const line = lines[bodyStart];
+    return {
+      blocked: false,
+      edits: [{
+        from: { line: bodyStart, ch: 0 },
+        to: { line: bodyStart, ch: line.length },
+        text: stamp,
+      }],
+      cursorLine: bodyStart,
+      cursorCh: stamp.length,
+    };
+  }
+
+  const nextLineIdx = lastNonBlank + 1;
+  if (nextLineIdx < lines.length && !lines[nextLineIdx].trim()) {
+    const nextLine = lines[nextLineIdx];
+    return {
+      blocked: false,
+      edits: [{
+        from: { line: nextLineIdx, ch: 0 },
+        to: { line: nextLineIdx, ch: nextLine.length },
+        text: stamp,
+      }],
+      cursorLine: nextLineIdx,
+      cursorCh: stamp.length,
+    };
+  }
+
+  const targetLine = lines[lastNonBlank];
+  const end = { line: lastNonBlank, ch: targetLine.length };
   return {
+    blocked: false,
     edits: [{
-      from: blank ? { line: cursor.line, ch: 0 } : end,
+      from: end,
       to: end,
-      text: blank ? stamp : "\n" + stamp,
+      text: "\n" + stamp,
     }],
-    cursorLine: cursor.line + (blank ? 0 : 1),
+    cursorLine: lastNonBlank + 1,
     cursorCh: stamp.length,
   };
 }
@@ -1259,13 +1488,9 @@ function extractDocumentTags(lines, fmEndLine, bodyStart) {
   const reInlineTag = /(?:^|[\s(（[【,;，；])#([^\s#.,;:!?()[\]{}<>"'`，。；：！？（）【】]+)/g;
   for (let i = bodyStart; i < lines.length; i++) {
     const line = lines[i] || "";
-    const marker = /^ {0,3}(~{3,}|[`]{3,})(.*)$/.exec(line);
-    if (marker) {
-      if (!fence) fence = marker[1];
-      else if (fence[0] === marker[1][0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
-      continue;
-    }
-    if (fence) continue;
+    const wasInside = Boolean(fence);
+    fence = readBodyFence(line, fence);
+    if (wasInside || fence) continue;
     const withoutCode = line.replace(/`[^`]*`/g, " ");
     let m;
     while ((m = reInlineTag.exec(withoutCode)) !== null) {
@@ -1575,6 +1800,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     if (entry.markedPlan) consumedPlans.delete(entry.markedPlan);
   };
   const events = [];
+  const closedByNextStart = new Set();
   const warnings = [];
   const markedPlanCandidates = new Map();
   const todayMarkedMap = new Map();
@@ -1977,6 +2203,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     } else {
       markDownPairClosed(pendingOpen.downPair, nextStartAbs);
       events.push(finalized.event);
+      closedByNextStart.add(finalized.event);
       advanceEndAnchorFromMain(nextStartAbs, null, null);
     }
     pendingOpen = null;
@@ -2777,7 +3004,8 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     failPendingInt("int 之后缺少带开始时间的后续事项");
   }
 
-  events.sort(
+  const expandedEvents = expandDualSubProjectEvents(events, dayBaseAbs);
+  expandedEvents.sort(
     (a, b) =>
       a.endAbs - b.endAbs ||
       Number(Boolean(a.isCompanion)) - Number(Boolean(b.isCompanion)) ||
@@ -2791,7 +3019,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     else markedPlans.set(key, entry);
   }
   return {
-    events, warnings, latestTimelineMin, intGapAnchors, upPairs: up.pairs, downPairs: down.pairs,
+    events: expandedEvents, sourceEvents: events, closedByNextStart, warnings, latestTimelineMin, intGapAnchors, upPairs: up.pairs, downPairs: down.pairs,
     claimedMarkedKeys,
     carry: {
       dayIndex: doc.dayIndex, date: doc.date, endAbs: producedEndAbs,
@@ -2822,12 +3050,17 @@ function parseMultiDayLogs(dayFiles) {
     .sort((a, b) => a.dayIndex - b.dayIndex);
 
   const days = [];
+  const companionOrder = new Map();
   let previous;
   for (const doc of normalized) {
     const section = findTimelineSection(doc.lines, doc.fmEndLine);
     const hourLines = extractHourLines(doc.lines, section);
     const prior = previous?.dayIndex === doc.dayIndex - 1 ? previous : undefined;
-    const { events, warnings, latestTimelineMin, intGapAnchors, carry } = parseTimelineRows(doc, hourLines, null, prior);
+    const { events, sourceEvents, warnings, latestTimelineMin, intGapAnchors, carry } =
+      parseTimelineRows(doc, hourLines, null, prior);
+    for (const ev of sourceEvents) {
+      if (ev.isCompanion) companionOrder.set(ev, companionOrder.size);
+    }
     previous = carry;
     if (section.truncatedByStampLine !== -1) {
       const stampRaw = doc.lines[section.truncatedByStampLine].trim();
@@ -2867,8 +3100,13 @@ function parseMultiDayLogs(dayFiles) {
     }
 
     // Single primary nocturnal in-bed segment (supports both cross-day and same-day sleep)
-    const primaryInBed = selectPrimaryInBedSleep(events);
-    if (primaryInBed) primaryInBed.isSleepInBed = true;
+    const primaryInBed = selectPrimaryInBedSleep(logicalEvents(events));
+    if (primaryInBed) {
+      primaryInBed.isSleepInBed = true;
+      for (const ev of events) {
+        if (ev.sourceEvent === primaryInBed) ev.isSleepInBed = true;
+      }
+    }
     const inBedSleepMin = primaryInBed ? primaryInBed.durationMin : null;
 
     const bodyStart = bodyStartLine(section, doc.fmEndLine);
@@ -2878,7 +3116,7 @@ function parseMultiDayLogs(dayFiles) {
       path: doc.path,
       weekday: doc.props["星期"] || "",
       latestTimelineMin,
-      latestBodyMin: latestBodyStamp(doc.lines, bodyStart),
+      latestBodyMin: scanBodyStamps(doc.lines, bodyStart).latest,
       createdMin: section.found
         ? parseClockMinutes(RE_HEADING_TIMELINE.exec(doc.lines[section.headingLine].trim())?.[1])
         : null,
@@ -2907,8 +3145,11 @@ function parseMultiDayLogs(dayFiles) {
     });
   }
 
-  // A7: split cross-midnight events into natural-day bar segments for SVG rendering,
-  // enforcing main-over-companion coloring priority (earlier companion wins among companions).
+  // A7: enforce main-over-companion priority on the global absolute-minute axis
+  // (earlier companion wins among companions), splitting companion events into
+  // covered pieces (`isCompanion: true`, `effectiveDurationMin: 0`) and uncovered
+  // pieces (`isCompanion: false`, equal to main events in details and statistics),
+  // while projecting natural-day slices into `dayBarSegments`.
   const addOccupiedInterval = (occupied, start, end) => {
     if (!(end > start)) return;
     occupied.push([start, end]);
@@ -2923,106 +3164,158 @@ function parseMultiDayLogs(dayFiles) {
     occupied.length = 0;
     occupied.push(...merged);
   };
-  const subtractOccupiedIntervals = (start, end, occupied) => {
-    if (!(end > start)) return [];
+  const partitionIntervalByOccupied = (start, end, occupied, zeroPoints) => {
+    if (!(end > start)) {
+      const isCoveredZero =
+        zeroPoints.has(start) ||
+        occupied.some(([occS, occE]) => occS < start && start < occE);
+      return [{ start, end, covered: isCoveredZero }];
+    }
+    const pieces = [];
     let cursor = start;
-    const remainders = [];
-    for (const [occStart, occEnd] of occupied) {
-      if (occEnd <= cursor) continue;
-      if (occStart >= end) break;
-      if (occStart > cursor) remainders.push([cursor, Math.min(occStart, end)]);
-      cursor = Math.max(cursor, occEnd);
+    for (const [occS, occE] of occupied) {
+      if (occE <= cursor) continue;
+      if (occS >= end) break;
+      if (occS > cursor) {
+        pieces.push({ start: cursor, end: Math.min(occS, end), covered: false });
+      }
+      const covStart = Math.max(cursor, occS);
+      const covEnd = Math.min(end, occE);
+      if (covEnd > covStart) {
+        pieces.push({ start: covStart, end: covEnd, covered: true });
+      }
+      cursor = Math.max(cursor, covEnd);
       if (cursor >= end) break;
     }
-    if (cursor < end) remainders.push([cursor, end]);
-    return remainders;
+    if (cursor < end) {
+      pieces.push({ start: cursor, end, covered: false });
+    }
+    return pieces;
   };
 
   const dayByIndex = new Map();
-  const bucketsByDay = new Map();
   for (const day of days) {
     day.dayBarSegments = [];
     dayByIndex.set(day.dayIndex, day);
-    bucketsByDay.set(day.dayIndex, { main: [], companions: [] });
   }
-  let compSeq = 0;
-  const pushNaturalSeg = (targetDayIndex, seg, sourceEvent) => {
-    const bucket = bucketsByDay.get(targetDayIndex);
-    if (!bucket) return;
-    if (sourceEvent.isCompanion) {
-      bucket.companions.push({ seg, sourceEvent, seq: ++compSeq });
-    } else {
-      bucket.main.push(seg);
+  const pushNaturalBarSlices = (seg, anchorDayIndex) => {
+    const startDayIndex = Math.floor(seg.startAbs / 1440);
+    const endDayIndex = seg.endAbs > seg.startAbs ? Math.floor((seg.endAbs - 1) / 1440) : startDayIndex;
+    const minDay = Math.min(startDayIndex, anchorDayIndex);
+    const maxDay = Math.max(endDayIndex, anchorDayIndex);
+    for (let dIdx = minDay; dIdx <= maxDay; dIdx++) {
+      const targetDay = dayByIndex.get(dIdx);
+      if (!targetDay) continue;
+      const baseAbs = dIdx * 1440;
+      const s = Math.max(0, seg.startAbs - baseAbs);
+      const e = Math.min(1440, seg.endAbs - baseAbs);
+      if (!(e > s)) continue;
+      targetDay.dayBarSegments.push({
+        ...seg,
+        startMinOfDay: s,
+        endMinOfDay: e,
+        durationMin: e - s,
+        startLabel: formatHHmm(s),
+        endLabel: e === 1440 ? "24:00" : formatHHmm(e),
+      });
     }
   };
+
+  const absOccupied = [];
+  const mainZeroPoints = new Set();
+  const pendingCompanionEntries = [];
+  const nextEventsByDay = new Map();
+  let seqCounter = 0;
+
   for (const day of days) {
-    const dayBaseAbs = day.dayIndex * 1440;
-    const prevDay = dayByIndex.get(day.dayIndex - 1) || null;
-    const prevDayBaseAbs = prevDay ? prevDay.dayIndex * 1440 : null;
+    const bucket = [];
+    nextEventsByDay.set(day.dayIndex, bucket);
     for (const ev of day.events) {
-      ev.effectiveDurationMin = ev.isCompanion ? 0 : ev.durationMin;
-      if (ev.crossDay === true) {
-        if (prevDay && ev.startAbs < dayBaseAbs) {
-          const prevStart = Math.max(0, ev.startAbs - prevDayBaseAbs);
-          pushNaturalSeg(
-            prevDay.dayIndex,
-            {
-              ...ev,
-              startMinOfDay: prevStart,
-              endMinOfDay: 1440,
-              durationMin: 1440 - prevStart,
-              startLabel: formatHHmm(prevStart),
-              endLabel: "24:00",
-            },
-            ev
-          );
-        }
-        if (ev.endMinOfDay > 0) {
-          pushNaturalSeg(
-            day.dayIndex,
-            {
-              ...ev,
-              startMinOfDay: 0,
-              endMinOfDay: ev.endMinOfDay,
-              durationMin: ev.endMinOfDay,
-              startLabel: "00:00",
-              endLabel: ev.endLabel,
-            },
-            ev
-          );
+      const origSeq = seqCounter++;
+      if (!ev.isCompanion) {
+        ev.effectiveDurationMin = ev.durationMin;
+        bucket.push({ ev, origSeq });
+        if (ev.endAbs > ev.startAbs) {
+          addOccupiedInterval(absOccupied, ev.startAbs, ev.endAbs);
+          pushNaturalBarSlices(ev, day.dayIndex);
+        } else if (ev.endAbs === ev.startAbs) {
+          mainZeroPoints.add(ev.startAbs);
         }
       } else {
-        pushNaturalSeg(day.dayIndex, ev, ev);
+        pendingCompanionEntries.push({
+          day,
+          ev,
+          owner: ev.sourceEvent || ev,
+          origSeq,
+        });
       }
     }
   }
-  for (const day of days) {
-    const bucket = bucketsByDay.get(day.dayIndex);
-    const occupied = [];
-    for (const seg of bucket.main) {
-      day.dayBarSegments.push(seg);
-      addOccupiedInterval(occupied, seg.startMinOfDay, seg.endMinOfDay);
-    }
-    bucket.companions.sort(
-      (a, b) => a.sourceEvent.startAbs - b.sourceEvent.startAbs || a.seq - b.seq
-    );
-    for (const { seg, sourceEvent } of bucket.companions) {
-      const remainders = subtractOccupiedIntervals(seg.startMinOfDay, seg.endMinOfDay, occupied);
-      for (const [s, e] of remainders) {
-        const dur = e - s;
-        if (!(dur > 0)) continue;
-        day.dayBarSegments.push({
-          ...seg,
-          startMinOfDay: s,
-          endMinOfDay: e,
-          durationMin: dur,
-          startLabel: formatHHmm(s),
-          endLabel: e === 1440 ? "24:00" : formatHHmm(e),
-        });
-        sourceEvent.effectiveDurationMin += dur;
-        addOccupiedInterval(occupied, s, e);
+
+  pendingCompanionEntries.sort(
+    // Both halves of a dual companion keep the priority of the original unsplit occurrence.
+    (a, b) =>
+      a.owner.startAbs - b.owner.startAbs ||
+      a.owner.endAbs - b.owner.endAbs ||
+      (companionOrder.get(a.owner) ?? 0) - (companionOrder.get(b.owner) ?? 0) ||
+      a.ev.startAbs - b.ev.startAbs ||
+      a.ev.endAbs - b.ev.endAbs ||
+      a.origSeq - b.origSeq
+  );
+
+  for (const { day, ev, owner, origSeq } of pendingCompanionEntries) {
+    const dayBaseAbs = day.dayIndex * 1440;
+    const pieces = partitionIntervalByOccupied(ev.startAbs, ev.endAbs, absOccupied, mainZeroPoints);
+    const bucket = nextEventsByDay.get(day.dayIndex);
+    pieces.forEach((piece, idx) => {
+      const dur = piece.end - piece.start;
+      const startCrossDay = piece.start < dayBaseAbs;
+      const endCrossDay = piece.end < dayBaseAbs;
+      const isFirst = idx === 0;
+      const isLast = idx === pieces.length - 1;
+      const pieceEv = {
+        ...ev,
+        sourceEvent: owner,
+        fromCompanion: true,
+        isCompanion: piece.covered,
+        startAbs: piece.start,
+        endAbs: piece.end,
+        startMinOfDay: startCrossDay ? 0 : piece.start - dayBaseAbs,
+        endMinOfDay: piece.end <= dayBaseAbs ? 0 : piece.end - dayBaseAbs,
+        durationMin: dur,
+        effectiveDurationMin: piece.covered ? 0 : dur,
+        crossDay: startCrossDay,
+        startLabel: (startCrossDay ? "前日 " : "") + formatHHmm(piece.start),
+        endLabel: (endCrossDay ? "前日 " : "") + formatHHmm(piece.end),
+        planStartMin: isFirst ? ev.planStartMin : null,
+        planStartAbs: isFirst ? ev.planStartAbs : null,
+        planStartDelta: isFirst ? ev.planStartDelta : null,
+        planEndMin: isLast ? ev.planEndMin : null,
+        planEndAbs: isLast ? ev.planEndAbs : null,
+        planEndDelta: isLast ? ev.planEndDelta : null,
+      };
+      bucket.push({ ev: pieceEv, origSeq });
+      if (!piece.covered) {
+        if (dur > 0) {
+          addOccupiedInterval(absOccupied, piece.start, piece.end);
+          pushNaturalBarSlices(pieceEv, day.dayIndex);
+        } else {
+          mainZeroPoints.add(piece.start);
+        }
       }
-    }
+    });
+  }
+
+  for (const day of days) {
+    const bucket = nextEventsByDay.get(day.dayIndex) || [];
+    bucket.sort(
+      (a, b) =>
+        a.ev.startAbs - b.ev.startAbs ||
+        Number(Boolean(a.ev.isCompanion)) - Number(Boolean(b.ev.isCompanion)) ||
+        a.ev.endAbs - b.ev.endAbs ||
+        a.origSeq - b.origSeq
+    );
+    day.events = bucket.map((item) => item.ev);
     day.dayBarSegments.sort(
       (a, b) => a.startMinOfDay - b.startMinOfDay || a.endMinOfDay - b.endMinOfDay
     );
@@ -3476,6 +3769,10 @@ module.exports = {
   findTimelineSection,
   parseEventToken,
   extractMainTitle,
+  extractSubTitle,
+  splitDualSubProjectTitle,
+  logicalEvents,
+  resolvePriorContext,
   stripTrailingLinkMarker,
   formatEventDisplayTitle,
   validateProjectShortName,
@@ -3506,7 +3803,7 @@ const {
   resolveTimelinePairs, stripTrailingLinkMarker,
   dateKeyToDayIndex, parseClockMinutes, parseEventToken, validateProjectShortName,
   applyTextEdits, insertLinesEdit, lineEdit, buildTimelineSectionLines,
-  parseTimelineRows, parseMultiDayLogs, formatHHmm,
+  parseTimelineRows, parseMultiDayLogs, logicalEvents, resolvePriorContext, formatHHmm,
 } = __localRequire("./core/parser.js");
 
 const RE_CLOCK = "(?:[01]\\d|2[0-3]):?[0-5]\\d";
@@ -4051,6 +4348,104 @@ function planSnapshot(content, date, options = {}) {
   return current;
 }
 
+const RE_BARE_RANGE_SORT = /^([0-5]\d)\.([0-5]\d)$/;
+const RE_BARE_START_SORT = /^([0-5]\d)$/;
+
+function getActualTokenTiming(token) {
+  if (!token) return null;
+  if (token.kind === "close-only" || token.kind === "companion-close") {
+    const m = token.endMin ?? token.actualEndMin;
+    return m != null ? { minute: m, isClose: true } : null;
+  }
+  if (token.kind === "event" || (token.kind === "companion-event" && !token.isInterpolated)) {
+    if (token.actualStartMin != null) {
+      return { minute: token.actualStartMin, isClose: false };
+    }
+    if (token.actualEndMin != null) {
+      return { minute: token.actualEndMin, isClose: true };
+    }
+    return null;
+  }
+  if (token.kind === "warning") {
+    let m = RE_BARE_RANGE_SORT.exec(token.raw);
+    if (m) return { minute: Number(m[1]), isClose: false };
+    m = RE_BARE_START_SORT.exec(token.raw);
+    if (m) return { minute: Number(m[1]), isClose: false };
+  }
+  return null;
+}
+
+function isInterpolatedActualToken(token) {
+  if (!token) return false;
+  return (
+    token.kind === "interpolated" ||
+    (token.kind === "companion-event" && Boolean(token.isInterpolated)) ||
+    (token.kind === "warning" && token.raw === "int")
+  );
+}
+
+function sortActualTokens(tokens, pairedPlanTokens = null, earlierEnds = null, misplaced = new Set(), keepCompanions = false) {
+  if (!Array.isArray(tokens) || tokens.length <= 1) return tokens || [];
+  const groups = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (isInterpolatedActualToken(token)) {
+      const prev = groups[groups.length - 1];
+      if (prev && prev.bucket <= 1) {
+        prev.tokens.push(token);
+      } else {
+        groups.push({ bucket: 0, minute: -1, closeRank: 0, order: i, tokens: [token] });
+      }
+      continue;
+    }
+    if (token.kind === "plan-only" && pairedPlanTokens?.has(token)) {
+      const pair = pairedPlanTokens.get(token);
+      const ownerGroup = pair?.refToken
+        ? groups.find((g) => g.tokens.some((tok) => tok === pair.refToken || tok.companions?.includes(pair.refToken)))
+        : null;
+      if (ownerGroup) {
+        ownerGroup.tokens.push(token);
+        continue;
+      }
+      const prev = groups[groups.length - 1];
+      if (prev && prev.bucket <= 1) {
+        prev.tokens.push(token);
+      } else {
+        groups.push({ bucket: 0, minute: -1, closeRank: 0, order: i, tokens: [token] });
+      }
+      continue;
+    }
+    const timing = getActualTokenTiming(token);
+    if (timing) {
+      groups.push({
+        bucket: 1,
+        minute: timing.minute,
+        closeRank: timing.isClose && (misplaced.has(token) ||
+          (token.kind === "close-only" && earlierEnds?.has(timing.minute))) ? 0 : 1,
+        order: i,
+        tokens: [token],
+      });
+    } else {
+      groups.push({ bucket: 2, minute: 99, closeRank: 2, order: i, tokens: [token] });
+    }
+  }
+  const compare = (a, b) =>
+    a.bucket - b.bucket || a.minute - b.minute || a.closeRank - b.closeRank || a.order - b.order;
+  if (!keepCompanions) return groups.sort(compare).flatMap((g) => g.tokens);
+
+  // Moving a standalone companion can change the anchor for int, a named
+  // end or a bare start. Retry only the runs on either side of each one.
+  const ordered = [];
+  let start = 0;
+  for (let i = 0; i <= groups.length; i++) {
+    if (i < groups.length && !groups[i].tokens[0].kind.startsWith("companion-")) continue;
+    ordered.push(...groups.slice(start, i).sort(compare));
+    if (i < groups.length) ordered.push(groups[i]);
+    start = i + 1;
+  }
+  return ordered.flatMap((g) => g.tokens);
+}
+
 function planTokenSortKey(token) {
   const primary = token?.planStartMin ?? token?.planEndMin ?? 99;
   const secondary = token?.planEndMin ?? token?.planStartMin ?? 99;
@@ -4068,6 +4463,175 @@ function sortPlanRaws(raws, hour) {
     .map((raw, order) => ({ raw, order, parsed: parseEventToken(raw, hour) }))
     .sort(comparePlanItems)
     .map((item) => item.raw);
+}
+
+function formatHourRow(row, tokens) {
+  const prefix = row.text.slice(0, row.hourSpan.to);
+  return prefix + " " + tokens.map((token) => token.raw).join("  ");
+}
+
+function orderHourTokens(row, parsed, keepCompanions = false) {
+  const paired = parsed.downPairs.byPlanToken;
+  const leading = [], actual = [], trailing = [], plans = [];
+  let lastActual = row.tokens.length - 1;
+  while (lastActual >= 0 && row.tokens[lastActual].kind === "plan-only") lastActual--;
+  row.tokens.forEach((token, i) => {
+    const pair = paired.get(token);
+    if (!pair && token.kind === "plan-only") {
+      plans.push({ parsed: token, order: i });
+    } else if (pair && pair.bareLine.hour < row.hour && pair.endHour != null && pair.endHour < row.hour) {
+      leading.push(token);
+    } else if (pair && pair.bareLine.hour === row.hour && i > lastActual &&
+      (pair.isBare || (pair.refToken.actualStartMin != null && pair.refToken.actualEndMin == null))) {
+      trailing.push(token);
+    } else {
+      actual.push(token);
+    }
+  });
+  if (!plans.some(({ parsed: token }) => parsed.upPairs.byPlanToken.has(token))) {
+    plans.sort(comparePlanItems);
+  }
+
+  // A same-minute close normally follows its own start. Only give priority
+  // to a close at the boundary of an earlier open (including a carried one).
+  const earlierEnds = new Set();
+  for (const ev of logicalEvents(parsed.events)) {
+    if (ev.closeLineNumber === row.lineNumber && ev.startAbs < ev.endAbs && !ev.isCompanion) {
+      earlierEnds.add(ev.endMinOfDay % 60);
+    }
+  }
+  // A late end may itself have been rejected, or may have interrupted
+  // the start at the same minute. Leave valid zero-length pairs in order.
+  const warned = new Set(parsed.warnings.filter((w) => w.lineNumber === row.lineNumber).map((w) => w.raw));
+  const interruptedStarts = new Set(actual.filter((t) => warned.has(t.raw) && t.actualStartMin != null && t.actualEndMin == null)
+    .map((t) => t.actualStartMin));
+  const misplaced = new Set(actual.filter((t) => warned.has(t.raw) || interruptedStarts.has(t.actualEndMin)));
+  return [...leading, ...sortActualTokens(actual, paired, earlierEnds, misplaced, keepCompanions), ...trailing,
+    ...plans.map((item) => item.parsed)];
+}
+
+function keepsReferenceTargets(before, after) {
+  for (const pairs of ["downPairs", "upPairs"]) {
+    for (const [ref, pair] of before[pairs].byRefToken) {
+      const next = after[pairs].byRefToken.get(ref);
+      if (!next || next.planTokens.length !== pair.planTokens.length ||
+          pair.planTokens.some((plan, i) => next.planTokens[i] !== plan)) return false;
+    }
+  }
+  return true;
+}
+
+function timelineMeaning(parsed) {
+  const { endAbs, mainEndAbs, open, companions } = parsed.carry;
+  // Omit source positions and parser back-references on unfinished items.
+  const pending = (item) => item && [
+    item.title, item.startAbs, item.linkMarker, item.inlineCategory, item.planStartMin,
+    item.planEndMin, item.linkedPlanStartAbs, item.linkedPlanEndAbs, item.raw,
+  ];
+  return JSON.stringify([parsed.events, endAbs, mainEndAbs, pending(open), companions.map(pending)]);
+}
+
+function containsAll(items, subset, key) {
+  const counts = new Map();
+  for (const item of items) {
+    const id = key(item);
+    counts.set(id, (counts.get(id) || 0) + 1);
+  }
+  for (const item of subset) {
+    const id = key(item);
+    if (!counts.get(id)) return false;
+    counts.set(id, counts.get(id) - 1);
+  }
+  return true;
+}
+
+// A repair can add missing intervals. Compare resolved occurrences one by
+// one, including duplicates, independently of display order and split points.
+function keepsHourMeaning(before, after, original, row) {
+  if (!containsAll(before.warnings, after.warnings,
+    (w) => JSON.stringify([w.date, w.lineNumber, w.raw, w.reason]))) return false;
+  if (!keepsReferenceTargets(before, after)) return false;
+  if (timelineMeaning(before) === timelineMeaning(after)) return true;
+
+  const fixedStart = (ev) => original.warnings.some((w) =>
+    w.date === ev.originDate && w.lineNumber === ev.lineNumber && w.raw === ev.raw);
+  const repairedStarts = new Set(after.sourceEvents.filter(fixedStart).map((ev) => ev.startAbs));
+  const recovered = before.sourceEvents.filter((ev) => before.closedByNextStart.has(ev) &&
+    ev.closeLineNumber === row.lineNumber && fixedStart(ev));
+  if (after.warnings.length === before.warnings.length && !recovered.length) return false;
+
+  const required = before.sourceEvents.filter((ev) => {
+    // Inserting a previously rejected start can move a provisional end.
+    if (before.closedByNextStart.has(ev) && after.sourceEvents.some((next) =>
+      after.closedByNextStart.has(next) && next.raw === ev.raw && next.startAbs === ev.startAbs &&
+      repairedStarts.has(next.endAbs))) return false;
+    // A recovered cross-hour open can reclaim its bare close from a
+    // simultaneous start only if that start itself survives.
+    if (ev.durationMin === 0 && recovered.some((open) => open.endAbs === ev.startAbs) &&
+        row.tokens.some((t) => t.kind === "close-only" && ev.raw.endsWith(" -> " + t.raw)) &&
+        after.sourceEvents.some((next) => after.closedByNextStart.has(next) &&
+          next.title === ev.title && next.startAbs === ev.startAbs)) return false;
+    // A point orphaned by an interrupted start may regain its predecessor.
+    if (!ev.hasReliableStart && ev.lineNumber === row.lineNumber &&
+        after.sourceEvents.some((next) => next.hasReliableStart &&
+          next.raw === ev.raw && next.lineNumber === ev.lineNumber &&
+          next.title === ev.title && next.endAbs === ev.endAbs)) return false;
+    return true;
+  });
+  return containsAll(after.sourceEvents, required, (ev) => JSON.stringify([
+    ev.originDate, ev.lineNumber, ev.title, ev.isCompanion, ev.linkMarker, ev.inlineCategory,
+    ev.startAbs, ev.endAbs, ev.hasReliableStart, ev.planStartMin, ev.planEndMin,
+    ev.planStartAbs, ev.planEndAbs, ev.planStartDelta, ev.planEndDelta,
+  ]));
+}
+
+// Use the same parser as statistics and reminders. A candidate can affect
+// later hours through implicit starts, int, companion anchors and plan slots.
+// Reuse token identities so equal titles cannot hide a changed reference.
+function planHourLayout(rows, options, busy = new Set()) {
+  const { date, dayIndex, prior } = resolvePriorContext(options);
+  const draft = rows.slice();
+  const parse = () => parseTimelineRows({ date, dayIndex }, draft, null, prior);
+  const counts = new Map();
+  for (const row of rows) counts.set(row.hour, (counts.get(row.hour) || 0) + 1);
+  const original = parse();
+  let parsed = original;
+  const changed = new Map();
+  const seen = new Set();
+  for (let round = 0; round <= rows.length + 1; round++) {
+    let progress = false;
+    for (let i = 0; i < draft.length; i++) {
+      const row = draft[i];
+      if (row.tokens.length < 2 || counts.get(row.hour) > 1) continue;
+      let tokens, next;
+      const hasCompanion = row.tokens.some((token) => token.kind.startsWith("companion-"));
+      for (const keepCompanions of hasCompanion ? [false, true] : [false]) {
+        const candidate = orderHourTokens(row, parsed, keepCompanions);
+        if (candidate.every((t, idx) => t === row.tokens[idx])) break;
+        draft[i] = { ...row, tokens: candidate };
+        next = parse();
+        if (keepsHourMeaning(parsed, next, original, row)) {
+          tokens = candidate;
+          break;
+        }
+        draft[i] = row;
+      }
+      if (!tokens) continue;
+      changed.set(row.lineNumber, formatHourRow(row, tokens));
+      if (busy.has(row.lineNumber)) {
+        draft[i] = row;
+        continue;
+      }
+      parsed = next;
+      progress = true;
+    }
+    if (!progress) return { original, sorted: changed };
+    const state = JSON.stringify([...changed]);
+    if (seen.has(state)) break;
+    seen.add(state);
+  }
+  // Never write an intermediate permutation if a layout cannot settle.
+  return { original, sorted: new Map() };
 }
 
 function reconcilePlans(content, date, previous = new Map(), busy = new Set(), options = {}) {
@@ -4088,8 +4652,11 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
   const isReversed = (token) => token.actualStartMin != null && token.actualEndMin != null &&
     token.actualEndMin < token.actualStartMin;
 
-  const buildRowContext = (rows) => {
-    const { downPairs, upPairs, claimedMarkedKeys } = resolveTimelinePairs(rows, pairOptions);
+  const buildRowContext = (rows, busyLines = busy) => {
+    const { original, sorted } = cleanupOnly
+      ? { original: resolveTimelinePairs(rows, pairOptions), sorted: new Map() }
+      : planHourLayout(rows, pairOptions, busyLines);
+    const { downPairs, upPairs, claimedMarkedKeys } = original;
     const pairedPlanTokens = downPairs.byPlanToken;
     const upPlans = upPairs.byPlanToken;
     const pairedHours = [
@@ -4121,8 +4688,8 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
       pairedPlanTokens,
       upPlans,
       pairedHours,
+      sorted,
       isLinkedMarkerPlan,
-      isUnexecutedPlan,
       matchesPlanSlot,
     };
   };
@@ -4258,50 +4825,16 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
       if (!actual || exists) known.set(raw, meta);
     }
 
-    return { desired, obsolete, known, obsoleteTokens, missing };
+    return { known, obsoleteTokens, missing };
   };
 
-  const rebuildRowLayout = (row, hour, ctx, obsoleteTokens, missing) => {
-    const { pairedPlanTokens, upPlans, isUnexecutedPlan } = ctx;
-    let lastNonPlanIdx = -1;
-    for (let i = 0; i < row.tokens.length; i++) {
-      if (row.tokens[i].kind !== "plan-only") lastNonPlanIdx = i;
-    }
-    const crossPaired = [];
-    const otherActuals = [];
-    const sameHourTailPaired = [];
-    for (let i = 0; i < row.tokens.length; i++) {
-      const token = row.tokens[i];
-      const pair = pairedPlanTokens.get(token);
-      if (pair && pair.bareLine?.hour < row.hour && pair.endHour != null && pair.endHour < row.hour) {
-        crossPaired.push(token);
-      } else if (
-        pair &&
-        pair.bareLine?.hour === row.hour &&
-        i > lastNonPlanIdx &&
-        (pair.isBare || (pair.refToken && pair.refToken.actualStartMin != null && pair.refToken.actualEndMin == null))
-      ) {
-        sameHourTailPaired.push(token);
-      } else if (token.kind !== "plan-only" || pair) {
-        otherActuals.push(token);
-      }
-    }
-    const keptActuals = [...crossPaired, ...otherActuals, ...sameHourTailPaired];
-    const keptPlans = row.tokens.filter((token) => isUnexecutedPlan(token) && !obsoleteTokens.has(token));
-    // ↑ depends on left-to-right order. Keep the existing plan sequence
-    // intact, including on rows rewritten for unrelated task edits.
-    const preserveOrder = keptPlans.some((token) => upPlans.has(token));
-    const mergedPlans = [
-      ...keptPlans.map((tok, order) => ({ raw: tok.raw, order, parsed: tok })),
-      ...missing.map((raw, i) => ({ raw, order: keptPlans.length + i, parsed: parseEventToken(raw, hour) })),
-    ];
-    if (!preserveOrder) mergedPlans.sort(comparePlanItems);
-    const hourPrefix = row.text.slice(0, row.hourSpan.to);
-    const combined = [...keptActuals.map((tok) => tok.raw), ...mergedPlans.map((tok) => tok.raw)];
-    const rebuilt = combined.length
-      ? hourPrefix + " " + combined.join("  ")
-      : hourPrefix + " ";
-    return { crossPaired, keptPlans, preserveOrder, rebuilt };
+  const rebuildRowLayout = (row, ctx, obsoleteTokens, missing) => {
+    if (!obsoleteTokens.size && !missing.length) return ctx.sorted.get(row.lineNumber) ?? row.text;
+    // First materialize explicit plan edits in place. The stabilization pass
+    // then orders the resulting slots with the new bindings in scope.
+    const kept = row.tokens.filter((tok) => !obsoleteTokens.has(tok));
+    const added = sortPlanRaws(missing, row.hour).map((raw) => ({ raw }));
+    return formatHourRow(row, [...kept, ...added]);
   };
 
   const initCtx = buildRowContext(hourLines);
@@ -4309,58 +4842,33 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
   const rowRewrites = new Map();
   const lockedHours = new Set();
 
-  for (const hour of [...new Set([...previous.keys(), ...hours.keys(), ...initCtx.pairedHours])].sort((a, b) => a - b)) {
+  const candidateHours = [
+    ...new Set([
+      ...previous.keys(),
+      ...hours.keys(),
+      ...initCtx.pairedHours,
+      ...hourLines.map((item) => item.hour),
+    ]),
+  ].sort((a, b) => a - b);
+
+  for (const hour of candidateHours) {
     const matches = hourLines.filter((item) => item.hour === hour);
     const row = matches[0];
     if (matches.length > 1) {
       lockedHours.add(hour);
       continue;
     }
-    const { desired, obsolete, known, obsoleteTokens, missing } = evaluateHourRow(row, hour, initCtx);
+    const { known, obsoleteTokens, missing } = evaluateHourRow(row, hour, initCtx);
 
     if (row) {
-      const { crossPaired, keptPlans, preserveOrder, rebuilt } = rebuildRowLayout(
-        row,
-        hour,
-        initCtx,
-        obsoleteTokens,
-        missing
-      );
-      const pairedNotAtFront =
-        crossPaired.length > 0 &&
-        crossPaired.some((tok, idx) => row.tokens[idx] !== tok);
-      const existingPlansUnsorted = !preserveOrder && keptPlans.some((tok, idx) => {
-        if (idx === 0) return false;
-        return comparePlanItems(
-          { parsed: keptPlans[idx - 1], order: idx - 1 },
-          { parsed: tok, order: idx }
-        ) > 0;
-      });
-      let seenPlan = false;
-      let plansBeforeActual = false;
-      for (const tok of row.tokens) {
-        if (obsoleteTokens.has(tok)) continue;
-        if (initCtx.isUnexecutedPlan(tok)) seenPlan = true;
-        else if (seenPlan) {
-          plansBeforeActual = true;
-          break;
-        }
-      }
-      const needsRewrite = cleanupOnly
-        ? obsoleteTokens.size > 0
-        : (
-          obsoleteTokens.size > 0 ||
-          missing.length > 0 ||
-          pairedNotAtFront ||
-          existingPlansUnsorted ||
-          (!preserveOrder && plansBeforeActual && (desired.size > 0 || obsolete.size > 0))
-        );
+      const rebuilt = rebuildRowLayout(row, initCtx, obsoleteTokens, missing);
+      const needsRewrite = rebuilt !== row.text;
       if (busy.has(row.lineNumber)) {
         deferred ||= needsRewrite;
         lockedHours.add(hour);
         continue;
       }
-      if (needsRewrite && rebuilt !== row.text) {
+      if (needsRewrite) {
         rowRewrites.set(row.lineNumber, { origText: row.text, rebuilt });
       }
     } else if (missing.length) {
@@ -4398,45 +4906,44 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
   // `previous` are cleanly removed without becoming permanent orphans.
   if (edits.length) {
     const origRowsByHour = new Map();
-    const origHourByLine = new Map();
     for (const row of hourLines) {
       const list = origRowsByHour.get(row.hour) ?? [];
       list.push(row);
       origRowsByHour.set(row.hour, list);
-      origHourByLine.set(row.lineNumber, row.hour);
     }
     const insertedByHour = new Map();
     for (const entries of inserts.values()) {
       for (const entry of entries) insertedByHour.set(entry.hour, entry);
     }
 
-    const MAX_STABILIZE_ROUNDS = 6;
+    const seenDrafts = new Set([content]);
+    const maxRounds = Math.max(6, hourLines.length + insertedByHour.size + 1);
     const seenPairedHours = new Set(initCtx.pairedHours);
     let lastDraftCtx = null;
 
-    for (let round = 0; round < MAX_STABILIZE_ROUNDS; round++) {
+    for (let round = 0; ; round++) {
+      if (seenDrafts.has(finalContent) || round >= maxRounds) {
+        // Keep the original text and baseline together if plan edits cycle.
+        return { edits: [], next: new Map(previous), invalid, deferred, content };
+      }
+      seenDrafts.add(finalContent);
       const draftFm = extractFrontmatter(finalContent);
       const draftSection = findTimelineSection(
         draftFm.lines,
         draftFm.unclosed ? draftFm.lines.length - 1 : draftFm.endLine
       );
       const draftHourLines = extractHourLines(draftFm.lines, draftSection);
-      const draftCtx = buildRowContext(draftHourLines);
+      // Inserted hours move line numbers. Keep the cursor lock on its original hour.
+      const draftBusy = new Set(draftHourLines
+        .filter((row) => lockedHours.has(row.hour))
+        .map((row) => row.lineNumber));
+      const draftCtx = buildRowContext(draftHourLines, draftBusy);
       lastDraftCtx = draftCtx;
       for (const h of draftCtx.pairedHours) seenPairedHours.add(h);
 
-      const touchedHours = new Set([
-        ...seenPairedHours,
-        ...insertedByHour.keys(),
-      ]);
-      for (const lineNo of rowRewrites.keys()) {
-        const origHour = origHourByLine.get(lineNo);
-        if (origHour != null) touchedHours.add(origHour);
-      }
-
+      // A changed plan may also release a previously protected row.
       let stabilizedChanged = false;
       for (const dRow of draftHourLines) {
-        if (!touchedHours.has(dRow.hour)) continue;
         const origList = origRowsByHour.get(dRow.hour) || [];
         if (origList.length > 1) continue;
         const origRow = origList[0] || null;
@@ -4445,7 +4952,7 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
 
         const { obsoleteTokens, missing } = evaluateHourRow(dRow, dRow.hour, draftCtx);
         if (cleanupOnly && obsoleteTokens.size === 0) continue;
-        const { rebuilt } = rebuildRowLayout(dRow, dRow.hour, draftCtx, obsoleteTokens, missing);
+        const rebuilt = rebuildRowLayout(dRow, draftCtx, obsoleteTokens, missing);
         if (rebuilt === dRow.text) continue;
 
         if (origRow) {
@@ -4565,6 +5072,19 @@ function taskCompletionBaseKey(task) {
   return JSON.stringify([task.kind, task.targetDate || "", task.name, planSig]);
 }
 
+function taskEventPool(events, date, todayBaseAbs) {
+  return logicalEvents(events)
+    .filter((ev) => !eventBelongsToPrevDayPlan(ev, date, todayBaseAbs))
+    .map((ev) => ({ ev, ...eventClaimedPlanAbs(ev), consumed: false }));
+}
+
+function consumeUnplannedEvent(usableEvents, title, linkMarker) {
+  const hit = usableEvents.find(({ consumed, ev }) => !consumed &&
+    ev.title === title && (ev.linkMarker || null) === (linkMarker || null));
+  if (hit) hit.consumed = true;
+  return hit;
+}
+
 function buildActiveTaskCompletionRecords(content, date, options = {}) {
   const todayIndex = dateKeyToDayIndex(date);
   const { fm, section, tasks } = readDiaryTodos(content, date);
@@ -4574,12 +5094,7 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
 
   const todayBaseAbs = todayIndex * 1440;
   const events = resolveDayClosedEvents(content, date, fm, section, options);
-  const usableEvents = events
-    .filter((ev) => !eventBelongsToPrevDayPlan(ev, date, todayBaseAbs))
-    .map((ev) => {
-      const { startPlanAbs, endPlanAbs } = eventClaimedPlanAbs(ev);
-      return { ev, startPlanAbs, endPlanAbs, consumed: false };
-    });
+  const usableEvents = taskEventPool(events, date, todayBaseAbs);
 
   const records = [];
   const dupCounts = new Map();
@@ -4720,13 +5235,8 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
   };
 
   const matchUnplannedSegment = (seg) => {
-    const hit = usableEvents.find((entry) => {
-      if (entry.consumed) return false;
-      const ev = entry.ev;
-      return ev.title === seg.title && markerMatches(ev, seg.linkMarker);
-    });
+    const hit = consumeUnplannedEvent(usableEvents, seg.title, seg.linkMarker);
     if (hit) {
-      hit.consumed = true;
       seg.matched = true;
       seg.matchedSig = eventSignature(hit.ev);
       return true;
@@ -5312,13 +5822,23 @@ function collectTodayTodoReminders(content, date, options = {}) {
 
   const candidates = [];
   const checkedSlots = [];
-  const openUnmarkedTitleCounts = new Map();
+  const checkedUnplanned = [];
+  const unmarkedTitleCounts = new Map();
 
   for (const task of tasks) {
     if (task.inactive) continue;
     if (task.targetDate && task.targetDate !== date) continue;
     const plans = task.plans && task.plans.length ? task.plans : (task.plan ? [task.plan] : []);
-    if (!plans.length) continue;
+    if (!plans.length) {
+      if (task.status === "x" || task.status === " ") {
+        const linkMarker = extractBareTaskMarker(task);
+        if (!linkMarker) {
+          unmarkedTitleCounts.set(task.title, (unmarkedTitleCounts.get(task.title) || 0) + 1);
+        }
+        if (task.status === "x") checkedUnplanned.push({ title: task.title, linkMarker });
+      }
+      continue;
+    }
 
     if (task.status === "x") {
       for (const seg of plans) {
@@ -5342,7 +5862,7 @@ function collectTodayTodoReminders(content, date, options = {}) {
       const hasEnd = seg.end != null;
       if (!hasStart && !hasEnd) continue;
       if (!seg.linkMarker) {
-        openUnmarkedTitleCounts.set(task.title, (openUnmarkedTitleCounts.get(task.title) || 0) + 1);
+        unmarkedTitleCounts.set(task.title, (unmarkedTitleCounts.get(task.title) || 0) + 1);
       }
       if (!task.reminder) continue;
       const mode = hasStart ? "start" : "end";
@@ -5384,12 +5904,7 @@ function collectTodayTodoReminders(content, date, options = {}) {
   const openAtDayEnd = todayDay?.openAtDayEnd || null;
 
   // Use parseMultiDayLogs authoritative resolved events & openAtDayEnd only (prevents double-consuming prev-day opens)
-  const usableEvents = events
-    .filter((ev) => !eventBelongsToPrevDayPlan(ev, date, todayBaseAbs))
-    .map((ev) => {
-      const { startPlanAbs, endPlanAbs } = eventClaimedPlanAbs(ev);
-      return { ev, startPlanAbs, endPlanAbs, consumed: false };
-    });
+  const usableEvents = taskEventPool(events, date, todayBaseAbs);
 
   let openConsumed = false;
   const openPlanStartAbs =
@@ -5496,10 +6011,16 @@ function collectTodayTodoReminders(content, date, options = {}) {
     matchFallbackSlot(slot, false);
   }
 
+  // A checked task without a plan still owns one closed occurrence.
+  // Pending unplanned tasks also make a cross-hour guess ambiguous.
+  for (const slot of checkedUnplanned) {
+    consumeUnplannedEvent(usableEvents, slot.title, slot.linkMarker);
+  }
+
   // Pass 3: Fallback match remaining open reminder candidates (cross-hour allowed only for unique unmarked title)
   for (const cand of candidates) {
     if (cand.completed) continue;
-    const isUniqueUnmarked = !cand.linkMarker && (openUnmarkedTitleCounts.get(cand.title) || 0) === 1;
+    const isUniqueUnmarked = !cand.linkMarker && (unmarkedTitleCounts.get(cand.title) || 0) === 1;
     if (matchFallbackSlot(cand, isUniqueUnmarked)) cand.completed = true;
   }
 
@@ -5540,9 +6061,34 @@ function formatTodoReminderDigest(items) {
     .join("\n");
 }
 
+function sortTimelineHourLines(content, date, options = {}) {
+  const fm = extractFrontmatter(content);
+  const section = findTimelineSection(fm.lines, fm.unclosed ? fm.lines.length - 1 : fm.endLine);
+  if (!section.found) return { edits: [], content, changedHours: [] };
+  const pairOptions = {
+    date,
+    prior: options.prior,
+    prevContent: options.prevContent,
+    prevDate: options.prevDate,
+  };
+  const rows = extractHourLines(fm.lines, section);
+  const { sorted } = planHourLayout(rows, pairOptions);
+  const edits = [];
+  const changedHours = [];
+  for (const row of rows) {
+    const rebuilt = sorted.get(row.lineNumber);
+    if (rebuilt == null || rebuilt === row.text) continue;
+    edits.push(lineEdit(row.lineNumber, row.text, rebuilt));
+    changedHours.push(row.hour);
+  }
+  changedHours.sort((a, b) => a - b);
+  return { edits, content: edits.length ? applyTextEdits(content, edits) : content, changedHours };
+}
+
 module.exports = {
   stripTrailingReminder, splitTaskPlan, parseTaskLine, readDiaryTodos, targetCountdown, parseMonthIndex,
   closePendingTasks, buildTodayTaskLines, addMonthTasks, planSnapshot, reconcilePlans,
+  sortActualTokens, sortTimelineHourLines,
   todoCompletionSnapshot, reconcilePendingWithDocument, reconcileTodoAutoComplete, reconcileAutoCompleteAfterEdits,
   reconcilePlansWithAutoComplete,
   collectTodayTodoReminders, formatTodoReminderDigest,
@@ -5552,7 +6098,13 @@ module.exports = {
   "./core/stats.js": function(module, exports, __localRequire) {
 "use strict";
 
-const { formatDuration, formatHHmm, dateKeyToDayIndex, extractMainTitle } = __localRequire("./core/parser.js");
+const {
+  formatDuration,
+  formatHHmm,
+  dateKeyToDayIndex,
+  extractMainTitle,
+  extractSubTitle,
+} = __localRequire("./core/parser.js");
 
 const DEFAULT_CATEGORIES = [
   {
@@ -5611,6 +6163,39 @@ const LEGACY_DIET_KEYWORDS = new Set([
   "喝水",
 ]);
 
+const DEFAULT_SOCIAL_KEYWORDS = [
+  "社交",
+  "聊天",
+  "通话",
+  "打电话",
+  "语音",
+  "视频通话",
+  "见朋友",
+  "约饭",
+  "聚餐",
+  "面基",
+  "拜访",
+  "陪伴",
+];
+
+const LEGACY_INLINE_CATEGORY_ALIASES = {
+  户外活动: "outdoor",
+  运动锻炼: "outdoor",
+  workout: "outdoor",
+};
+
+function mergeUniqueKeywords(listA, listB) {
+  const seen = new Set();
+  const merged = [];
+  for (const kw of [...(listA || []), ...(listB || [])]) {
+    if (!seen.has(kw)) {
+      seen.add(kw);
+      merged.push(kw);
+    }
+  }
+  return merged;
+}
+
 function migrateLegacyCategories(categories) {
   if (!Array.isArray(categories) || categories.length === 0) return [];
   const hasPlay = categories.some(
@@ -5619,7 +6204,7 @@ function migrateLegacyCategories(categories) {
   const hasDiet = categories.some(
     (c) => c.id === "diet" || c.name === "饮食吃喝" || c.name === "生活起居"
   );
-  const result = [];
+  const stage1 = [];
   for (const cat of categories) {
     const keywords = Array.isArray(cat.keywords) ? [...cat.keywords] : [];
     if (!hasPlay && cat.id === "core" && cat.name === "专注投入") {
@@ -5632,13 +6217,13 @@ function migrateLegacyCategories(categories) {
           workKeywords.push(kw);
         }
       }
-      result.push({
+      stage1.push({
         ...cat,
         name: "工作学习",
         color: cat.color || "#3B82B8",
         keywords: workKeywords,
       });
-      result.push({
+      stage1.push({
         id: "play",
         name: "专注娱乐",
         color: "#C4639A",
@@ -5656,13 +6241,13 @@ function migrateLegacyCategories(categories) {
           lifeKeywords.push(kw);
         }
       }
-      result.push({
+      stage1.push({
         id: "diet",
         name: "饮食吃喝",
         color: "#C8A03C",
         keywords: dietKeywords,
       });
-      result.push({
+      stage1.push({
         ...cat,
         name: "生活起居",
         color: cat.color || "#86BC60",
@@ -5670,7 +6255,50 @@ function migrateLegacyCategories(categories) {
       });
       continue;
     }
-    result.push({ ...cat, keywords });
+    stage1.push({ ...cat, keywords });
+  }
+
+  // Stage 2: merge legacy `outdoor` ("户外活动") + `workout` ("运动锻炼") -> `outdoor` ("运动户外") and add `social` ("社交互动")
+  const hasSocial = stage1.some((c) => c.id === "social" || c.name === "社交互动");
+  const hasMergedOutdoor = stage1.some((c) => c.name === "运动户外");
+  const outdoorIdx = stage1.findIndex((c) => c.id === "outdoor" && c.name === "户外活动");
+  const workoutIdx = stage1.findIndex((c) => c.id === "workout" && c.name === "运动锻炼");
+  if (hasSocial || hasMergedOutdoor || outdoorIdx === -1 || workoutIdx === -1) {
+    return stage1;
+  }
+
+  const outdoorCat = stage1[outdoorIdx];
+  const workoutCat = stage1[workoutIdx];
+  const mergedOutdoorKeywords = mergeUniqueKeywords(outdoorCat.keywords, workoutCat.keywords);
+  const usedKeywords = new Set(mergedOutdoorKeywords);
+  for (let i = 0; i < stage1.length; i++) {
+    if (i === outdoorIdx || i === workoutIdx) continue;
+    for (const kw of stage1[i].keywords || []) usedKeywords.add(kw);
+  }
+  const socialKeywords = DEFAULT_SOCIAL_KEYWORDS.filter((kw) => !usedKeywords.has(kw));
+  const mergedOutdoorCat = {
+    ...outdoorCat,
+    id: "outdoor",
+    name: "运动户外",
+    color: outdoorCat.color || "#46B5A4",
+    keywords: mergedOutdoorKeywords,
+  };
+  const socialCat = {
+    id: "social",
+    name: "社交互动",
+    color: workoutCat.color || "#E09145",
+    keywords: socialKeywords,
+  };
+
+  const insertAt = Math.min(outdoorIdx, workoutIdx);
+  const result = [];
+  for (let i = 0; i < stage1.length; i++) {
+    if (i === insertAt) {
+      result.push(mergedOutdoorCat, socialCat);
+      continue;
+    }
+    if (i === outdoorIdx || i === workoutIdx) continue;
+    result.push(stage1[i]);
   }
   return result;
 }
@@ -5695,6 +6323,11 @@ function classifyEventTitle(title, inlineCategory, categories, isSleepInBed) {
       (c) => c.name === inlineCategory || c.id === inlineCategory
     );
     if (byName) return { ...byName, classified: true, source: "inline" };
+    if (Object.hasOwn(LEGACY_INLINE_CATEGORY_ALIASES, inlineCategory)) {
+      const aliasId = LEGACY_INLINE_CATEGORY_ALIASES[inlineCategory];
+      const byAlias = cats.find((c) => c.id === aliasId || c.name === "运动户外");
+      if (byAlias) return { ...byAlias, classified: true, source: "inline" };
+    }
   }
 
   // 2. Fixed dictionary exact match (no substring matching so compound titles like `起床喝药` stay unclassified)
@@ -5780,6 +6413,32 @@ function enrichDaysWithCategories(days, categories) {
   });
 }
 
+function finalizeSubEvents(subMap) {
+  if (!subMap || subMap.size === 0) return [];
+  let hasNamedSub = false;
+  for (const key of subMap.keys()) {
+    if (key) {
+      hasNamedSub = true;
+      break;
+    }
+  }
+  if (!hasNamedSub) return [];
+  return Array.from(subMap.entries())
+    .map(([key, item]) => ({
+      title: key || "（无子事项）",
+      isUntagged: !key,
+      minutes: item.minutes,
+      count: item.count,
+    }))
+    .sort(
+      (a, b) =>
+        b.minutes - a.minutes ||
+        Number(a.isUntagged) - Number(b.isUntagged) ||
+        b.count - a.count ||
+        a.title.localeCompare(b.title, "zh-CN")
+    );
+}
+
 function aggregateRange(enrichedDays, categories) {
   const cats = Array.isArray(categories) && categories.length ? categories : DEFAULT_CATEGORIES;
   const catMap = new Map();
@@ -5833,6 +6492,7 @@ function aggregateRange(enrichedDays, categories) {
       }
 
       const mainTitle = extractMainTitle(ev.title);
+      const subTitle = extractSubTitle(ev.title);
       const evKey = mainTitle + "::" + ev.categoryId;
       const prevEv = byEventCat.get(evKey) || {
         title: mainTitle,
@@ -5841,9 +6501,14 @@ function aggregateRange(enrichedDays, categories) {
         categoryColor: ev.categoryColor,
         minutes: 0,
         count: 0,
+        subMap: new Map(),
       };
       prevEv.minutes += ev.durationMin;
       prevEv.count += 1;
+      const prevSub = prevEv.subMap.get(subTitle) || { minutes: 0, count: 0 };
+      prevSub.minutes += ev.durationMin;
+      prevSub.count += 1;
+      prevEv.subMap.set(subTitle, prevSub);
       byEventCat.set(evKey, prevEv);
 
       if (!ev.classified) {
@@ -5902,7 +6567,11 @@ function aggregateRange(enrichedDays, categories) {
     }));
 
   const allEvents = Array.from(byEventCat.values())
-    .sort((a, b) => b.minutes - a.minutes);
+    .map(({ subMap, ...item }) => ({
+      ...item,
+      subEvents: finalizeSubEvents(subMap),
+    }))
+    .sort((a, b) => b.minutes - a.minutes || b.count - a.count || a.title.localeCompare(b.title, "zh-CN"));
   const topEvents = allEvents.slice(0, 15);
 
   const unclassifiedItems = Array.from(unclassifiedByTitle.values()).sort(
@@ -6346,6 +7015,54 @@ function buildCoverageDonut(days, totalDays = null) {
   };
 }
 
+function buildCategoryBreakdown(days) {
+  const byCategory = new Map();
+  const recordedDates = new Set();
+  for (const day of days || []) {
+    if (recordedDates.has(day.date)) continue;
+    recordedDates.add(day.date);
+    const segments = [...(day.dayBarSegments ?? day.events ?? [])]
+      .sort((a, b) => a.startMinOfDay - b.startMinOfDay);
+    let recordedUntil = 0;
+    for (const segment of segments) {
+      const start = Math.max(recordedUntil, segment.startMinOfDay);
+      const end = Math.min(1440, segment.endMinOfDay);
+      if (!(end > start)) continue;
+      recordedUntil = end;
+      const dur = end - start;
+      let mainMap = byCategory.get(segment.categoryId);
+      if (!mainMap) {
+        mainMap = new Map();
+        byCategory.set(segment.categoryId, mainMap);
+      }
+      const mainTitle = extractMainTitle(segment.title);
+      const subTitle = extractSubTitle(segment.title);
+      let mainEntry = mainMap.get(mainTitle);
+      if (!mainEntry) {
+        mainEntry = { title: mainTitle, minutes: 0, count: 0, subMap: new Map() };
+        mainMap.set(mainTitle, mainEntry);
+      }
+      mainEntry.minutes += dur;
+      mainEntry.count += 1;
+      const prevSub = mainEntry.subMap.get(subTitle) || { minutes: 0, count: 0 };
+      prevSub.minutes += dur;
+      prevSub.count += 1;
+      mainEntry.subMap.set(subTitle, prevSub);
+    }
+  }
+  const result = new Map();
+  for (const [catId, mainMap] of byCategory.entries()) {
+    const items = Array.from(mainMap.values())
+      .map(({ subMap, ...item }) => ({
+        ...item,
+        subEvents: finalizeSubEvents(subMap),
+      }))
+      .sort((a, b) => b.minutes - a.minutes || b.count - a.count || a.title.localeCompare(b.title, "zh-CN"));
+    result.set(catId, items);
+  }
+  return result;
+}
+
 module.exports = {
   DEFAULT_CATEGORIES,
   UNCLASSIFIED_META,
@@ -6366,6 +7083,7 @@ module.exports = {
   buildWeekTracking,
   buildMonthTracking,
   buildCoverageDonut,
+  buildCategoryBreakdown,
 };
 
   },
@@ -6474,6 +7192,22 @@ function averageKnown(values) {
   return known.length ? Math.round(known.reduce((s, v) => s + v, 0) / known.length) : null;
 }
 
+function matchEvents(events, matcher) {
+  // Match expanded detail events directly; only fall back to sourceTitle when
+  // a dual-child event matched its slash spelling without matching a single half.
+  const hasDirectHit = new Set();
+  for (const ev of events || []) {
+    if (matcher.match(ev.title) || matcher.match(formatEventDisplayTitle(ev))) {
+      hasDirectHit.add(ev.sourceEvent || ev);
+    }
+  }
+  return (events || []).filter((ev) => {
+    if (matcher.match(ev.title) || matcher.match(formatEventDisplayTitle(ev))) return true;
+    const source = ev.sourceEvent || ev;
+    return !hasDirectHit.has(source) && Boolean(ev.sourceTitle && matcher.match(ev.sourceTitle));
+  });
+}
+
 function searchDiaries(allDays, criteria = {}) {
   const useRegex = Boolean(criteria.useRegex);
   const startDate = String(criteria.startDate || "").trim();
@@ -6527,6 +7261,8 @@ function searchDiaries(allDays, criteria = {}) {
   const matchedDays = [];
   let totalMatchedEventCount = 0;
   let totalMatchedEventMinutes = 0;
+  let totalMatchedEffectiveMinutes = 0;
+  let totalMatchedCompanionMinutes = 0;
   let maxSingleEventMinutes = 0;
   let matchedEventDayCount = 0;
   const monthlyMap = new Map();
@@ -6549,9 +7285,7 @@ function searchDiaries(allDays, criteria = {}) {
     let matchedBodyLines = [];
     if (queryMatcher.active) {
       if (scopes.events) {
-        matchedEvents = (day.events || []).filter(
-          (ev) => queryMatcher.match(ev.title) || queryMatcher.match(formatEventDisplayTitle(ev))
-        );
+        matchedEvents = matchEvents(day.events || [], queryMatcher);
       }
       if (scopes.tasks) {
         matchedTasks = (day.tasks || []).filter(
@@ -6566,20 +7300,46 @@ function searchDiaries(allDays, criteria = {}) {
       if (!matchedEvents.length && !matchedTasks.length && !matchedBodyLines.length) continue;
     }
 
-    const dayMatchedEventMinutes = matchedEvents.reduce((sum, ev) => sum + (ev.durationMin || 0), 0);
+    let dayMatchedEventMinutes = 0;
+    let dayMatchedEffectiveMinutes = 0;
+    let dayMatchedCompanionMinutes = 0;
+    for (const ev of matchedEvents) {
+      const dur = ev.durationMin || 0;
+      const eff =
+        typeof ev.effectiveDurationMin === "number"
+          ? ev.effectiveDurationMin
+          : ev.isCompanion
+            ? 0
+            : dur;
+      const comp = Math.max(0, dur - eff);
+      dayMatchedEventMinutes += dur;
+      dayMatchedEffectiveMinutes += eff;
+      dayMatchedCompanionMinutes += comp;
+    }
     if (matchedEvents.length > 0) {
       matchedEventDayCount += 1;
       totalMatchedEventCount += matchedEvents.length;
       totalMatchedEventMinutes += dayMatchedEventMinutes;
+      totalMatchedEffectiveMinutes += dayMatchedEffectiveMinutes;
+      totalMatchedCompanionMinutes += dayMatchedCompanionMinutes;
       for (const ev of matchedEvents) {
         if ((ev.durationMin || 0) > maxSingleEventMinutes) {
           maxSingleEventMinutes = ev.durationMin || 0;
         }
       }
       const ym = day.date.slice(0, 7);
-      const bucket = monthlyMap.get(ym) || { month: ym, count: 0, minutes: 0, days: 0 };
+      const bucket = monthlyMap.get(ym) || {
+        month: ym,
+        count: 0,
+        minutes: 0,
+        effectiveMinutes: 0,
+        companionMinutes: 0,
+        days: 0,
+      };
       bucket.count += matchedEvents.length;
       bucket.minutes += dayMatchedEventMinutes;
+      bucket.effectiveMinutes += dayMatchedEffectiveMinutes;
+      bucket.companionMinutes += dayMatchedCompanionMinutes;
       bucket.days += 1;
       monthlyMap.set(ym, bucket);
     }
@@ -6596,6 +7356,8 @@ function searchDiaries(allDays, criteria = {}) {
       matchedTags,
       matchedEvents,
       matchedEventMinutes: dayMatchedEventMinutes,
+      matchedEffectiveMinutes: dayMatchedEffectiveMinutes,
+      matchedCompanionMinutes: dayMatchedCompanionMinutes,
       matchedTasks,
       matchedBodyLines,
     });
@@ -6619,6 +7381,8 @@ function searchDiaries(allDays, criteria = {}) {
               : 0,
           totalCount: totalMatchedEventCount,
           totalMinutes: totalMatchedEventMinutes,
+          totalEffectiveMinutes: totalMatchedEffectiveMinutes,
+          totalCompanionMinutes: totalMatchedCompanionMinutes,
           avgPerOccurrenceMin:
             totalMatchedEventCount > 0
               ? Math.round(totalMatchedEventMinutes / totalMatchedEventCount)
@@ -6921,13 +7685,303 @@ function renderStackedBarsSvg(dailySeries, categories) {
   );
 }
 
+const WEEKLY_SLEEP_LAYOUT = {
+  width: 400,
+  height: 196,
+  padL: 32,
+  padR: 42,
+  padT: 24,
+  padB: 26,
+  gridSteps: 4,
+};
+
+function normalizeSleepClockPoints(day) {
+  const bedRaw = Number.isFinite(day?.bedTimeMin)
+    ? ((day.bedTimeMin % 1440) + 1440) % 1440
+    : null;
+  const wakeRaw = Number.isFinite(day?.wakeTimeMin)
+    ? ((day.wakeTimeMin % 1440) + 1440) % 1440
+    : null;
+  const bedNorm = bedRaw == null ? null : bedRaw < 12 * 60 ? bedRaw + 1440 : bedRaw;
+  let wakeNorm = wakeRaw == null ? null : wakeRaw < 18 * 60 ? wakeRaw + 1440 : wakeRaw;
+  if (bedNorm != null && wakeNorm != null && wakeNorm < bedNorm) {
+    wakeNorm += 1440;
+  }
+  return { bedNorm, wakeNorm };
+}
+
+function computeWeeklySleepScale(days) {
+  const list = Array.isArray(days) ? days : [];
+  const { width, height, padL, padR, padT, padB, gridSteps } = WEEKLY_SLEEP_LAYOUT;
+  const chartW = width - padL - padR;
+  const chartH = height - padT - padB;
+
+  const durations = [];
+  const clocks = [];
+  const points = list.map((day, index) => {
+    const inBedMin =
+      Number.isFinite(day?.inBedSleepMin) && day.inBedSleepMin > 0 ? day.inBedSleepMin : null;
+    const actualMin =
+      Number.isFinite(day?.wearableSleepMin) && day.wearableSleepMin > 0
+        ? day.wearableSleepMin
+        : null;
+    if (inBedMin != null) durations.push(inBedMin);
+    if (actualMin != null) durations.push(actualMin);
+    const { bedNorm, wakeNorm } = normalizeSleepClockPoints(day);
+    if (bedNorm != null) clocks.push(bedNorm);
+    if (wakeNorm != null) clocks.push(wakeNorm);
+    return { index, day, inBedMin, actualMin, bedNorm, wakeNorm };
+  });
+
+  // Left axis (duration in hours): multiple of gridSteps (4) with headroom so ticks are exact integer hours
+  let durTopHours = 8;
+  if (durations.length > 0) {
+    const maxDurHours = Math.max(...durations) / 60;
+    durTopHours = Math.max(4, Math.ceil((maxDurHours + 0.5) / gridSteps) * gridSteps);
+  }
+  const durScaleMax = durTopHours * 60;
+
+  // Right axis (clock time, continuous overnight minutes): dynamic range aligned to integer hours & 4 equal intervals
+  let clockMinHours = 22;
+  let clockMaxHours = 34; // 10:00 next day
+  if (clocks.length > 0) {
+    const rawMin = Math.min(...clocks);
+    const rawMax = Math.max(...clocks);
+    let minH = Math.floor((rawMin - 20) / 60);
+    let maxH = Math.ceil((rawMax + 20) / 60);
+    const spanH = Math.max(1, maxH - minH);
+    const targetSpan = Math.max(gridSteps, Math.ceil(spanH / gridSteps) * gridSteps);
+    let extra = targetSpan - spanH;
+    while (extra > 0) {
+      if (extra === 1) {
+        if (((minH % 2) + 2) % 2 === 1) minH -= 1;
+        else maxH += 1;
+        extra -= 1;
+      } else {
+        minH -= 1;
+        maxH += 1;
+        extra -= 2;
+      }
+    }
+    clockMinHours = minH;
+    clockMaxHours = maxH;
+  }
+  const clockMinMin = clockMinHours * 60;
+  const clockMaxMin = clockMaxHours * 60;
+  const clockSpanMin = clockMaxMin - clockMinMin;
+
+  const colW = list.length > 0 ? chartW / list.length : chartW;
+  const durationToY = (mins) =>
+    padT + chartH * (1 - Math.max(0, Math.min(mins, durScaleMax)) / durScaleMax);
+  const clockToY = (normMin) =>
+    padT + chartH * (1 - Math.max(0, Math.min(normMin - clockMinMin, clockSpanMin)) / clockSpanMin);
+
+  return {
+    ...WEEKLY_SLEEP_LAYOUT,
+    chartW,
+    chartH,
+    colW,
+    durTopHours,
+    durScaleMax,
+    clockMinHours,
+    clockMaxHours,
+    clockMinMin,
+    clockMaxMin,
+    hasAnyData: durations.length > 0 || clocks.length > 0,
+    points: points.map((pt) => {
+      const cx = padL + (pt.index + 0.5) * colW;
+      return {
+        ...pt,
+        cx,
+        inBedY: pt.inBedMin != null ? durationToY(pt.inBedMin) : null,
+        actualY: pt.actualMin != null ? durationToY(pt.actualMin) : null,
+        bedY: pt.bedNorm != null ? clockToY(pt.bedNorm) : null,
+        wakeY: pt.wakeNorm != null ? clockToY(pt.wakeNorm) : null,
+      };
+    }),
+  };
+}
+
+function resolveWeeklySleepPointer(days, svgX) {
+  const list = Array.isArray(days) ? days : [];
+  if (!list.length) return null;
+  const { padL, padR, width } = WEEKLY_SLEEP_LAYOUT;
+  const chartW = width - padL - padR;
+  const colW = chartW / list.length;
+  const clampedX = Math.max(padL, Math.min(padL + chartW - 0.001, svgX));
+  const index = Math.max(0, Math.min(list.length - 1, Math.floor((clampedX - padL) / colW)));
+  return {
+    index,
+    day: list[index],
+    cx: padL + (index + 0.5) * colW,
+    colLeft: padL + index * colW,
+    colWidth: colW,
+  };
+}
+
+function buildPolylinePaths(coords) {
+  const paths = [];
+  let run = [];
+  const flush = () => {
+    if (run.length >= 2) {
+      paths.push(
+        run
+          .map((p, idx) => `${idx === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+          .join(" ")
+      );
+    }
+    run = [];
+  };
+  for (const pt of coords) {
+    if (pt == null) flush();
+    else run.push(pt);
+  }
+  flush();
+  return paths;
+}
+
+/**
+ * Renders the weekly sleep combo chart in pure SVG:
+ * - Dual-layer duration bars (outer translucent = in-bed, inner solid = actual/wearable) on Left Y-axis
+ * - Two polylines (bedtime circles + wake-time diamonds) on dynamic continuous overnight Right Y-axis
+ */
+function renderWeeklySleepSvg(days) {
+  const list = Array.isArray(days) ? days : [];
+  const { width, height, padL, padR, padT, chartW, chartH, colW, gridSteps,
+    durTopHours, clockMinHours, clockMaxHours, hasAnyData, points } =
+    computeWeeklySleepScale(list);
+
+  if (!list.length) {
+    return `<svg class="tj-svg-sleep" viewBox="0 0 ${width} ${height}" width="100%"></svg>`;
+  }
+
+  const baseY = padT + chartH;
+
+  // Axis unit headers
+  const axisHeaders =
+    `<text x="${padL - 5}" y="${(padT - 9).toFixed(1)}" text-anchor="end" fill="currentColor" fill-opacity="0.58" font-size="9.5">时长</text>` +
+    `<text x="${width - padR + 5}" y="${(padT - 9).toFixed(1)}" text-anchor="start" fill="currentColor" fill-opacity="0.58" font-size="9.5">时刻</text>`;
+
+  // Shared horizontal gridlines + left/right ticks
+  const grids = [];
+  for (let i = 0; i <= gridSteps; i++) {
+    const ratio = i / gridSteps;
+    const y = padT + chartH * (1 - ratio);
+    const durHrs = Math.round(durTopHours * ratio);
+    const clockHour = clockMinHours + Math.round((clockMaxHours - clockMinHours) * ratio);
+    const clockLabel = formatHHmm((((clockHour % 24) + 24) % 24) * 60);
+    const strokeOp = i === 0 ? "0.2" : "0.1";
+    grids.push(
+      `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${width - padR}" y2="${y.toFixed(1)}" stroke="currentColor" stroke-opacity="${strokeOp}" stroke-width="1"/>` +
+      `<text x="${padL - 5}" y="${(y + 3.2).toFixed(1)}" text-anchor="end" fill="currentColor" fill-opacity="0.58" font-size="9.5" font-family="var(--font-monospace, monospace)">${durHrs}h</text>` +
+      `<text x="${width - padR + 5}" y="${(y + 3.2).toFixed(1)}" text-anchor="start" fill="currentColor" fill-opacity="0.58" font-size="9.5" font-family="var(--font-monospace, monospace)">${clockLabel}</text>`
+    );
+  }
+
+  // Hover/tap column highlight backdrops
+  const colBgs = points.map((pt) => {
+    const colX = padL + pt.index * colW;
+    return `<rect class="tj-sleep-col-bg" data-day-index="${pt.index}" x="${(colX + 2).toFixed(1)}" y="${padT}" width="${Math.max(4, colW - 4).toFixed(1)}" height="${chartH}" rx="4"/>`;
+  });
+
+  // Dual-layer duration bars
+  const outerW = Math.min(26, Math.max(16, colW * 0.54));
+  const bars = points.map((pt) => {
+    const parts = [];
+    if (pt.inBedY != null) {
+      const h = Math.max(1.5, baseY - pt.inBedY);
+      const x = pt.cx - outerW / 2;
+      parts.push(
+        `<rect class="tj-sleep-bar-inbed" data-day-index="${pt.index}" x="${x.toFixed(1)}" y="${pt.inBedY.toFixed(1)}" width="${outerW.toFixed(1)}" height="${h.toFixed(1)}" rx="2.5" fill="var(--tj-sleep-inbed, #7D93B2)" fill-opacity="0.24" stroke="var(--tj-sleep-inbed-stroke, #647A99)" stroke-opacity="0.52" stroke-width="1"/>`
+      );
+    }
+    if (pt.actualY != null) {
+      const innerW = pt.inBedY != null ? Math.max(10, outerW * 0.6) : Math.min(20, Math.max(12, colW * 0.42));
+      const h = Math.max(1.5, baseY - pt.actualY);
+      const x = pt.cx - innerW / 2;
+      parts.push(
+        `<rect class="tj-sleep-bar-actual" data-day-index="${pt.index}" x="${x.toFixed(1)}" y="${pt.actualY.toFixed(1)}" width="${innerW.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="var(--tj-sleep-actual, #5C6B9E)" fill-opacity="0.62"/>`
+      );
+    }
+    return parts.join("");
+  });
+
+  // Two polylines (bedtime & wake time), broken cleanly at missing days
+  const bedCoords = points.map((pt) => (pt.bedY != null ? { x: pt.cx, y: pt.bedY } : null));
+  const wakeCoords = points.map((pt) => (pt.wakeY != null ? { x: pt.cx, y: pt.wakeY } : null));
+  const bedPaths = buildPolylinePaths(bedCoords);
+  const wakePaths = buildPolylinePaths(wakeCoords);
+
+  const renderLineGroup = (paths, kind, colorVar) =>
+    paths
+      .map(
+        (d) =>
+          `<path class="tj-sleep-line-casing" d="${d}" fill="none" stroke="var(--tj-sleep-surface, var(--background-secondary, #ffffff))" stroke-opacity="0.82" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>` +
+          `<path class="tj-sleep-line tj-sleep-line-${kind}" d="${d}" fill="none" stroke="${colorVar}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`
+      )
+      .join("");
+
+  const bedMarkers = points
+    .filter((pt) => pt.bedY != null)
+    .map(
+      (pt) =>
+        `<circle class="tj-sleep-dot tj-sleep-dot-bed" data-day-index="${pt.index}" cx="${pt.cx.toFixed(1)}" cy="${pt.bedY.toFixed(1)}" r="3.4" fill="var(--tj-sleep-bed, #C26D3A)" stroke="var(--tj-sleep-surface, var(--background-secondary, #ffffff))" stroke-width="1.5"/>`
+    )
+    .join("");
+
+  const wakeMarkers = points
+    .filter((pt) => pt.wakeY != null)
+    .map((pt) => {
+      const x = pt.cx;
+      const y = pt.wakeY;
+      const r = 4.2;
+      const d = `M ${x.toFixed(1)} ${(y - r).toFixed(1)} L ${(x + r).toFixed(1)} ${y.toFixed(1)} L ${x.toFixed(1)} ${(y + r).toFixed(1)} L ${(x - r).toFixed(1)} ${y.toFixed(1)} Z`;
+      return `<path class="tj-sleep-dot tj-sleep-dot-wake" data-day-index="${pt.index}" d="${d}" fill="var(--tj-sleep-wake, #2F856B)" stroke="var(--tj-sleep-surface, var(--background-secondary, #ffffff))" stroke-width="1.4" stroke-linejoin="round"/>`;
+    })
+    .join("");
+
+  // X-axis weekday labels
+  const xLabels = points
+    .map((pt) => {
+      const rawWeekday = pt.day?.weekday || "";
+      const label = rawWeekday
+        ? rawWeekday.replace(/^星期/, "周")
+        : String(pt.day?.date || "").slice(5);
+      return `<text class="tj-sleep-xlabel" data-day-index="${pt.index}" x="${pt.cx.toFixed(1)}" y="${height - 8}" text-anchor="middle" fill="currentColor" fill-opacity="0.72" font-size="10">${escapeXml(label)}</text>`;
+    })
+    .join("");
+
+  const emptyHint = hasAnyData
+    ? ""
+    : `<text x="${(padL + chartW / 2).toFixed(1)}" y="${(padT + chartH / 2 + 4).toFixed(1)}" text-anchor="middle" fill="currentColor" fill-opacity="0.48" font-size="11">本周暂无睡眠记录</text>`;
+
+  return (
+    `<svg class="tj-svg-sleep" viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="周睡眠入睡醒来与时长统计图">` +
+    colBgs.join("") +
+    axisHeaders +
+    grids.join("") +
+    bars.join("") +
+    renderLineGroup(bedPaths, "bed", "var(--tj-sleep-bed, #C26D3A)") +
+    renderLineGroup(wakePaths, "wake", "var(--tj-sleep-wake, #2F856B)") +
+    bedMarkers +
+    wakeMarkers +
+    xLabels +
+    emptyHint +
+    `</svg>`
+  );
+}
+
 module.exports = {
   escapeXml,
   DAY_TIMELINE_LAYOUT,
+  WEEKLY_SLEEP_LAYOUT,
   resolveDayTimelinePointer,
+  computeWeeklySleepScale,
+  resolveWeeklySleepPointer,
   renderDayTimelineSvg,
   renderDonutSvg,
   renderStackedBarsSvg,
+  renderWeeklySleepSvg,
 };
 
   },
@@ -7531,6 +8585,8 @@ const BODY_STAMP_MARK = Decoration.mark({ class: "tj-body-stamp" });
 const BODY_STAMP_LINE = Decoration.line({ class: "tj-body-stamp-line" });
 const CROSSED_LINE = Decoration.line({ class: "tj-task-crossed" });
 const CROSSED_MARK = Decoration.mark({ class: "tj-task-crossed-marker" });
+const STRUCK_LINE = Decoration.line({ class: "tj-task-struck" });
+const STRUCK_TEXT_MARK = Decoration.mark({ class: "tj-task-strike" });
 const INACTIVE_TASK_LINE = Decoration.line({ class: "tj-task-inactive" });
 const TASK_LABELS = Object.fromEntries(["daily", "interval", "scheduled", "countdown"].map((kind) => {
   const kindClass = kind === "countdown" ? "tj-task-delay" : "tj-task-" + kind;
@@ -7797,8 +8853,21 @@ function createTimelineEditorExtension(getCategories, callbacks) {
               items.push({ from: line.from, to: line.from, deco: CROSSED_LINE, order: 0 });
               const from = line.from + task.statusOffset - 1;
               items.push({ from, to: from + 3, deco: CROSSED_MARK, order: 2 });
-            } else if (task.inactive && task.status !== "x") {
+            } else if (task.status === "x") {
+              items.push({ from: line.from, to: line.from, deco: STRUCK_LINE, order: 0 });
+            } else if (task.inactive) {
               items.push({ from: line.from, to: line.from, deco: INACTIVE_TASK_LINE, order: 0 });
+            }
+            if (task.status === "x" || task.status === "-") {
+              const afterBracket = Math.min(line.text.length, task.statusOffset + 2);
+              const trailingText = line.text.slice(afterBracket);
+              const leadWs = trailingText.length - trailingText.trimStart().length;
+              const trimmedEndLen = trailingText.trimEnd().length;
+              const strikeFrom = line.from + afterBracket + leadWs;
+              const strikeTo = line.from + afterBracket + trimmedEndLen;
+              if (strikeTo > strikeFrom) {
+                items.push({ from: strikeFrom, to: strikeTo, deco: STRUCK_TEXT_MARK, order: 1 });
+              }
             }
             if (task.tagSpan) {
               const from = line.from + task.tagSpan.from;
@@ -8062,16 +9131,20 @@ const {
   buildWeekTracking,
   buildMonthTracking,
   buildCoverageDonut,
+  buildCategoryBreakdown,
   countElapsedNaturalDays,
   daysInMonth,
   MOOD_COLORS,
 } = __localRequire("./core/stats.js");
 const {
   DAY_TIMELINE_LAYOUT,
+  WEEKLY_SLEEP_LAYOUT,
   resolveDayTimelinePointer,
+  resolveWeeklySleepPointer,
   renderDayTimelineSvg,
   renderDonutSvg,
   renderStackedBarsSvg,
+  renderWeeklySleepSvg,
 } = __localRequire("./core/svg.js");
 const {
   getPresetDateRange,
@@ -8519,6 +9592,219 @@ function mountDayTimeline(card, box, day, options = {}) {
     show(padL + (minute - r.startMin) / (r.endMin - r.startMin) * trackW, r.barY);
   }, false);
   return () => { controller.abort(); reset(); };
+}
+
+function mountWeeklySleepChart(card, box, days) {
+  const list = Array.isArray(days) ? days : [];
+  const svg = box.querySelector("svg");
+  if (!svg || !list.length) return () => {};
+  const { width } = WEEKLY_SLEEP_LAYOUT;
+  const doc = box.ownerDocument;
+  const win = doc.defaultView;
+
+  const tip = card.createDiv({ cls: "tj-sleep-tip" });
+  tip.hidden = true;
+  tip.setAttribute("role", "status");
+  const tipHead = tip.createDiv({ cls: "tj-sleep-tip-head" });
+  const tipGrid = tip.createDiv({ cls: "tj-sleep-tip-grid" });
+  const makeTipItem = (label, swatchCls) => {
+    const row = tipGrid.createDiv({ cls: "tj-sleep-tip-item" });
+    const left = row.createSpan({ cls: "tj-sleep-tip-label" });
+    left.createSpan({ cls: "tj-sleep-swatch " + swatchCls });
+    left.appendText(label);
+    const val = row.createSpan({ cls: "tj-mono tj-sleep-tip-val" });
+    return val;
+  };
+  const bedVal = makeTipItem("入睡", "is-bed");
+  const wakeVal = makeTipItem("醒来", "is-wake");
+  const actualVal = makeTipItem("实睡", "is-actual");
+  const inBedVal = makeTipItem("在床", "is-inbed");
+  const tipDiff = tip.createDiv({ cls: "tj-sleep-tip-foot tj-muted" });
+  const tipEmpty = tip.createDiv({ cls: "tj-sleep-tip-empty tj-muted", text: "当日暂无睡眠记录" });
+
+  box.tabIndex = 0;
+  const controller = new AbortController();
+  const listen = (type, handler, passive = true) =>
+    box.addEventListener(type, handler, { signal: controller.signal, passive });
+
+  let activeIndex = -1;
+  let touchPinned = false;
+  let touchDown = null;
+  let outsideBound = false;
+
+  const clock = (value) => (value == null ? "--" : formatHHmm(value));
+
+  function setHighlight(index) {
+    for (const el of svg.querySelectorAll("[data-day-index]")) {
+      el.classList.toggle("is-active", Number(el.dataset.dayIndex) === index);
+    }
+    svg.classList.toggle("is-inspecting", index >= 0);
+    card.classList.toggle("is-inspecting", index >= 0);
+  }
+
+  function unbindOutside() {
+    if (!outsideBound) return;
+    outsideBound = false;
+    doc.removeEventListener("pointerdown", onDocPointerDown, true);
+    win?.removeEventListener("blur", hide);
+  }
+
+  function bindOutside() {
+    if (outsideBound) return;
+    outsideBound = true;
+    doc.addEventListener("pointerdown", onDocPointerDown, true);
+    win?.addEventListener("blur", hide);
+  }
+
+  function onDocPointerDown(e) {
+    if (!box.contains(e.target)) hide();
+  }
+
+  function hide() {
+    unbindOutside();
+    touchPinned = false;
+    if (activeIndex < 0 && tip.hidden) return;
+    activeIndex = -1;
+    tip.hidden = true;
+    setHighlight(-1);
+  }
+
+  function showIndex(index, pinTouch = false) {
+    if (index < 0 || index >= list.length) return hide();
+    const day = list[index];
+    const hasData =
+      day.bedTimeMin != null ||
+      day.wakeTimeMin != null ||
+      day.wearableSleepMin != null ||
+      day.inBedSleepMin != null;
+
+    if (activeIndex !== index) {
+      activeIndex = index;
+      setHighlight(index);
+      const weekday = WEEKDAY_MON_FIRST[index] || String(day.weekday || "").replace(/^星期/, "周");
+      tipHead.textContent = `${String(day.date || "").slice(5)} ${weekday}`.trim();
+      tipGrid.hidden = !hasData;
+      tipEmpty.hidden = hasData;
+      if (hasData) {
+        bedVal.textContent = clock(day.bedTimeMin);
+        wakeVal.textContent = clock(day.wakeTimeMin);
+        actualVal.textContent = formatDuration(day.wearableSleepMin);
+        inBedVal.textContent = formatDuration(day.inBedSleepMin);
+        if (day.sleepDiffMin != null) {
+          tipDiff.hidden = false;
+          tipDiff.textContent = `入睡/赖床差值：${formatDuration(day.sleepDiffMin)}`;
+        } else {
+          tipDiff.hidden = true;
+        }
+      } else {
+        tipDiff.hidden = true;
+      }
+    }
+
+    touchPinned = pinTouch;
+    if (pinTouch) bindOutside();
+    else unbindOutside();
+
+    tip.hidden = false;
+    tip.style.left = "0px";
+    const rect = svg.getBoundingClientRect();
+    const bounds = card.getBoundingClientRect();
+    if (!rect.width || !bounds.width) return;
+    const { padL, padR } = WEEKLY_SLEEP_LAYOUT;
+    const colW = (width - padL - padR) / list.length;
+    const cxSvg = padL + (index + 0.5) * colW;
+    const center = rect.left + (cxSvg * rect.width) / width - bounds.left - card.clientLeft;
+    const left = Math.max(4, Math.min(center - tip.offsetWidth / 2, card.clientWidth - tip.offsetWidth - 4));
+    const svgTopInCard = rect.top - bounds.top - card.clientTop;
+    const preferTop = svgTopInCard - tip.offsetHeight - 6;
+    const fitsAboveViewport = bounds.top + preferTop >= 8;
+    const top = fitsAboveViewport ? preferTop : svgTopInCard + rect.height + 6;
+    tip.style.left = left + "px";
+    tip.style.top = top + "px";
+  }
+
+  function resolveClientX(clientX) {
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return null;
+    const svgX = ((clientX - rect.left) * width) / rect.width;
+    return resolveWeeklySleepPointer(list, svgX);
+  }
+
+  listen("pointerenter", (e) => {
+    if (e.pointerType === "touch") return;
+    const hit = resolveClientX(e.clientX);
+    if (hit) showIndex(hit.index, false);
+  });
+
+  listen("pointermove", (e) => {
+    if (e.pointerType === "touch") return;
+    const hit = resolveClientX(e.clientX);
+    if (hit) showIndex(hit.index, false);
+  });
+
+  listen("pointerleave", (e) => {
+    if (e.pointerType === "touch" || touchPinned) return;
+    hide();
+  });
+
+  listen("pointerdown", (e) => {
+    if (e.pointerType !== "touch") return;
+    touchDown = { x: e.clientX, y: e.clientY };
+  });
+
+  listen("pointerup", (e) => {
+    if (e.pointerType !== "touch" || !touchDown) return;
+    const dist = Math.hypot(e.clientX - touchDown.x, e.clientY - touchDown.y);
+    touchDown = null;
+    if (dist > 10) return;
+    const hit = resolveClientX(e.clientX);
+    if (!hit) return hide();
+    if (touchPinned && activeIndex === hit.index) hide();
+    else showIndex(hit.index, true);
+  });
+
+  listen("pointercancel", () => {
+    touchDown = null;
+  });
+
+  listen("focus", () => {
+    if (activeIndex >= 0) return;
+    let fallback = list.findLastIndex(
+      (d) =>
+        d.bedTimeMin != null ||
+        d.wakeTimeMin != null ||
+        d.wearableSleepMin != null ||
+        d.inBedSleepMin != null
+    );
+    if (fallback < 0) fallback = 0;
+    showIndex(fallback, false);
+  });
+
+  listen("blur", () => {
+    if (!touchPinned) hide();
+  });
+
+  listen(
+    "keydown",
+    (e) => {
+      if (e.key === "Escape") {
+        hide();
+        return;
+      }
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.preventDefault();
+      e.stopPropagation();
+      const base = activeIndex < 0 ? 0 : activeIndex;
+      const next = (base + (e.key === "ArrowRight" ? 1 : -1) + list.length) % list.length;
+      showIndex(next, false);
+    },
+    false
+  );
+
+  return () => {
+    controller.abort();
+    hide();
+  };
 }
 
 class TimelineStatsView extends ItemView {
@@ -8998,7 +10284,15 @@ class TimelineStatsView extends ItemView {
 
     // Donut + legend (natural elapsed days capacity, up to today only)
     const elapsedWeekDaysList = todayStr ? weekDays.filter((d) => d.date <= todayStr) : weekDays;
-    this.renderCategoryDonutCard(container, "本周分类耗时", elapsedWeekDaysList, "本周已记", elapsedWeekDays);
+    this.renderCategoryDonutCard(
+      container,
+      "本周分类耗时",
+      elapsedWeekDaysList,
+      "本周已记",
+      elapsedWeekDays,
+      null,
+      { expandable: true }
+    );
 
     // Daily stacked bars
     const stackCard = container.createDiv({ cls: "tj-card" });
@@ -9018,7 +10312,7 @@ class TimelineStatsView extends ItemView {
     const table = wrap.createEl("table", { cls: "tj-week-table" });
     const row = table.createEl("thead").createEl("tr");
     for (const column of columns) row.createEl("th", { text: column, attr: { scope: "col" } });
-    return { header, body: table.createEl("tbody") };
+    return { card, header, wrap, body: table.createEl("tbody") };
   }
 
   renderWeekTracking(container, tracking) {
@@ -9044,6 +10338,23 @@ class TimelineStatsView extends ItemView {
     }
 
     const sleep = this.renderTable(container, "周睡眠", ["日期", "入睡", "醒来", "实睡", "在床", "差值"]);
+    sleep.card.addClass("tj-sleep-card");
+    const sleepChartBlock = sleep.card.createDiv({ cls: "tj-sleep-chart-block" });
+    const sleepLegend = sleepChartBlock.createDiv({ cls: "tj-sleep-legend" });
+    const addLegendItem = (label, swatchCls) => {
+      const item = sleepLegend.createSpan({ cls: "tj-sleep-legend-item" });
+      item.createSpan({ cls: "tj-sleep-swatch " + swatchCls });
+      item.appendText(label);
+    };
+    addLegendItem("在床", "is-inbed");
+    addLegendItem("实睡", "is-actual");
+    addLegendItem("入睡", "is-bed");
+    addLegendItem("醒来", "is-wake");
+    const sleepSvgBox = sleepChartBlock.createDiv({ cls: "tj-svg-wrap tj-sleep-chart-control" });
+    sleepSvgBox.innerHTML = renderWeeklySleepSvg(tracking.days);
+    sleep.card.insertBefore(sleepChartBlock, sleep.wrap);
+    this._renderCleanups.add(mountWeeklySleepChart(sleep.card, sleepSvgBox, tracking.days));
+
     const mental = this.renderTable(container, "周精神状态与日记字数", ["日期", "字数", "状态"]);
 
     const dayLabel = (day, index) => day.date.slice(5) + " " + WEEKDAY_MON_FIRST[index];
@@ -9106,22 +10417,42 @@ class TimelineStatsView extends ItemView {
             new Notice("导出月报失败：" + (error?.message || String(error)), 5000);
           }
         },
-      }
+      },
+      { expandable: true }
     );
 
     const topCard = container.createDiv({ cls: "tj-card" });
     topCard.createDiv({ cls: "tj-card-title", text: "本月事项耗时排行（按主事项 + 分类）" });
+    const hasTopExpandable = agg.topEvents.some((ev) => ev.subEvents && ev.subEvents.length > 0);
     for (const ev of agg.topEvents) {
-      const row = topCard.createDiv({ cls: "tj-sleep-row" });
-      const left = row.createSpan();
-      const dot = left.createSpan({ cls: "tj-dot" });
-      dot.style.backgroundColor = ev.categoryColor;
-      left.appendText(`${ev.title} `);
-      left.createSpan({ cls: "tj-muted", text: `· ${ev.categoryName}` });
-      row.createSpan({
-        cls: "tj-mono",
-        text: `${formatDuration(ev.minutes)} (${ev.count}次)`,
-      });
+      const hasSub = Boolean(ev.subEvents && ev.subEvents.length > 0);
+      if (hasSub) {
+        const details = topCard.createEl("details", { cls: "tj-rank-details is-top" });
+        const summary = details.createEl("summary", { cls: "tj-rank-summary tj-sleep-row" });
+        const left = summary.createSpan({ cls: "tj-rank-title" });
+        const dot = left.createSpan({ cls: "tj-dot" });
+        dot.style.backgroundColor = ev.categoryColor;
+        left.appendText(`${ev.title} `);
+        left.createSpan({ cls: "tj-muted", text: `· ${ev.categoryName}` });
+        summary.createSpan({
+          cls: "tj-mono tj-rank-meta",
+          text: `${formatDuration(ev.minutes)} (${ev.count}次)`,
+        });
+        this.renderSubEventRows(details, ev.subEvents, ev.categoryColor);
+      } else {
+        const row = topCard.createDiv({
+          cls: hasTopExpandable ? "tj-sleep-row is-static" : "tj-sleep-row",
+        });
+        const left = row.createSpan({ cls: "tj-rank-title" });
+        const dot = left.createSpan({ cls: "tj-dot" });
+        dot.style.backgroundColor = ev.categoryColor;
+        left.appendText(`${ev.title} `);
+        left.createSpan({ cls: "tj-muted", text: `· ${ev.categoryName}` });
+        row.createSpan({
+          cls: "tj-mono tj-rank-meta",
+          text: `${formatDuration(ev.minutes)} (${ev.count}次)`,
+        });
+      }
     }
 
     const tracking = buildMonthTracking(prefix, monthDays);
@@ -9299,20 +10630,24 @@ class TimelineStatsView extends ItemView {
       });
     }
 
-    // 5. Mood chips (multi-select reusing MOOD_COLORS)
-    const moodRow = filterCard.createDiv({ cls: "tj-search-chip-row" });
-    moodRow.createSpan({ cls: "tj-search-label", text: "状态" });
+    // 5. Mood chips (multi-select reusing 2-row 5-column MOOD_COLORS grid)
+    const moodBlock = filterCard.createDiv({ cls: "tj-search-mood-block" });
+    moodBlock.createSpan({ cls: "tj-search-label", text: "状态" });
+    const moodGrid = moodBlock.createDiv({ cls: "tj-mood-grid" });
     for (const [mood, tone] of Object.entries(MOOD_COLORS)) {
       const selected = state.moods.includes(mood);
-      const btn = moodRow.createEl("button", {
+      const btn = moodGrid.createEl("button", {
         cls: "tj-mood tj-mood-chip is-" + tone + (selected ? " is-selected" : ""),
         text: mood,
       });
+      btn.setAttr("aria-pressed", String(selected));
       btn.addEventListener("click", () => {
         const idx = state.moods.indexOf(mood);
+        const nextSelected = idx < 0;
         if (idx >= 0) state.moods.splice(idx, 1);
         else state.moods.push(mood);
-        btn.classList.toggle("is-selected", idx < 0);
+        btn.classList.toggle("is-selected", nextSelected);
+        btn.setAttr("aria-pressed", String(nextSelected));
         state.limit = SEARCH_PAGE_SIZE;
         renderResults();
       });
@@ -9428,6 +10763,13 @@ class TimelineStatsView extends ItemView {
         text: `统计汇总（区间共 ${inRangeDayCount} 篇日记 · 命中 ${diaryStats.matchedDayCount} 篇 / ${diaryStats.dayRatio}%）`,
       });
       const grid = statsCard.createDiv({ cls: "tj-sleep-grid" });
+      const formatEffAndComp = (totalMin, effMin, compMin) => {
+        if ((compMin || 0) > 0) {
+          return `${formatDuration(effMin || 0)}+${formatDuration(compMin)}伴随`;
+        }
+        return formatDuration(totalMin);
+      };
+
       if (eventStats && eventStats.totalCount > 0) {
         this.renderMetricBox(
           grid,
@@ -9438,8 +10780,14 @@ class TimelineStatsView extends ItemView {
         this.renderMetricBox(
           grid,
           "累计耗时",
-          formatDuration(eventStats.totalMinutes),
-          `共 ${eventStats.totalCount} 次`
+          formatEffAndComp(
+            eventStats.totalMinutes,
+            eventStats.totalEffectiveMinutes,
+            eventStats.totalCompanionMinutes
+          ),
+          eventStats.totalCompanionMinutes > 0
+            ? `共 ${eventStats.totalCount} 次 · 合计 ${formatDuration(eventStats.totalMinutes)}`
+            : `共 ${eventStats.totalCount} 次`
         );
         this.renderMetricBox(
           grid,
@@ -9493,7 +10841,7 @@ class TimelineStatsView extends ItemView {
           barFill.style.width = `${Math.max(4, ratio)}%`;
           row.createSpan({
             cls: "tj-mono tj-muted",
-            text: `${formatDuration(m.minutes)} · ${m.count}次`,
+            text: `${formatEffAndComp(m.minutes, m.effectiveMinutes, m.companionMinutes)} · ${m.count}次`,
           });
         }
       }
@@ -9539,7 +10887,7 @@ class TimelineStatsView extends ItemView {
         if (item.matchedEvents.length > 0) {
           head.createSpan({
             cls: "tj-mono tj-muted tj-search-entry-sum",
-            text: `${formatDuration(item.matchedEventMinutes)} (${item.matchedEvents.length}次)`,
+            text: `${formatEffAndComp(item.matchedEventMinutes, item.matchedEffectiveMinutes, item.matchedCompanionMinutes)} (${item.matchedEvents.length}次)`,
           });
         }
         if (item.tags.length > 0) {
@@ -9712,8 +11060,65 @@ class TimelineStatsView extends ItemView {
     }
   }
 
-  renderCategoryDonutCard(container, title, days, centerLabel, totalDays = null, headerAction = null) {
+  renderSubEventRows(parent, subEvents, accentColor = null) {
+    const list = parent.createDiv({ cls: "tj-rank-sublist is-nested" });
+    if (accentColor) {
+      list.style.setProperty("--tj-rank-accent", accentColor);
+    }
+    for (const sub of subEvents) {
+      const row = list.createDiv({ cls: "tj-rank-leaf" });
+      row.createSpan({
+        cls: sub.isUntagged ? "tj-rank-label tj-muted" : "tj-rank-label",
+        text: sub.title,
+      });
+      row.createSpan({
+        cls: "tj-mono tj-muted tj-rank-meta",
+        text: `${formatDuration(sub.minutes)} (${sub.count}次)`,
+      });
+    }
+  }
+
+  renderCategoryBreakdownList(parent, items, accentColor) {
+    const list = parent.createDiv({ cls: "tj-rank-sublist" });
+    if (accentColor) {
+      list.style.setProperty("--tj-rank-accent", accentColor);
+    }
+    const hasNested = items.some((item) => item.subEvents && item.subEvents.length > 0);
+    for (const item of items) {
+      if (item.subEvents && item.subEvents.length > 0) {
+        const subDetails = list.createEl("details", { cls: "tj-rank-details is-sub" });
+        const subSummary = subDetails.createEl("summary", { cls: "tj-rank-summary tj-rank-item-row" });
+        subSummary.createSpan({ cls: "tj-rank-label", text: item.title });
+        subSummary.createSpan({
+          cls: "tj-mono tj-muted tj-rank-meta",
+          text: `${formatDuration(item.minutes)} (${item.count}次)`,
+        });
+        this.renderSubEventRows(subDetails, item.subEvents, accentColor);
+      } else {
+        const row = list.createDiv({
+          cls: hasNested ? "tj-rank-leaf is-aligned" : "tj-rank-leaf",
+        });
+        row.createSpan({ cls: "tj-rank-label", text: item.title });
+        row.createSpan({
+          cls: "tj-mono tj-muted tj-rank-meta",
+          text: `${formatDuration(item.minutes)} (${item.count}次)`,
+        });
+      }
+    }
+  }
+
+  renderCategoryDonutCard(
+    container,
+    title,
+    days,
+    centerLabel,
+    totalDays = null,
+    headerAction = null,
+    options = null
+  ) {
     const { categorySummary, recordedMinutes } = buildCoverageDonut(days, totalDays);
+    const expandable = Boolean(options?.expandable);
+    const breakdown = expandable ? buildCategoryBreakdown(days) : null;
     const centerValue = formatDuration(recordedMinutes);
     const card = container.createDiv({ cls: "tj-card" });
     if (headerAction) {
@@ -9724,20 +11129,45 @@ class TimelineStatsView extends ItemView {
     } else {
       card.createDiv({ cls: "tj-card-title", text: title });
     }
-    const layout = card.createDiv({ cls: "tj-donut-layout" });
+    const layout = card.createDiv({
+      cls: expandable ? "tj-donut-layout is-expandable" : "tj-donut-layout",
+    });
     const donutWrap = layout.createDiv({ cls: "tj-svg-wrap" });
     donutWrap.innerHTML = renderDonutSvg(categorySummary, centerLabel, centerValue);
     const legend = layout.createDiv({ cls: "tj-legend" });
+    const hasExpandableRow =
+      expandable &&
+      categorySummary.some(
+        (c) => c.id !== "unrecorded" && (breakdown?.get(c.id)?.length || 0) > 0
+      );
     for (const c of categorySummary) {
-      const row = legend.createDiv({ cls: "tj-legend-row" });
-      const left = row.createSpan();
-      const dot = left.createSpan({ cls: "tj-dot" });
-      dot.style.backgroundColor = c.color;
-      left.appendText(c.name);
-      row.createSpan({
-        cls: "tj-mono tj-muted",
-        text: `${formatDuration(c.minutes)} (${c.percent}%)`,
-      });
+      const items =
+        expandable && c.id !== "unrecorded" ? breakdown?.get(c.id) || [] : [];
+      if (items.length > 0) {
+        const details = legend.createEl("details", { cls: "tj-rank-details is-cat" });
+        const summary = details.createEl("summary", { cls: "tj-rank-summary tj-legend-row" });
+        const left = summary.createSpan({ cls: "tj-rank-title" });
+        const dot = left.createSpan({ cls: "tj-dot" });
+        dot.style.backgroundColor = c.color;
+        left.appendText(c.name);
+        summary.createSpan({
+          cls: "tj-mono tj-muted tj-rank-meta",
+          text: `${formatDuration(c.minutes)} (${c.percent}%)`,
+        });
+        this.renderCategoryBreakdownList(details, items, c.color);
+      } else {
+        const row = legend.createDiv({
+          cls: hasExpandableRow ? "tj-legend-row is-static" : "tj-legend-row",
+        });
+        const left = row.createSpan({ cls: "tj-rank-title" });
+        const dot = left.createSpan({ cls: "tj-dot" });
+        dot.style.backgroundColor = c.color;
+        left.appendText(c.name);
+        row.createSpan({
+          cls: "tj-mono tj-muted tj-rank-meta",
+          text: `${formatDuration(c.minutes)} (${c.percent}%)`,
+        });
+      }
     }
   }
 
@@ -9819,6 +11249,7 @@ const {
   addMonthTasks,
   planSnapshot,
   reconcilePlans,
+  sortTimelineHourLines,
   todoCompletionSnapshot,
   reconcilePendingWithDocument,
   reconcileTodoAutoComplete,
@@ -10133,10 +11564,16 @@ class JournalTimelinePlugin extends Plugin {
     });
     this.addCommand({
       id: "insert-timestamp-line",
-      name: "插入四位时间戳（新起一行，待办/时间轴区块内自动跳过）",
+      name: "插入四位时间戳（正文新起一行）",
       icon: "clock",
       hotkeys: [{ modifiers: ["Shift"], key: "Enter" }],
       editorCallback: (editor) => this.insertBodyTimestamp(editor),
+    });
+    this.addCommand({
+      id: "sort-timeline-hours",
+      name: "整理当前日记时间轴排序",
+      icon: "arrow-up-narrow-wide",
+      callback: () => this.sortActiveDiaryTimeline(),
     });
     this.addCommand({
       id: "toggle-hourly-dnd",
@@ -10760,13 +12197,14 @@ class JournalTimelinePlugin extends Plugin {
 
   insertBodyTimestamp(editor) {
     const result = applyBodyTimestamp(editor.getValue(), editor.getCursor(), this.now());
-    if (result.blocked) {
-      new Notice("当前位置属于标题、属性或待办时间轴区，已跳过四位时间戳插入。");
-      return;
-    }
+    if (!result.edits || !result.edits.length) return;
     const [edit] = result.edits;
     editor.replaceRange(edit.text, edit.from, edit.to);
-    editor.setCursor({ line: result.cursorLine, ch: result.cursorCh });
+    const pos = { line: result.cursorLine, ch: result.cursorCh };
+    editor.setCursor(pos);
+    if (typeof editor.scrollIntoView === "function") {
+      editor.scrollIntoView({ from: pos, to: pos }, true);
+    }
   }
 
   diaryFiles() {
@@ -11225,6 +12663,64 @@ class JournalTimelinePlugin extends Plugin {
       const created = await this.app.vault.create(targetPath, content);
       await this.focusDiary(created);
       return { path: created.path, created: true };
+    });
+  }
+
+  sortActiveDiaryTimeline() {
+    return this.runDiaryAction(async () => {
+      if (this._unloaded) return false;
+      const activeFile =
+        this.app.workspace?.getActiveFile?.() ?? this._lastMarkdownView?.file ?? null;
+      const diaryDate = this.getDiaryDateFromFile(activeFile);
+      if (!activeFile || !diaryDate) {
+        new Notice("请先打开一篇日记，再整理时间轴排序。");
+        return false;
+      }
+      const prior = await this.resolvePriorForDate(diaryDate);
+      if (this._unloaded) return false;
+      this.clearPlanTimer();
+      this._applyingPlans = true;
+      let sortResult;
+      try {
+        sortResult = await this.changeDiary(
+          activeFile,
+          (content) => sortTimelineHourLines(content, diaryDate, { prior }),
+          () => !this._unloaded
+        );
+      } finally {
+        this._applyingPlans = false;
+      }
+      if (sortResult.skippedProtected || sortResult.skippedConflict) {
+        new Notice(sortResult.reason || "当前日记受保护，已跳过时间轴排序。");
+        return false;
+      }
+      if (sortResult.deferred) {
+        new Notice("日记编辑窗格存在冲突，时间轴排序已暂缓。");
+        return false;
+      }
+      if (this._watchedDiary?.path === activeFile.path) {
+        const watched = this._watchedDiary;
+        const latestContent = sortResult.content ?? (await this.readDiary(activeFile, false));
+        watched.snapshotRev = (watched.snapshotRev ?? 0) + 1;
+        watched.previous = planSnapshot(latestContent, diaryDate, { prior });
+        const synced = reconcilePendingWithDocument(
+          latestContent,
+          diaryDate,
+          this.getPendingAutoCompletes(activeFile.path),
+          { prior }
+        );
+        watched.completion = synced.completion;
+        this.setPendingAutoCompletes(activeFile.path, synced.nextPending);
+        this._planSnapshots.set(activeFile.path, watched.previous);
+        watched.retry = false;
+      }
+      if (sortResult.edits?.length) {
+        this.scheduleViewRefresh({ source: "diary" });
+        new Notice("已整理时间轴排序（更新 " + sortResult.changedHours.length + " 行）。");
+      } else {
+        new Notice("当前日记时间轴已是正确顺序。");
+      }
+      return true;
     });
   }
 

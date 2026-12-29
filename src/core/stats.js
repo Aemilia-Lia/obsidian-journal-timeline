@@ -1,6 +1,12 @@
 "use strict";
 
-const { formatDuration, formatHHmm, dateKeyToDayIndex, extractMainTitle } = require("./parser.js");
+const {
+  formatDuration,
+  formatHHmm,
+  dateKeyToDayIndex,
+  extractMainTitle,
+  extractSubTitle,
+} = require("./parser.js");
 
 const DEFAULT_CATEGORIES = [
   {
@@ -59,6 +65,39 @@ const LEGACY_DIET_KEYWORDS = new Set([
   "喝水",
 ]);
 
+const DEFAULT_SOCIAL_KEYWORDS = [
+  "社交",
+  "聊天",
+  "通话",
+  "打电话",
+  "语音",
+  "视频通话",
+  "见朋友",
+  "约饭",
+  "聚餐",
+  "面基",
+  "拜访",
+  "陪伴",
+];
+
+const LEGACY_INLINE_CATEGORY_ALIASES = {
+  户外活动: "outdoor",
+  运动锻炼: "outdoor",
+  workout: "outdoor",
+};
+
+function mergeUniqueKeywords(listA, listB) {
+  const seen = new Set();
+  const merged = [];
+  for (const kw of [...(listA || []), ...(listB || [])]) {
+    if (!seen.has(kw)) {
+      seen.add(kw);
+      merged.push(kw);
+    }
+  }
+  return merged;
+}
+
 function migrateLegacyCategories(categories) {
   if (!Array.isArray(categories) || categories.length === 0) return [];
   const hasPlay = categories.some(
@@ -67,7 +106,7 @@ function migrateLegacyCategories(categories) {
   const hasDiet = categories.some(
     (c) => c.id === "diet" || c.name === "饮食吃喝" || c.name === "生活起居"
   );
-  const result = [];
+  const stage1 = [];
   for (const cat of categories) {
     const keywords = Array.isArray(cat.keywords) ? [...cat.keywords] : [];
     if (!hasPlay && cat.id === "core" && cat.name === "专注投入") {
@@ -80,13 +119,13 @@ function migrateLegacyCategories(categories) {
           workKeywords.push(kw);
         }
       }
-      result.push({
+      stage1.push({
         ...cat,
         name: "工作学习",
         color: cat.color || "#3B82B8",
         keywords: workKeywords,
       });
-      result.push({
+      stage1.push({
         id: "play",
         name: "专注娱乐",
         color: "#C4639A",
@@ -104,13 +143,13 @@ function migrateLegacyCategories(categories) {
           lifeKeywords.push(kw);
         }
       }
-      result.push({
+      stage1.push({
         id: "diet",
         name: "饮食吃喝",
         color: "#C8A03C",
         keywords: dietKeywords,
       });
-      result.push({
+      stage1.push({
         ...cat,
         name: "生活起居",
         color: cat.color || "#86BC60",
@@ -118,7 +157,50 @@ function migrateLegacyCategories(categories) {
       });
       continue;
     }
-    result.push({ ...cat, keywords });
+    stage1.push({ ...cat, keywords });
+  }
+
+  // Stage 2: merge legacy `outdoor` ("户外活动") + `workout` ("运动锻炼") -> `outdoor` ("运动户外") and add `social` ("社交互动")
+  const hasSocial = stage1.some((c) => c.id === "social" || c.name === "社交互动");
+  const hasMergedOutdoor = stage1.some((c) => c.name === "运动户外");
+  const outdoorIdx = stage1.findIndex((c) => c.id === "outdoor" && c.name === "户外活动");
+  const workoutIdx = stage1.findIndex((c) => c.id === "workout" && c.name === "运动锻炼");
+  if (hasSocial || hasMergedOutdoor || outdoorIdx === -1 || workoutIdx === -1) {
+    return stage1;
+  }
+
+  const outdoorCat = stage1[outdoorIdx];
+  const workoutCat = stage1[workoutIdx];
+  const mergedOutdoorKeywords = mergeUniqueKeywords(outdoorCat.keywords, workoutCat.keywords);
+  const usedKeywords = new Set(mergedOutdoorKeywords);
+  for (let i = 0; i < stage1.length; i++) {
+    if (i === outdoorIdx || i === workoutIdx) continue;
+    for (const kw of stage1[i].keywords || []) usedKeywords.add(kw);
+  }
+  const socialKeywords = DEFAULT_SOCIAL_KEYWORDS.filter((kw) => !usedKeywords.has(kw));
+  const mergedOutdoorCat = {
+    ...outdoorCat,
+    id: "outdoor",
+    name: "运动户外",
+    color: outdoorCat.color || "#46B5A4",
+    keywords: mergedOutdoorKeywords,
+  };
+  const socialCat = {
+    id: "social",
+    name: "社交互动",
+    color: workoutCat.color || "#E09145",
+    keywords: socialKeywords,
+  };
+
+  const insertAt = Math.min(outdoorIdx, workoutIdx);
+  const result = [];
+  for (let i = 0; i < stage1.length; i++) {
+    if (i === insertAt) {
+      result.push(mergedOutdoorCat, socialCat);
+      continue;
+    }
+    if (i === outdoorIdx || i === workoutIdx) continue;
+    result.push(stage1[i]);
   }
   return result;
 }
@@ -143,6 +225,11 @@ function classifyEventTitle(title, inlineCategory, categories, isSleepInBed) {
       (c) => c.name === inlineCategory || c.id === inlineCategory
     );
     if (byName) return { ...byName, classified: true, source: "inline" };
+    if (Object.hasOwn(LEGACY_INLINE_CATEGORY_ALIASES, inlineCategory)) {
+      const aliasId = LEGACY_INLINE_CATEGORY_ALIASES[inlineCategory];
+      const byAlias = cats.find((c) => c.id === aliasId || c.name === "运动户外");
+      if (byAlias) return { ...byAlias, classified: true, source: "inline" };
+    }
   }
 
   // 2. Fixed dictionary exact match (no substring matching so compound titles like `起床喝药` stay unclassified)
@@ -228,6 +315,32 @@ function enrichDaysWithCategories(days, categories) {
   });
 }
 
+function finalizeSubEvents(subMap) {
+  if (!subMap || subMap.size === 0) return [];
+  let hasNamedSub = false;
+  for (const key of subMap.keys()) {
+    if (key) {
+      hasNamedSub = true;
+      break;
+    }
+  }
+  if (!hasNamedSub) return [];
+  return Array.from(subMap.entries())
+    .map(([key, item]) => ({
+      title: key || "（无子事项）",
+      isUntagged: !key,
+      minutes: item.minutes,
+      count: item.count,
+    }))
+    .sort(
+      (a, b) =>
+        b.minutes - a.minutes ||
+        Number(a.isUntagged) - Number(b.isUntagged) ||
+        b.count - a.count ||
+        a.title.localeCompare(b.title, "zh-CN")
+    );
+}
+
 function aggregateRange(enrichedDays, categories) {
   const cats = Array.isArray(categories) && categories.length ? categories : DEFAULT_CATEGORIES;
   const catMap = new Map();
@@ -281,6 +394,7 @@ function aggregateRange(enrichedDays, categories) {
       }
 
       const mainTitle = extractMainTitle(ev.title);
+      const subTitle = extractSubTitle(ev.title);
       const evKey = mainTitle + "::" + ev.categoryId;
       const prevEv = byEventCat.get(evKey) || {
         title: mainTitle,
@@ -289,9 +403,14 @@ function aggregateRange(enrichedDays, categories) {
         categoryColor: ev.categoryColor,
         minutes: 0,
         count: 0,
+        subMap: new Map(),
       };
       prevEv.minutes += ev.durationMin;
       prevEv.count += 1;
+      const prevSub = prevEv.subMap.get(subTitle) || { minutes: 0, count: 0 };
+      prevSub.minutes += ev.durationMin;
+      prevSub.count += 1;
+      prevEv.subMap.set(subTitle, prevSub);
       byEventCat.set(evKey, prevEv);
 
       if (!ev.classified) {
@@ -350,7 +469,11 @@ function aggregateRange(enrichedDays, categories) {
     }));
 
   const allEvents = Array.from(byEventCat.values())
-    .sort((a, b) => b.minutes - a.minutes);
+    .map(({ subMap, ...item }) => ({
+      ...item,
+      subEvents: finalizeSubEvents(subMap),
+    }))
+    .sort((a, b) => b.minutes - a.minutes || b.count - a.count || a.title.localeCompare(b.title, "zh-CN"));
   const topEvents = allEvents.slice(0, 15);
 
   const unclassifiedItems = Array.from(unclassifiedByTitle.values()).sort(
@@ -794,6 +917,54 @@ function buildCoverageDonut(days, totalDays = null) {
   };
 }
 
+function buildCategoryBreakdown(days) {
+  const byCategory = new Map();
+  const recordedDates = new Set();
+  for (const day of days || []) {
+    if (recordedDates.has(day.date)) continue;
+    recordedDates.add(day.date);
+    const segments = [...(day.dayBarSegments ?? day.events ?? [])]
+      .sort((a, b) => a.startMinOfDay - b.startMinOfDay);
+    let recordedUntil = 0;
+    for (const segment of segments) {
+      const start = Math.max(recordedUntil, segment.startMinOfDay);
+      const end = Math.min(1440, segment.endMinOfDay);
+      if (!(end > start)) continue;
+      recordedUntil = end;
+      const dur = end - start;
+      let mainMap = byCategory.get(segment.categoryId);
+      if (!mainMap) {
+        mainMap = new Map();
+        byCategory.set(segment.categoryId, mainMap);
+      }
+      const mainTitle = extractMainTitle(segment.title);
+      const subTitle = extractSubTitle(segment.title);
+      let mainEntry = mainMap.get(mainTitle);
+      if (!mainEntry) {
+        mainEntry = { title: mainTitle, minutes: 0, count: 0, subMap: new Map() };
+        mainMap.set(mainTitle, mainEntry);
+      }
+      mainEntry.minutes += dur;
+      mainEntry.count += 1;
+      const prevSub = mainEntry.subMap.get(subTitle) || { minutes: 0, count: 0 };
+      prevSub.minutes += dur;
+      prevSub.count += 1;
+      mainEntry.subMap.set(subTitle, prevSub);
+    }
+  }
+  const result = new Map();
+  for (const [catId, mainMap] of byCategory.entries()) {
+    const items = Array.from(mainMap.values())
+      .map(({ subMap, ...item }) => ({
+        ...item,
+        subEvents: finalizeSubEvents(subMap),
+      }))
+      .sort((a, b) => b.minutes - a.minutes || b.count - a.count || a.title.localeCompare(b.title, "zh-CN"));
+    result.set(catId, items);
+  }
+  return result;
+}
+
 module.exports = {
   DEFAULT_CATEGORIES,
   UNCLASSIFIED_META,
@@ -814,4 +985,5 @@ module.exports = {
   buildWeekTracking,
   buildMonthTracking,
   buildCoverageDonut,
+  buildCategoryBreakdown,
 };

@@ -256,11 +256,301 @@ function renderStackedBarsSvg(dailySeries, categories) {
   );
 }
 
+const WEEKLY_SLEEP_LAYOUT = {
+  width: 400,
+  height: 196,
+  padL: 32,
+  padR: 42,
+  padT: 24,
+  padB: 26,
+  gridSteps: 4,
+};
+
+function normalizeSleepClockPoints(day) {
+  const bedRaw = Number.isFinite(day?.bedTimeMin)
+    ? ((day.bedTimeMin % 1440) + 1440) % 1440
+    : null;
+  const wakeRaw = Number.isFinite(day?.wakeTimeMin)
+    ? ((day.wakeTimeMin % 1440) + 1440) % 1440
+    : null;
+  const bedNorm = bedRaw == null ? null : bedRaw < 12 * 60 ? bedRaw + 1440 : bedRaw;
+  let wakeNorm = wakeRaw == null ? null : wakeRaw < 18 * 60 ? wakeRaw + 1440 : wakeRaw;
+  if (bedNorm != null && wakeNorm != null && wakeNorm < bedNorm) {
+    wakeNorm += 1440;
+  }
+  return { bedNorm, wakeNorm };
+}
+
+function computeWeeklySleepScale(days) {
+  const list = Array.isArray(days) ? days : [];
+  const { width, height, padL, padR, padT, padB, gridSteps } = WEEKLY_SLEEP_LAYOUT;
+  const chartW = width - padL - padR;
+  const chartH = height - padT - padB;
+
+  const durations = [];
+  const clocks = [];
+  const points = list.map((day, index) => {
+    const inBedMin =
+      Number.isFinite(day?.inBedSleepMin) && day.inBedSleepMin > 0 ? day.inBedSleepMin : null;
+    const actualMin =
+      Number.isFinite(day?.wearableSleepMin) && day.wearableSleepMin > 0
+        ? day.wearableSleepMin
+        : null;
+    if (inBedMin != null) durations.push(inBedMin);
+    if (actualMin != null) durations.push(actualMin);
+    const { bedNorm, wakeNorm } = normalizeSleepClockPoints(day);
+    if (bedNorm != null) clocks.push(bedNorm);
+    if (wakeNorm != null) clocks.push(wakeNorm);
+    return { index, day, inBedMin, actualMin, bedNorm, wakeNorm };
+  });
+
+  // Left axis (duration in hours): multiple of gridSteps (4) with headroom so ticks are exact integer hours
+  let durTopHours = 8;
+  if (durations.length > 0) {
+    const maxDurHours = Math.max(...durations) / 60;
+    durTopHours = Math.max(4, Math.ceil((maxDurHours + 0.5) / gridSteps) * gridSteps);
+  }
+  const durScaleMax = durTopHours * 60;
+
+  // Right axis (clock time, continuous overnight minutes): dynamic range aligned to integer hours & 4 equal intervals
+  let clockMinHours = 22;
+  let clockMaxHours = 34; // 10:00 next day
+  if (clocks.length > 0) {
+    const rawMin = Math.min(...clocks);
+    const rawMax = Math.max(...clocks);
+    let minH = Math.floor((rawMin - 20) / 60);
+    let maxH = Math.ceil((rawMax + 20) / 60);
+    const spanH = Math.max(1, maxH - minH);
+    const targetSpan = Math.max(gridSteps, Math.ceil(spanH / gridSteps) * gridSteps);
+    let extra = targetSpan - spanH;
+    while (extra > 0) {
+      if (extra === 1) {
+        if (((minH % 2) + 2) % 2 === 1) minH -= 1;
+        else maxH += 1;
+        extra -= 1;
+      } else {
+        minH -= 1;
+        maxH += 1;
+        extra -= 2;
+      }
+    }
+    clockMinHours = minH;
+    clockMaxHours = maxH;
+  }
+  const clockMinMin = clockMinHours * 60;
+  const clockMaxMin = clockMaxHours * 60;
+  const clockSpanMin = clockMaxMin - clockMinMin;
+
+  const colW = list.length > 0 ? chartW / list.length : chartW;
+  const durationToY = (mins) =>
+    padT + chartH * (1 - Math.max(0, Math.min(mins, durScaleMax)) / durScaleMax);
+  const clockToY = (normMin) =>
+    padT + chartH * (1 - Math.max(0, Math.min(normMin - clockMinMin, clockSpanMin)) / clockSpanMin);
+
+  return {
+    ...WEEKLY_SLEEP_LAYOUT,
+    chartW,
+    chartH,
+    colW,
+    durTopHours,
+    durScaleMax,
+    clockMinHours,
+    clockMaxHours,
+    clockMinMin,
+    clockMaxMin,
+    hasAnyData: durations.length > 0 || clocks.length > 0,
+    points: points.map((pt) => {
+      const cx = padL + (pt.index + 0.5) * colW;
+      return {
+        ...pt,
+        cx,
+        inBedY: pt.inBedMin != null ? durationToY(pt.inBedMin) : null,
+        actualY: pt.actualMin != null ? durationToY(pt.actualMin) : null,
+        bedY: pt.bedNorm != null ? clockToY(pt.bedNorm) : null,
+        wakeY: pt.wakeNorm != null ? clockToY(pt.wakeNorm) : null,
+      };
+    }),
+  };
+}
+
+function resolveWeeklySleepPointer(days, svgX) {
+  const list = Array.isArray(days) ? days : [];
+  if (!list.length) return null;
+  const { padL, padR, width } = WEEKLY_SLEEP_LAYOUT;
+  const chartW = width - padL - padR;
+  const colW = chartW / list.length;
+  const clampedX = Math.max(padL, Math.min(padL + chartW - 0.001, svgX));
+  const index = Math.max(0, Math.min(list.length - 1, Math.floor((clampedX - padL) / colW)));
+  return {
+    index,
+    day: list[index],
+    cx: padL + (index + 0.5) * colW,
+    colLeft: padL + index * colW,
+    colWidth: colW,
+  };
+}
+
+function buildPolylinePaths(coords) {
+  const paths = [];
+  let run = [];
+  const flush = () => {
+    if (run.length >= 2) {
+      paths.push(
+        run
+          .map((p, idx) => `${idx === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+          .join(" ")
+      );
+    }
+    run = [];
+  };
+  for (const pt of coords) {
+    if (pt == null) flush();
+    else run.push(pt);
+  }
+  flush();
+  return paths;
+}
+
+/**
+ * Renders the weekly sleep combo chart in pure SVG:
+ * - Dual-layer duration bars (outer translucent = in-bed, inner solid = actual/wearable) on Left Y-axis
+ * - Two polylines (bedtime circles + wake-time diamonds) on dynamic continuous overnight Right Y-axis
+ */
+function renderWeeklySleepSvg(days) {
+  const list = Array.isArray(days) ? days : [];
+  const { width, height, padL, padR, padT, chartW, chartH, colW, gridSteps,
+    durTopHours, clockMinHours, clockMaxHours, hasAnyData, points } =
+    computeWeeklySleepScale(list);
+
+  if (!list.length) {
+    return `<svg class="tj-svg-sleep" viewBox="0 0 ${width} ${height}" width="100%"></svg>`;
+  }
+
+  const baseY = padT + chartH;
+
+  // Axis unit headers
+  const axisHeaders =
+    `<text x="${padL - 5}" y="${(padT - 9).toFixed(1)}" text-anchor="end" fill="currentColor" fill-opacity="0.58" font-size="9.5">时长</text>` +
+    `<text x="${width - padR + 5}" y="${(padT - 9).toFixed(1)}" text-anchor="start" fill="currentColor" fill-opacity="0.58" font-size="9.5">时刻</text>`;
+
+  // Shared horizontal gridlines + left/right ticks
+  const grids = [];
+  for (let i = 0; i <= gridSteps; i++) {
+    const ratio = i / gridSteps;
+    const y = padT + chartH * (1 - ratio);
+    const durHrs = Math.round(durTopHours * ratio);
+    const clockHour = clockMinHours + Math.round((clockMaxHours - clockMinHours) * ratio);
+    const clockLabel = formatHHmm((((clockHour % 24) + 24) % 24) * 60);
+    const strokeOp = i === 0 ? "0.2" : "0.1";
+    grids.push(
+      `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${width - padR}" y2="${y.toFixed(1)}" stroke="currentColor" stroke-opacity="${strokeOp}" stroke-width="1"/>` +
+      `<text x="${padL - 5}" y="${(y + 3.2).toFixed(1)}" text-anchor="end" fill="currentColor" fill-opacity="0.58" font-size="9.5" font-family="var(--font-monospace, monospace)">${durHrs}h</text>` +
+      `<text x="${width - padR + 5}" y="${(y + 3.2).toFixed(1)}" text-anchor="start" fill="currentColor" fill-opacity="0.58" font-size="9.5" font-family="var(--font-monospace, monospace)">${clockLabel}</text>`
+    );
+  }
+
+  // Hover/tap column highlight backdrops
+  const colBgs = points.map((pt) => {
+    const colX = padL + pt.index * colW;
+    return `<rect class="tj-sleep-col-bg" data-day-index="${pt.index}" x="${(colX + 2).toFixed(1)}" y="${padT}" width="${Math.max(4, colW - 4).toFixed(1)}" height="${chartH}" rx="4"/>`;
+  });
+
+  // Dual-layer duration bars
+  const outerW = Math.min(26, Math.max(16, colW * 0.54));
+  const bars = points.map((pt) => {
+    const parts = [];
+    if (pt.inBedY != null) {
+      const h = Math.max(1.5, baseY - pt.inBedY);
+      const x = pt.cx - outerW / 2;
+      parts.push(
+        `<rect class="tj-sleep-bar-inbed" data-day-index="${pt.index}" x="${x.toFixed(1)}" y="${pt.inBedY.toFixed(1)}" width="${outerW.toFixed(1)}" height="${h.toFixed(1)}" rx="2.5" fill="var(--tj-sleep-inbed, #7D93B2)" fill-opacity="0.24" stroke="var(--tj-sleep-inbed-stroke, #647A99)" stroke-opacity="0.52" stroke-width="1"/>`
+      );
+    }
+    if (pt.actualY != null) {
+      const innerW = pt.inBedY != null ? Math.max(10, outerW * 0.6) : Math.min(20, Math.max(12, colW * 0.42));
+      const h = Math.max(1.5, baseY - pt.actualY);
+      const x = pt.cx - innerW / 2;
+      parts.push(
+        `<rect class="tj-sleep-bar-actual" data-day-index="${pt.index}" x="${x.toFixed(1)}" y="${pt.actualY.toFixed(1)}" width="${innerW.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="var(--tj-sleep-actual, #5C6B9E)" fill-opacity="0.62"/>`
+      );
+    }
+    return parts.join("");
+  });
+
+  // Two polylines (bedtime & wake time), broken cleanly at missing days
+  const bedCoords = points.map((pt) => (pt.bedY != null ? { x: pt.cx, y: pt.bedY } : null));
+  const wakeCoords = points.map((pt) => (pt.wakeY != null ? { x: pt.cx, y: pt.wakeY } : null));
+  const bedPaths = buildPolylinePaths(bedCoords);
+  const wakePaths = buildPolylinePaths(wakeCoords);
+
+  const renderLineGroup = (paths, kind, colorVar) =>
+    paths
+      .map(
+        (d) =>
+          `<path class="tj-sleep-line-casing" d="${d}" fill="none" stroke="var(--tj-sleep-surface, var(--background-secondary, #ffffff))" stroke-opacity="0.82" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>` +
+          `<path class="tj-sleep-line tj-sleep-line-${kind}" d="${d}" fill="none" stroke="${colorVar}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`
+      )
+      .join("");
+
+  const bedMarkers = points
+    .filter((pt) => pt.bedY != null)
+    .map(
+      (pt) =>
+        `<circle class="tj-sleep-dot tj-sleep-dot-bed" data-day-index="${pt.index}" cx="${pt.cx.toFixed(1)}" cy="${pt.bedY.toFixed(1)}" r="3.4" fill="var(--tj-sleep-bed, #C26D3A)" stroke="var(--tj-sleep-surface, var(--background-secondary, #ffffff))" stroke-width="1.5"/>`
+    )
+    .join("");
+
+  const wakeMarkers = points
+    .filter((pt) => pt.wakeY != null)
+    .map((pt) => {
+      const x = pt.cx;
+      const y = pt.wakeY;
+      const r = 4.2;
+      const d = `M ${x.toFixed(1)} ${(y - r).toFixed(1)} L ${(x + r).toFixed(1)} ${y.toFixed(1)} L ${x.toFixed(1)} ${(y + r).toFixed(1)} L ${(x - r).toFixed(1)} ${y.toFixed(1)} Z`;
+      return `<path class="tj-sleep-dot tj-sleep-dot-wake" data-day-index="${pt.index}" d="${d}" fill="var(--tj-sleep-wake, #2F856B)" stroke="var(--tj-sleep-surface, var(--background-secondary, #ffffff))" stroke-width="1.4" stroke-linejoin="round"/>`;
+    })
+    .join("");
+
+  // X-axis weekday labels
+  const xLabels = points
+    .map((pt) => {
+      const rawWeekday = pt.day?.weekday || "";
+      const label = rawWeekday
+        ? rawWeekday.replace(/^星期/, "周")
+        : String(pt.day?.date || "").slice(5);
+      return `<text class="tj-sleep-xlabel" data-day-index="${pt.index}" x="${pt.cx.toFixed(1)}" y="${height - 8}" text-anchor="middle" fill="currentColor" fill-opacity="0.72" font-size="10">${escapeXml(label)}</text>`;
+    })
+    .join("");
+
+  const emptyHint = hasAnyData
+    ? ""
+    : `<text x="${(padL + chartW / 2).toFixed(1)}" y="${(padT + chartH / 2 + 4).toFixed(1)}" text-anchor="middle" fill="currentColor" fill-opacity="0.48" font-size="11">本周暂无睡眠记录</text>`;
+
+  return (
+    `<svg class="tj-svg-sleep" viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="周睡眠入睡醒来与时长统计图">` +
+    colBgs.join("") +
+    axisHeaders +
+    grids.join("") +
+    bars.join("") +
+    renderLineGroup(bedPaths, "bed", "var(--tj-sleep-bed, #C26D3A)") +
+    renderLineGroup(wakePaths, "wake", "var(--tj-sleep-wake, #2F856B)") +
+    bedMarkers +
+    wakeMarkers +
+    xLabels +
+    emptyHint +
+    `</svg>`
+  );
+}
+
 module.exports = {
   escapeXml,
   DAY_TIMELINE_LAYOUT,
+  WEEKLY_SLEEP_LAYOUT,
   resolveDayTimelinePointer,
+  computeWeeklySleepScale,
+  resolveWeeklySleepPointer,
   renderDayTimelineSvg,
   renderDonutSvg,
   renderStackedBarsSvg,
+  renderWeeklySleepSvg,
 };

@@ -35,6 +35,8 @@ const BODY_STAMP_MARK = Decoration.mark({ class: "tj-body-stamp" });
 const BODY_STAMP_LINE = Decoration.line({ class: "tj-body-stamp-line" });
 const CROSSED_LINE = Decoration.line({ class: "tj-task-crossed" });
 const CROSSED_MARK = Decoration.mark({ class: "tj-task-crossed-marker" });
+const STRUCK_LINE = Decoration.line({ class: "tj-task-struck" });
+const STRUCK_TEXT_MARK = Decoration.mark({ class: "tj-task-strike" });
 const INACTIVE_TASK_LINE = Decoration.line({ class: "tj-task-inactive" });
 const TASK_LABELS = Object.fromEntries(["daily", "interval", "scheduled", "countdown"].map((kind) => {
   const kindClass = kind === "countdown" ? "tj-task-delay" : "tj-task-" + kind;
@@ -301,8 +303,21 @@ function createTimelineEditorExtension(getCategories, callbacks) {
               items.push({ from: line.from, to: line.from, deco: CROSSED_LINE, order: 0 });
               const from = line.from + task.statusOffset - 1;
               items.push({ from, to: from + 3, deco: CROSSED_MARK, order: 2 });
-            } else if (task.inactive && task.status !== "x") {
+            } else if (task.status === "x") {
+              items.push({ from: line.from, to: line.from, deco: STRUCK_LINE, order: 0 });
+            } else if (task.inactive) {
               items.push({ from: line.from, to: line.from, deco: INACTIVE_TASK_LINE, order: 0 });
+            }
+            if (task.status === "x" || task.status === "-") {
+              const afterBracket = Math.min(line.text.length, task.statusOffset + 2);
+              const trailingText = line.text.slice(afterBracket);
+              const leadWs = trailingText.length - trailingText.trimStart().length;
+              const trimmedEndLen = trailingText.trimEnd().length;
+              const strikeFrom = line.from + afterBracket + leadWs;
+              const strikeTo = line.from + afterBracket + trimmedEndLen;
+              if (strikeTo > strikeFrom) {
+                items.push({ from: strikeFrom, to: strikeTo, deco: STRUCK_TEXT_MARK, order: 1 });
+              }
             }
             if (task.tagSpan) {
               const from = line.from + task.tagSpan.from;

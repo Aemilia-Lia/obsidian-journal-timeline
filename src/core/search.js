@@ -102,6 +102,22 @@ function averageKnown(values) {
   return known.length ? Math.round(known.reduce((s, v) => s + v, 0) / known.length) : null;
 }
 
+function matchEvents(events, matcher) {
+  // Match expanded detail events directly; only fall back to sourceTitle when
+  // a dual-child event matched its slash spelling without matching a single half.
+  const hasDirectHit = new Set();
+  for (const ev of events || []) {
+    if (matcher.match(ev.title) || matcher.match(formatEventDisplayTitle(ev))) {
+      hasDirectHit.add(ev.sourceEvent || ev);
+    }
+  }
+  return (events || []).filter((ev) => {
+    if (matcher.match(ev.title) || matcher.match(formatEventDisplayTitle(ev))) return true;
+    const source = ev.sourceEvent || ev;
+    return !hasDirectHit.has(source) && Boolean(ev.sourceTitle && matcher.match(ev.sourceTitle));
+  });
+}
+
 function searchDiaries(allDays, criteria = {}) {
   const useRegex = Boolean(criteria.useRegex);
   const startDate = String(criteria.startDate || "").trim();
@@ -155,6 +171,8 @@ function searchDiaries(allDays, criteria = {}) {
   const matchedDays = [];
   let totalMatchedEventCount = 0;
   let totalMatchedEventMinutes = 0;
+  let totalMatchedEffectiveMinutes = 0;
+  let totalMatchedCompanionMinutes = 0;
   let maxSingleEventMinutes = 0;
   let matchedEventDayCount = 0;
   const monthlyMap = new Map();
@@ -177,9 +195,7 @@ function searchDiaries(allDays, criteria = {}) {
     let matchedBodyLines = [];
     if (queryMatcher.active) {
       if (scopes.events) {
-        matchedEvents = (day.events || []).filter(
-          (ev) => queryMatcher.match(ev.title) || queryMatcher.match(formatEventDisplayTitle(ev))
-        );
+        matchedEvents = matchEvents(day.events || [], queryMatcher);
       }
       if (scopes.tasks) {
         matchedTasks = (day.tasks || []).filter(
@@ -194,20 +210,46 @@ function searchDiaries(allDays, criteria = {}) {
       if (!matchedEvents.length && !matchedTasks.length && !matchedBodyLines.length) continue;
     }
 
-    const dayMatchedEventMinutes = matchedEvents.reduce((sum, ev) => sum + (ev.durationMin || 0), 0);
+    let dayMatchedEventMinutes = 0;
+    let dayMatchedEffectiveMinutes = 0;
+    let dayMatchedCompanionMinutes = 0;
+    for (const ev of matchedEvents) {
+      const dur = ev.durationMin || 0;
+      const eff =
+        typeof ev.effectiveDurationMin === "number"
+          ? ev.effectiveDurationMin
+          : ev.isCompanion
+            ? 0
+            : dur;
+      const comp = Math.max(0, dur - eff);
+      dayMatchedEventMinutes += dur;
+      dayMatchedEffectiveMinutes += eff;
+      dayMatchedCompanionMinutes += comp;
+    }
     if (matchedEvents.length > 0) {
       matchedEventDayCount += 1;
       totalMatchedEventCount += matchedEvents.length;
       totalMatchedEventMinutes += dayMatchedEventMinutes;
+      totalMatchedEffectiveMinutes += dayMatchedEffectiveMinutes;
+      totalMatchedCompanionMinutes += dayMatchedCompanionMinutes;
       for (const ev of matchedEvents) {
         if ((ev.durationMin || 0) > maxSingleEventMinutes) {
           maxSingleEventMinutes = ev.durationMin || 0;
         }
       }
       const ym = day.date.slice(0, 7);
-      const bucket = monthlyMap.get(ym) || { month: ym, count: 0, minutes: 0, days: 0 };
+      const bucket = monthlyMap.get(ym) || {
+        month: ym,
+        count: 0,
+        minutes: 0,
+        effectiveMinutes: 0,
+        companionMinutes: 0,
+        days: 0,
+      };
       bucket.count += matchedEvents.length;
       bucket.minutes += dayMatchedEventMinutes;
+      bucket.effectiveMinutes += dayMatchedEffectiveMinutes;
+      bucket.companionMinutes += dayMatchedCompanionMinutes;
       bucket.days += 1;
       monthlyMap.set(ym, bucket);
     }
@@ -224,6 +266,8 @@ function searchDiaries(allDays, criteria = {}) {
       matchedTags,
       matchedEvents,
       matchedEventMinutes: dayMatchedEventMinutes,
+      matchedEffectiveMinutes: dayMatchedEffectiveMinutes,
+      matchedCompanionMinutes: dayMatchedCompanionMinutes,
       matchedTasks,
       matchedBodyLines,
     });
@@ -247,6 +291,8 @@ function searchDiaries(allDays, criteria = {}) {
               : 0,
           totalCount: totalMatchedEventCount,
           totalMinutes: totalMatchedEventMinutes,
+          totalEffectiveMinutes: totalMatchedEffectiveMinutes,
+          totalCompanionMinutes: totalMatchedCompanionMinutes,
           avgPerOccurrenceMin:
             totalMatchedEventCount > 0
               ? Math.round(totalMatchedEventMinutes / totalMatchedEventCount)

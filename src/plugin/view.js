@@ -16,16 +16,20 @@ const {
   buildWeekTracking,
   buildMonthTracking,
   buildCoverageDonut,
+  buildCategoryBreakdown,
   countElapsedNaturalDays,
   daysInMonth,
   MOOD_COLORS,
 } = require("../core/stats.js");
 const {
   DAY_TIMELINE_LAYOUT,
+  WEEKLY_SLEEP_LAYOUT,
   resolveDayTimelinePointer,
+  resolveWeeklySleepPointer,
   renderDayTimelineSvg,
   renderDonutSvg,
   renderStackedBarsSvg,
+  renderWeeklySleepSvg,
 } = require("../core/svg.js");
 const {
   getPresetDateRange,
@@ -473,6 +477,219 @@ function mountDayTimeline(card, box, day, options = {}) {
     show(padL + (minute - r.startMin) / (r.endMin - r.startMin) * trackW, r.barY);
   }, false);
   return () => { controller.abort(); reset(); };
+}
+
+function mountWeeklySleepChart(card, box, days) {
+  const list = Array.isArray(days) ? days : [];
+  const svg = box.querySelector("svg");
+  if (!svg || !list.length) return () => {};
+  const { width } = WEEKLY_SLEEP_LAYOUT;
+  const doc = box.ownerDocument;
+  const win = doc.defaultView;
+
+  const tip = card.createDiv({ cls: "tj-sleep-tip" });
+  tip.hidden = true;
+  tip.setAttribute("role", "status");
+  const tipHead = tip.createDiv({ cls: "tj-sleep-tip-head" });
+  const tipGrid = tip.createDiv({ cls: "tj-sleep-tip-grid" });
+  const makeTipItem = (label, swatchCls) => {
+    const row = tipGrid.createDiv({ cls: "tj-sleep-tip-item" });
+    const left = row.createSpan({ cls: "tj-sleep-tip-label" });
+    left.createSpan({ cls: "tj-sleep-swatch " + swatchCls });
+    left.appendText(label);
+    const val = row.createSpan({ cls: "tj-mono tj-sleep-tip-val" });
+    return val;
+  };
+  const bedVal = makeTipItem("入睡", "is-bed");
+  const wakeVal = makeTipItem("醒来", "is-wake");
+  const actualVal = makeTipItem("实睡", "is-actual");
+  const inBedVal = makeTipItem("在床", "is-inbed");
+  const tipDiff = tip.createDiv({ cls: "tj-sleep-tip-foot tj-muted" });
+  const tipEmpty = tip.createDiv({ cls: "tj-sleep-tip-empty tj-muted", text: "当日暂无睡眠记录" });
+
+  box.tabIndex = 0;
+  const controller = new AbortController();
+  const listen = (type, handler, passive = true) =>
+    box.addEventListener(type, handler, { signal: controller.signal, passive });
+
+  let activeIndex = -1;
+  let touchPinned = false;
+  let touchDown = null;
+  let outsideBound = false;
+
+  const clock = (value) => (value == null ? "--" : formatHHmm(value));
+
+  function setHighlight(index) {
+    for (const el of svg.querySelectorAll("[data-day-index]")) {
+      el.classList.toggle("is-active", Number(el.dataset.dayIndex) === index);
+    }
+    svg.classList.toggle("is-inspecting", index >= 0);
+    card.classList.toggle("is-inspecting", index >= 0);
+  }
+
+  function unbindOutside() {
+    if (!outsideBound) return;
+    outsideBound = false;
+    doc.removeEventListener("pointerdown", onDocPointerDown, true);
+    win?.removeEventListener("blur", hide);
+  }
+
+  function bindOutside() {
+    if (outsideBound) return;
+    outsideBound = true;
+    doc.addEventListener("pointerdown", onDocPointerDown, true);
+    win?.addEventListener("blur", hide);
+  }
+
+  function onDocPointerDown(e) {
+    if (!box.contains(e.target)) hide();
+  }
+
+  function hide() {
+    unbindOutside();
+    touchPinned = false;
+    if (activeIndex < 0 && tip.hidden) return;
+    activeIndex = -1;
+    tip.hidden = true;
+    setHighlight(-1);
+  }
+
+  function showIndex(index, pinTouch = false) {
+    if (index < 0 || index >= list.length) return hide();
+    const day = list[index];
+    const hasData =
+      day.bedTimeMin != null ||
+      day.wakeTimeMin != null ||
+      day.wearableSleepMin != null ||
+      day.inBedSleepMin != null;
+
+    if (activeIndex !== index) {
+      activeIndex = index;
+      setHighlight(index);
+      const weekday = WEEKDAY_MON_FIRST[index] || String(day.weekday || "").replace(/^星期/, "周");
+      tipHead.textContent = `${String(day.date || "").slice(5)} ${weekday}`.trim();
+      tipGrid.hidden = !hasData;
+      tipEmpty.hidden = hasData;
+      if (hasData) {
+        bedVal.textContent = clock(day.bedTimeMin);
+        wakeVal.textContent = clock(day.wakeTimeMin);
+        actualVal.textContent = formatDuration(day.wearableSleepMin);
+        inBedVal.textContent = formatDuration(day.inBedSleepMin);
+        if (day.sleepDiffMin != null) {
+          tipDiff.hidden = false;
+          tipDiff.textContent = `入睡/赖床差值：${formatDuration(day.sleepDiffMin)}`;
+        } else {
+          tipDiff.hidden = true;
+        }
+      } else {
+        tipDiff.hidden = true;
+      }
+    }
+
+    touchPinned = pinTouch;
+    if (pinTouch) bindOutside();
+    else unbindOutside();
+
+    tip.hidden = false;
+    tip.style.left = "0px";
+    const rect = svg.getBoundingClientRect();
+    const bounds = card.getBoundingClientRect();
+    if (!rect.width || !bounds.width) return;
+    const { padL, padR } = WEEKLY_SLEEP_LAYOUT;
+    const colW = (width - padL - padR) / list.length;
+    const cxSvg = padL + (index + 0.5) * colW;
+    const center = rect.left + (cxSvg * rect.width) / width - bounds.left - card.clientLeft;
+    const left = Math.max(4, Math.min(center - tip.offsetWidth / 2, card.clientWidth - tip.offsetWidth - 4));
+    const svgTopInCard = rect.top - bounds.top - card.clientTop;
+    const preferTop = svgTopInCard - tip.offsetHeight - 6;
+    const fitsAboveViewport = bounds.top + preferTop >= 8;
+    const top = fitsAboveViewport ? preferTop : svgTopInCard + rect.height + 6;
+    tip.style.left = left + "px";
+    tip.style.top = top + "px";
+  }
+
+  function resolveClientX(clientX) {
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return null;
+    const svgX = ((clientX - rect.left) * width) / rect.width;
+    return resolveWeeklySleepPointer(list, svgX);
+  }
+
+  listen("pointerenter", (e) => {
+    if (e.pointerType === "touch") return;
+    const hit = resolveClientX(e.clientX);
+    if (hit) showIndex(hit.index, false);
+  });
+
+  listen("pointermove", (e) => {
+    if (e.pointerType === "touch") return;
+    const hit = resolveClientX(e.clientX);
+    if (hit) showIndex(hit.index, false);
+  });
+
+  listen("pointerleave", (e) => {
+    if (e.pointerType === "touch" || touchPinned) return;
+    hide();
+  });
+
+  listen("pointerdown", (e) => {
+    if (e.pointerType !== "touch") return;
+    touchDown = { x: e.clientX, y: e.clientY };
+  });
+
+  listen("pointerup", (e) => {
+    if (e.pointerType !== "touch" || !touchDown) return;
+    const dist = Math.hypot(e.clientX - touchDown.x, e.clientY - touchDown.y);
+    touchDown = null;
+    if (dist > 10) return;
+    const hit = resolveClientX(e.clientX);
+    if (!hit) return hide();
+    if (touchPinned && activeIndex === hit.index) hide();
+    else showIndex(hit.index, true);
+  });
+
+  listen("pointercancel", () => {
+    touchDown = null;
+  });
+
+  listen("focus", () => {
+    if (activeIndex >= 0) return;
+    let fallback = list.findLastIndex(
+      (d) =>
+        d.bedTimeMin != null ||
+        d.wakeTimeMin != null ||
+        d.wearableSleepMin != null ||
+        d.inBedSleepMin != null
+    );
+    if (fallback < 0) fallback = 0;
+    showIndex(fallback, false);
+  });
+
+  listen("blur", () => {
+    if (!touchPinned) hide();
+  });
+
+  listen(
+    "keydown",
+    (e) => {
+      if (e.key === "Escape") {
+        hide();
+        return;
+      }
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.preventDefault();
+      e.stopPropagation();
+      const base = activeIndex < 0 ? 0 : activeIndex;
+      const next = (base + (e.key === "ArrowRight" ? 1 : -1) + list.length) % list.length;
+      showIndex(next, false);
+    },
+    false
+  );
+
+  return () => {
+    controller.abort();
+    hide();
+  };
 }
 
 class TimelineStatsView extends ItemView {
@@ -952,7 +1169,15 @@ class TimelineStatsView extends ItemView {
 
     // Donut + legend (natural elapsed days capacity, up to today only)
     const elapsedWeekDaysList = todayStr ? weekDays.filter((d) => d.date <= todayStr) : weekDays;
-    this.renderCategoryDonutCard(container, "本周分类耗时", elapsedWeekDaysList, "本周已记", elapsedWeekDays);
+    this.renderCategoryDonutCard(
+      container,
+      "本周分类耗时",
+      elapsedWeekDaysList,
+      "本周已记",
+      elapsedWeekDays,
+      null,
+      { expandable: true }
+    );
 
     // Daily stacked bars
     const stackCard = container.createDiv({ cls: "tj-card" });
@@ -972,7 +1197,7 @@ class TimelineStatsView extends ItemView {
     const table = wrap.createEl("table", { cls: "tj-week-table" });
     const row = table.createEl("thead").createEl("tr");
     for (const column of columns) row.createEl("th", { text: column, attr: { scope: "col" } });
-    return { header, body: table.createEl("tbody") };
+    return { card, header, wrap, body: table.createEl("tbody") };
   }
 
   renderWeekTracking(container, tracking) {
@@ -998,6 +1223,23 @@ class TimelineStatsView extends ItemView {
     }
 
     const sleep = this.renderTable(container, "周睡眠", ["日期", "入睡", "醒来", "实睡", "在床", "差值"]);
+    sleep.card.addClass("tj-sleep-card");
+    const sleepChartBlock = sleep.card.createDiv({ cls: "tj-sleep-chart-block" });
+    const sleepLegend = sleepChartBlock.createDiv({ cls: "tj-sleep-legend" });
+    const addLegendItem = (label, swatchCls) => {
+      const item = sleepLegend.createSpan({ cls: "tj-sleep-legend-item" });
+      item.createSpan({ cls: "tj-sleep-swatch " + swatchCls });
+      item.appendText(label);
+    };
+    addLegendItem("在床", "is-inbed");
+    addLegendItem("实睡", "is-actual");
+    addLegendItem("入睡", "is-bed");
+    addLegendItem("醒来", "is-wake");
+    const sleepSvgBox = sleepChartBlock.createDiv({ cls: "tj-svg-wrap tj-sleep-chart-control" });
+    sleepSvgBox.innerHTML = renderWeeklySleepSvg(tracking.days);
+    sleep.card.insertBefore(sleepChartBlock, sleep.wrap);
+    this._renderCleanups.add(mountWeeklySleepChart(sleep.card, sleepSvgBox, tracking.days));
+
     const mental = this.renderTable(container, "周精神状态与日记字数", ["日期", "字数", "状态"]);
 
     const dayLabel = (day, index) => day.date.slice(5) + " " + WEEKDAY_MON_FIRST[index];
@@ -1060,22 +1302,42 @@ class TimelineStatsView extends ItemView {
             new Notice("导出月报失败：" + (error?.message || String(error)), 5000);
           }
         },
-      }
+      },
+      { expandable: true }
     );
 
     const topCard = container.createDiv({ cls: "tj-card" });
     topCard.createDiv({ cls: "tj-card-title", text: "本月事项耗时排行（按主事项 + 分类）" });
+    const hasTopExpandable = agg.topEvents.some((ev) => ev.subEvents && ev.subEvents.length > 0);
     for (const ev of agg.topEvents) {
-      const row = topCard.createDiv({ cls: "tj-sleep-row" });
-      const left = row.createSpan();
-      const dot = left.createSpan({ cls: "tj-dot" });
-      dot.style.backgroundColor = ev.categoryColor;
-      left.appendText(`${ev.title} `);
-      left.createSpan({ cls: "tj-muted", text: `· ${ev.categoryName}` });
-      row.createSpan({
-        cls: "tj-mono",
-        text: `${formatDuration(ev.minutes)} (${ev.count}次)`,
-      });
+      const hasSub = Boolean(ev.subEvents && ev.subEvents.length > 0);
+      if (hasSub) {
+        const details = topCard.createEl("details", { cls: "tj-rank-details is-top" });
+        const summary = details.createEl("summary", { cls: "tj-rank-summary tj-sleep-row" });
+        const left = summary.createSpan({ cls: "tj-rank-title" });
+        const dot = left.createSpan({ cls: "tj-dot" });
+        dot.style.backgroundColor = ev.categoryColor;
+        left.appendText(`${ev.title} `);
+        left.createSpan({ cls: "tj-muted", text: `· ${ev.categoryName}` });
+        summary.createSpan({
+          cls: "tj-mono tj-rank-meta",
+          text: `${formatDuration(ev.minutes)} (${ev.count}次)`,
+        });
+        this.renderSubEventRows(details, ev.subEvents, ev.categoryColor);
+      } else {
+        const row = topCard.createDiv({
+          cls: hasTopExpandable ? "tj-sleep-row is-static" : "tj-sleep-row",
+        });
+        const left = row.createSpan({ cls: "tj-rank-title" });
+        const dot = left.createSpan({ cls: "tj-dot" });
+        dot.style.backgroundColor = ev.categoryColor;
+        left.appendText(`${ev.title} `);
+        left.createSpan({ cls: "tj-muted", text: `· ${ev.categoryName}` });
+        row.createSpan({
+          cls: "tj-mono tj-rank-meta",
+          text: `${formatDuration(ev.minutes)} (${ev.count}次)`,
+        });
+      }
     }
 
     const tracking = buildMonthTracking(prefix, monthDays);
@@ -1253,20 +1515,24 @@ class TimelineStatsView extends ItemView {
       });
     }
 
-    // 5. Mood chips (multi-select reusing MOOD_COLORS)
-    const moodRow = filterCard.createDiv({ cls: "tj-search-chip-row" });
-    moodRow.createSpan({ cls: "tj-search-label", text: "状态" });
+    // 5. Mood chips (multi-select reusing 2-row 5-column MOOD_COLORS grid)
+    const moodBlock = filterCard.createDiv({ cls: "tj-search-mood-block" });
+    moodBlock.createSpan({ cls: "tj-search-label", text: "状态" });
+    const moodGrid = moodBlock.createDiv({ cls: "tj-mood-grid" });
     for (const [mood, tone] of Object.entries(MOOD_COLORS)) {
       const selected = state.moods.includes(mood);
-      const btn = moodRow.createEl("button", {
+      const btn = moodGrid.createEl("button", {
         cls: "tj-mood tj-mood-chip is-" + tone + (selected ? " is-selected" : ""),
         text: mood,
       });
+      btn.setAttr("aria-pressed", String(selected));
       btn.addEventListener("click", () => {
         const idx = state.moods.indexOf(mood);
+        const nextSelected = idx < 0;
         if (idx >= 0) state.moods.splice(idx, 1);
         else state.moods.push(mood);
-        btn.classList.toggle("is-selected", idx < 0);
+        btn.classList.toggle("is-selected", nextSelected);
+        btn.setAttr("aria-pressed", String(nextSelected));
         state.limit = SEARCH_PAGE_SIZE;
         renderResults();
       });
@@ -1382,6 +1648,13 @@ class TimelineStatsView extends ItemView {
         text: `统计汇总（区间共 ${inRangeDayCount} 篇日记 · 命中 ${diaryStats.matchedDayCount} 篇 / ${diaryStats.dayRatio}%）`,
       });
       const grid = statsCard.createDiv({ cls: "tj-sleep-grid" });
+      const formatEffAndComp = (totalMin, effMin, compMin) => {
+        if ((compMin || 0) > 0) {
+          return `${formatDuration(effMin || 0)}+${formatDuration(compMin)}伴随`;
+        }
+        return formatDuration(totalMin);
+      };
+
       if (eventStats && eventStats.totalCount > 0) {
         this.renderMetricBox(
           grid,
@@ -1392,8 +1665,14 @@ class TimelineStatsView extends ItemView {
         this.renderMetricBox(
           grid,
           "累计耗时",
-          formatDuration(eventStats.totalMinutes),
-          `共 ${eventStats.totalCount} 次`
+          formatEffAndComp(
+            eventStats.totalMinutes,
+            eventStats.totalEffectiveMinutes,
+            eventStats.totalCompanionMinutes
+          ),
+          eventStats.totalCompanionMinutes > 0
+            ? `共 ${eventStats.totalCount} 次 · 合计 ${formatDuration(eventStats.totalMinutes)}`
+            : `共 ${eventStats.totalCount} 次`
         );
         this.renderMetricBox(
           grid,
@@ -1447,7 +1726,7 @@ class TimelineStatsView extends ItemView {
           barFill.style.width = `${Math.max(4, ratio)}%`;
           row.createSpan({
             cls: "tj-mono tj-muted",
-            text: `${formatDuration(m.minutes)} · ${m.count}次`,
+            text: `${formatEffAndComp(m.minutes, m.effectiveMinutes, m.companionMinutes)} · ${m.count}次`,
           });
         }
       }
@@ -1493,7 +1772,7 @@ class TimelineStatsView extends ItemView {
         if (item.matchedEvents.length > 0) {
           head.createSpan({
             cls: "tj-mono tj-muted tj-search-entry-sum",
-            text: `${formatDuration(item.matchedEventMinutes)} (${item.matchedEvents.length}次)`,
+            text: `${formatEffAndComp(item.matchedEventMinutes, item.matchedEffectiveMinutes, item.matchedCompanionMinutes)} (${item.matchedEvents.length}次)`,
           });
         }
         if (item.tags.length > 0) {
@@ -1666,8 +1945,65 @@ class TimelineStatsView extends ItemView {
     }
   }
 
-  renderCategoryDonutCard(container, title, days, centerLabel, totalDays = null, headerAction = null) {
+  renderSubEventRows(parent, subEvents, accentColor = null) {
+    const list = parent.createDiv({ cls: "tj-rank-sublist is-nested" });
+    if (accentColor) {
+      list.style.setProperty("--tj-rank-accent", accentColor);
+    }
+    for (const sub of subEvents) {
+      const row = list.createDiv({ cls: "tj-rank-leaf" });
+      row.createSpan({
+        cls: sub.isUntagged ? "tj-rank-label tj-muted" : "tj-rank-label",
+        text: sub.title,
+      });
+      row.createSpan({
+        cls: "tj-mono tj-muted tj-rank-meta",
+        text: `${formatDuration(sub.minutes)} (${sub.count}次)`,
+      });
+    }
+  }
+
+  renderCategoryBreakdownList(parent, items, accentColor) {
+    const list = parent.createDiv({ cls: "tj-rank-sublist" });
+    if (accentColor) {
+      list.style.setProperty("--tj-rank-accent", accentColor);
+    }
+    const hasNested = items.some((item) => item.subEvents && item.subEvents.length > 0);
+    for (const item of items) {
+      if (item.subEvents && item.subEvents.length > 0) {
+        const subDetails = list.createEl("details", { cls: "tj-rank-details is-sub" });
+        const subSummary = subDetails.createEl("summary", { cls: "tj-rank-summary tj-rank-item-row" });
+        subSummary.createSpan({ cls: "tj-rank-label", text: item.title });
+        subSummary.createSpan({
+          cls: "tj-mono tj-muted tj-rank-meta",
+          text: `${formatDuration(item.minutes)} (${item.count}次)`,
+        });
+        this.renderSubEventRows(subDetails, item.subEvents, accentColor);
+      } else {
+        const row = list.createDiv({
+          cls: hasNested ? "tj-rank-leaf is-aligned" : "tj-rank-leaf",
+        });
+        row.createSpan({ cls: "tj-rank-label", text: item.title });
+        row.createSpan({
+          cls: "tj-mono tj-muted tj-rank-meta",
+          text: `${formatDuration(item.minutes)} (${item.count}次)`,
+        });
+      }
+    }
+  }
+
+  renderCategoryDonutCard(
+    container,
+    title,
+    days,
+    centerLabel,
+    totalDays = null,
+    headerAction = null,
+    options = null
+  ) {
     const { categorySummary, recordedMinutes } = buildCoverageDonut(days, totalDays);
+    const expandable = Boolean(options?.expandable);
+    const breakdown = expandable ? buildCategoryBreakdown(days) : null;
     const centerValue = formatDuration(recordedMinutes);
     const card = container.createDiv({ cls: "tj-card" });
     if (headerAction) {
@@ -1678,20 +2014,45 @@ class TimelineStatsView extends ItemView {
     } else {
       card.createDiv({ cls: "tj-card-title", text: title });
     }
-    const layout = card.createDiv({ cls: "tj-donut-layout" });
+    const layout = card.createDiv({
+      cls: expandable ? "tj-donut-layout is-expandable" : "tj-donut-layout",
+    });
     const donutWrap = layout.createDiv({ cls: "tj-svg-wrap" });
     donutWrap.innerHTML = renderDonutSvg(categorySummary, centerLabel, centerValue);
     const legend = layout.createDiv({ cls: "tj-legend" });
+    const hasExpandableRow =
+      expandable &&
+      categorySummary.some(
+        (c) => c.id !== "unrecorded" && (breakdown?.get(c.id)?.length || 0) > 0
+      );
     for (const c of categorySummary) {
-      const row = legend.createDiv({ cls: "tj-legend-row" });
-      const left = row.createSpan();
-      const dot = left.createSpan({ cls: "tj-dot" });
-      dot.style.backgroundColor = c.color;
-      left.appendText(c.name);
-      row.createSpan({
-        cls: "tj-mono tj-muted",
-        text: `${formatDuration(c.minutes)} (${c.percent}%)`,
-      });
+      const items =
+        expandable && c.id !== "unrecorded" ? breakdown?.get(c.id) || [] : [];
+      if (items.length > 0) {
+        const details = legend.createEl("details", { cls: "tj-rank-details is-cat" });
+        const summary = details.createEl("summary", { cls: "tj-rank-summary tj-legend-row" });
+        const left = summary.createSpan({ cls: "tj-rank-title" });
+        const dot = left.createSpan({ cls: "tj-dot" });
+        dot.style.backgroundColor = c.color;
+        left.appendText(c.name);
+        summary.createSpan({
+          cls: "tj-mono tj-muted tj-rank-meta",
+          text: `${formatDuration(c.minutes)} (${c.percent}%)`,
+        });
+        this.renderCategoryBreakdownList(details, items, c.color);
+      } else {
+        const row = legend.createDiv({
+          cls: hasExpandableRow ? "tj-legend-row is-static" : "tj-legend-row",
+        });
+        const left = row.createSpan({ cls: "tj-rank-title" });
+        const dot = left.createSpan({ cls: "tj-dot" });
+        dot.style.backgroundColor = c.color;
+        left.appendText(c.name);
+        row.createSpan({
+          cls: "tj-mono tj-muted tj-rank-meta",
+          text: `${formatDuration(c.minutes)} (${c.percent}%)`,
+        });
+      }
     }
   }
 
