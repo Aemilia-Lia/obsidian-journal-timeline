@@ -1,6 +1,6 @@
 "use strict";
 
-const { formatDuration, formatHHmm, formatDateKey, formatEventDisplayTitle } = require("./parser.js");
+const { formatDuration, formatHHmm, formatDateKey, dateKeyToDayIndex, formatEventDisplayTitle } = require("./parser.js");
 const {
   DEFAULT_CATEGORIES,
   MOOD_COLORS,
@@ -141,7 +141,61 @@ function buildDayExportRecord(day, categories) {
   };
 }
 
-function buildMonthExportPayload({ month, monthDays, categories, now = new Date(), todayStr }) {
+// Whitelist on ingestion. Never retain a reference to the original apps,
+// timeline or window titles, even in the embedded machine-readable payload.
+function readScreenLedger(input, month, fileName) {
+  let data = input;
+  if (typeof data === "string") {
+    try { data = JSON.parse(data.replace(/^\uFEFF/, "")); } catch { return null; }
+  }
+  const validSeconds = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 86400;
+  if (data?.schemaVersion !== 1 || !["pc", "mobile"].includes(data.device) ||
+      typeof data.date !== "string" || data.date.length !== 10 ||
+      !data.date.startsWith(month + "-") || dateKeyToDayIndex(data.date) == null ||
+      (fileName && fileName !== data.date + "." + data.device + ".json") ||
+      !validSeconds(data.totalActiveSec) || !Number.isSafeInteger(data.sessionCount) ||
+      data.sessionCount < 0 || !Array.isArray(data.apps)) return null;
+  const apps = [];
+  for (const app of data.apps) {
+    if (typeof app?.id !== "string" || !app.id.trim() || typeof app.name !== "string" ||
+        !validSeconds(app.durationSec)) return null;
+    apps.push({ id: app.id, name: app.name, durationSec: app.durationSec });
+  }
+  return { schemaVersion: 1, date: data.date, device: data.device,
+    totalActiveSec: data.totalActiveSec, sessionCount: data.sessionCount, apps };
+}
+
+function summarizeScreenTime(month, ledgers) {
+  const byDate = new Map();
+  for (const input of ledgers) {
+    const record = readScreenLedger(input, month);
+    if (!record) continue;
+    if (!byDate.has(record.date)) byDate.set(record.date, { date: record.date });
+    byDate.get(record.date)[record.device] = record;
+  }
+  const days = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  const totals = { pc: 0, mobile: 0 };
+  const apps = new Map();
+  for (const day of days) {
+    for (const device of ["pc", "mobile"]) {
+      const record = day[device];
+      if (!record) continue;
+      totals[device] += record.totalActiveSec;
+      for (const app of record.apps) {
+        const key = device + ":" + app.id;
+        if (!apps.has(key)) apps.set(key, { ...app, device, durationSec: 0 });
+        const entry = apps.get(key);
+        if (!entry.name.trim() && app.name.trim()) entry.name = app.name;
+        entry.durationSec += app.durationSec;
+      }
+    }
+  }
+  return { recordedDays: days.length, totalActiveSec: totals.pc + totals.mobile,
+    pcSec: totals.pc, mobileSec: totals.mobile, days,
+    topApps: [...apps.values()].sort((a, b) => b.durationSec - a.durationSec).slice(0, 10) };
+}
+
+function buildMonthExportPayload({ month, monthDays, categories, now = new Date(), todayStr, screenLedgers = [] }) {
   const cats = Array.isArray(categories) && categories.length ? categories : DEFAULT_CATEGORIES;
   const resolvedToday = todayStr || formatDateKey(now);
   const sortedDays = [...(monthDays || [])].sort((a, b) => a.date.localeCompare(b.date));
@@ -172,6 +226,7 @@ function buildMonthExportPayload({ month, monthDays, categories, now = new Date(
       keywords: [...(c.keywords || [])],
     })),
     monthSummary: {
+      screenTime: summarizeScreenTime(month, screenLedgers),
       coverage: {
         recordedMinutes: coverage.recordedMinutes,
         capacityMinutes: coverage.capacityMinutes,
@@ -247,7 +302,27 @@ function renderMoodPillsHtml(moods) {
 
 function renderMonthReportHtml(payload, enrichedMonthDays = []) {
   const dayByDate = new Map((enrichedMonthDays || []).map((d) => [d.date, d]));
-  const { coverage, allEvents, sleepTracking, mentalTracking } = payload.monthSummary;
+  const { coverage, allEvents, sleepTracking, mentalTracking, screenTime } = payload.monthSummary;
+  const screenByDate = new Map((screenTime?.days || []).map((d) => [d.date, d]));
+  const screenDuration = (sec) => sec > 0 && sec < 60 ? sec + "秒" : formatDuration(sec / 60);
+  const screenBadges = (day) => ["pc", "mobile"].filter((device) => day?.[device]).map((device) =>
+    '<span class="screen-badge mono">' + (device === "pc" ? "电脑 " : "手机 ") +
+    screenDuration(day[device].totalActiveSec) + '</span>').join(" ");
+  const screenOverview = screenTime?.recordedDays ? [
+    '<section class="card screen-overview"><h2>屏幕时间</h2><div class="kpi-grid">',
+    ...[["双端合计", screenDuration(screenTime.totalActiveSec)], ["已记屏幕天数", screenTime.recordedDays + " 天"],
+      ["电脑", screenDuration(screenTime.pcSec)], ["手机", screenDuration(screenTime.mobileSec)]]
+      .map(([label, value]) => '<div class="metric"><span>' + label + '</span><strong class="mono">' + value + '</strong></div>'),
+    '</div><p class="muted">按设备累加，同时使用两台设备会分别计时。包含未写日记的日期。</p>',
+    '<div class="screen-apps">',
+    ...screenTime.topApps.map((app) => '<div class="legend-row"><span>' + escapeXml(app.name || app.id) +
+      ' <small class="muted">' + (app.device === "pc" ? "电脑" : "手机") + '</small></span><strong class="mono">' +
+      screenDuration(app.durationSec) + '</strong></div>'),
+    '</div><details><summary>每日屏幕时间</summary>',
+    ...screenTime.days.map((day) => '<div class="legend-row"><span class="mono">' + escapeXml(day.date) +
+      '</span><span>' + screenBadges(day) + '</span></div>'),
+    '</details></section>',
+  ].join("") : "";
   const donutSvg = renderDonutSvg(
     coverage.categorySummary,
     "本月已记",
@@ -356,6 +431,7 @@ function renderMonthReportHtml(payload, enrichedMonthDays = []) {
             `<span class="day-meta">已记 <strong class="mono">${escapeXml(formatDuration(day.coverage.recordedMinutes))}</strong> · ` +
             `实睡 <strong class="mono">${escapeXml(formatDuration(day.sleep.wearableSleepMin))}</strong> · ` +
             `字数 <strong class="mono">${escapeXml(day.bodyWordCount == null ? "--" : String(day.bodyWordCount))}</strong></span>` +
+            screenBadges(screenByDate.get(day.date)) +
             `<span class="day-mood">${renderMoodPillsHtml(day.mood ? [day.mood] : [])}</span>` +
             `</summary>` +
             `<div class="day-body">` +
@@ -449,6 +525,11 @@ td.mood-cell { white-space: normal; }
 .mood.is-mint { --tone: rgba(110, 173, 142, 0.24); }
 .mood.is-peach { --tone: rgba(210, 154, 132, 0.25); }
 .day-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
+.screen-overview p, .screen-overview details { margin: 10px 0 0; font-size: 13px; }
+.screen-overview summary { cursor: pointer; color: var(--accent); }
+.screen-overview .legend-row { padding: 4px 0; overflow-wrap: anywhere; }
+.screen-apps { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 2px 24px; }
+.screen-badge { display: inline-block; padding: 1px 7px; border-radius: 12px; color: var(--accent); background: rgba(65, 138, 190, .1); font-size: 12px; white-space: nowrap; }
 .day-summary { cursor: pointer; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; list-style: none; }
 .day-date { font-weight: 600; }
 .day-meta { font-size: 13px; color: var(--muted); }
@@ -483,6 +564,8 @@ td.mood-cell { white-space: normal; }
     <div class="metric"><span>本月已记时长</span><strong class="mono">${escapeXml(formatDuration(coverage.recordedMinutes))}</strong></div>
     <div class="metric"><span>日均实睡 / 总字数</span><strong class="mono">${escapeXml(formatDuration(sleepTracking.means.wearableSleepMin))} / ${escapeXml(mentalTracking.totals.bodyWordCount == null ? "--" : String(mentalTracking.totals.bodyWordCount))}</strong></div>
   </section>
+
+  ${screenOverview}
 
   <section class="card">
     <h2>本月分类耗时</h2>
@@ -554,6 +637,7 @@ module.exports = {
   MONTH_REPORT_FOLDER,
   formatLocalIsoTimestamp,
   serializeSafeJsonForHtml,
+  readScreenLedger,
   buildMonthExportPayload,
   renderMonthReportHtml,
 };

@@ -117,7 +117,8 @@ function Test-ProtectedPath([string]$relPath) {
   $protected = @(
     (Decode-U '\u81ea\u7531\u7b14\u8bb0'),
     'notes',
-    (Decode-U '\u53ef\u80fd\u7bb1')
+    (Decode-U '\u53ef\u80fd\u7bb1'),
+    (Decode-U '\u5c4f\u5e55\u65f6\u95f4')
   )
   $segments = ($relPath -replace '\\', '/').Split('/', [System.StringSplitOptions]::RemoveEmptyEntries)
   foreach ($seg in $segments) {

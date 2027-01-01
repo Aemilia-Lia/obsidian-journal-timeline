@@ -2,223 +2,14 @@
 
 const {
   RE_TASK_LINE, extractFrontmatter, findTimelineSection, extractHourLines,
-  resolveTimelinePairs, stripTrailingLinkMarker,
-  dateKeyToDayIndex, parseClockMinutes, parseEventToken, validateProjectShortName,
+  resolveTimelinePairs, stripTrailingLinkMarker, stripTitleVarAndQuote,
+  stripTrailingReminder, splitTaskPlan,
+  dateKeyToDayIndex, parseEventToken, validateProjectShortName, formatTimelineShortName,
   applyTextEdits, insertLinesEdit, lineEdit, buildTimelineSectionLines,
   parseTimelineRows, parseMultiDayLogs, logicalEvents, resolvePriorContext, formatHHmm,
 } = require("./parser.js");
 
-const RE_CLOCK = "(?:[01]\\d|2[0-3]):?[0-5]\\d";
-const RE_RANGE = new RegExp("(" + RE_CLOCK + ")[ \\t]*[-.][ \\t]*(" + RE_CLOCK + ")$");
-const RE_END_POINT = new RegExp("\\.(" + RE_CLOCK + ")$");
-const RE_POINT = new RegExp("(" + RE_CLOCK + ")$");
-const RE_EXACT_RANGE = new RegExp("^(" + RE_CLOCK + ")[ \\t]*[-.][ \\t]*(" + RE_CLOCK + ")$");
-const RE_EXACT_END_POINT = new RegExp("^\\.(" + RE_CLOCK + ")$");
-const RE_EXACT_POINT = new RegExp("^(" + RE_CLOCK + ")$");
 const RE_TAG = /^(?:\[([^\]]+)\]|【([^】]+)】)[ \t]*/;
-const RE_TRAILING_REMINDER = /([ \t]*)([(（][Tt](?:[=＝](\d+))?)$/;
-const MAX_REMINDER_LEAD_MINUTES = 720;
-
-function stripTrailingReminder(text) {
-  const input = String(text || "").trimEnd();
-  const match = RE_TRAILING_REMINDER.exec(input);
-  if (!match) {
-    return { cleanBody: input, reminder: null, reminderSpan: null, rawReminderSuffix: "" };
-  }
-  const cleanBody = input.slice(0, match.index);
-  if (!cleanBody.trim()) {
-    return { cleanBody: input, reminder: null, reminderSpan: null, rawReminderSuffix: "" };
-  }
-  const leadMinutes = match[3] != null ? Number(match[3]) : 1;
-  if (!Number.isSafeInteger(leadMinutes) || leadMinutes < 0 || leadMinutes > MAX_REMINDER_LEAD_MINUTES) {
-    return { cleanBody: input, reminder: null, reminderSpan: null, rawReminderSuffix: "" };
-  }
-  const leadingWs = match[1] || "";
-  const tokenText = match[2];
-  const tokenStart = match.index + leadingWs.length;
-  return {
-    cleanBody,
-    reminder: { leadMinutes, raw: tokenText },
-    reminderSpan: { from: tokenStart, to: tokenStart + tokenText.length },
-    rawReminderSuffix: input.slice(match.index),
-  };
-}
-
-function parseClockPlanSpec(spec) {
-  const s = String(spec || "").trim();
-  if (!s) return null;
-  let m = RE_EXACT_RANGE.exec(s);
-  if (m) {
-    const start = parseClockMinutes(m[1]);
-    const end = parseClockMinutes(m[2]);
-    if (end <= start) return null;
-    return { start, end, raw: s };
-  }
-  m = RE_EXACT_END_POINT.exec(s);
-  if (m) {
-    return { start: null, end: parseClockMinutes(m[1]), raw: s };
-  }
-  m = RE_EXACT_POINT.exec(s);
-  if (m) {
-    return { start: parseClockMinutes(m[1]), end: null, raw: s };
-  }
-  return null;
-}
-
-function splitMultiBoundPlan(input) {
-  const eqMatch = /[=＝]([^=＝]*)$/.exec(input);
-  if (!eqMatch) return null;
-  const left = input.slice(0, eqMatch.index).trimEnd();
-  let cur = left;
-  const markers = [];
-  while (true) {
-    const stripped = stripTrailingLinkMarker(cur);
-    if (!stripped.marker) break;
-    markers.push({ marker: stripped.marker, rawMarker: stripped.rawMarker });
-    cur = stripped.cleanPrefix;
-  }
-  if (!markers.length) return null;
-  const baseTitle = cur.trimEnd();
-  if (!baseTitle.trim()) return null;
-
-  markers.reverse();
-  const suffixOffset = baseTitle.length;
-  const rawSuffix = input.slice(suffixOffset);
-  const right = eqMatch[1].trim();
-  const uniqueMarkers = new Set(markers.map((item) => item.marker));
-  const hasDuplicates = uniqueMarkers.size !== markers.length;
-
-  if (hasDuplicates || !right || !/[)）]$/.test(right)) {
-    return {
-      title: baseTitle,
-      plan: null,
-      plans: [],
-      planSpan: null,
-      rawSuffix,
-    };
-  }
-
-  const parts = right.slice(0, -1).split(/[)）]/);
-  if (parts.length !== markers.length) {
-    return {
-      title: baseTitle,
-      plan: null,
-      plans: [],
-      planSpan: null,
-      rawSuffix,
-    };
-  }
-
-  const plans = [];
-  for (let i = 0; i < parts.length; i++) {
-    const parsed = parseClockPlanSpec(parts[i]);
-    if (!parsed) {
-      return {
-        title: baseTitle,
-        plan: null,
-        plans: [],
-        planSpan: null,
-        rawSuffix,
-      };
-    }
-    plans.push({
-      linkMarker: markers[i].marker,
-      start: parsed.start,
-      end: parsed.end,
-      raw: parsed.raw,
-    });
-  }
-
-  return {
-    title: baseTitle,
-    plan: {
-      start: plans[0].start,
-      end: plans[0].end,
-      linkMarker: plans[0].linkMarker,
-      raw: rawSuffix,
-      offset: suffixOffset,
-    },
-    plans,
-    planSpan: { offset: suffixOffset, length: rawSuffix.length },
-    rawSuffix,
-  };
-}
-
-function splitTaskPlan(text) {
-  const input = text.trimEnd();
-  const multi = splitMultiBoundPlan(input);
-  if (multi) return multi;
-
-  const trySingleClock = (regex, extractTimes) => {
-    const match = regex.exec(input);
-    if (!match) return null;
-    const beforeClock = input.slice(0, match.index).trimEnd();
-    if (!beforeClock) return null;
-    const stripped = stripTrailingLinkMarker(beforeClock);
-    const titleCandidate = stripped.marker ? stripped.cleanPrefix.trimEnd() : beforeClock;
-    if (!titleCandidate || (!stripped.marker && /[\dVv.:：/\\-]$/.test(titleCandidate))) return null;
-    const times = extractTimes(match);
-    if (!times) return { title: input, plan: null, plans: [], planSpan: null, rawSuffix: "" };
-    const spanOffset = stripped.marker ? stripped.cleanPrefix.length : match.index;
-    const rawSuffix = input.slice(spanOffset);
-    const singlePlan = {
-      start: times.start,
-      end: times.end,
-      raw: match[0],
-      offset: spanOffset,
-    };
-    const planItem = {
-      linkMarker: stripped.marker || null,
-      start: times.start,
-      end: times.end,
-      raw: match[0],
-    };
-    return {
-      title: titleCandidate,
-      plan: singlePlan,
-      plans: [planItem],
-      planSpan: { offset: spanOffset, length: rawSuffix.length },
-      rawSuffix,
-    };
-  };
-
-  const rangeRes = trySingleClock(RE_RANGE, (m) => {
-    const start = parseClockMinutes(m[1]);
-    const end = parseClockMinutes(m[2]);
-    return end > start ? { start, end } : null;
-  });
-  if (rangeRes) return rangeRes;
-
-  const endRes = trySingleClock(RE_END_POINT, (m) => ({
-    start: null,
-    end: parseClockMinutes(m[1]),
-  }));
-  if (endRes) return endRes;
-
-  const pointRes = trySingleClock(RE_POINT, (m) => ({
-    start: parseClockMinutes(m[1]),
-    end: null,
-  }));
-  if (pointRes) return pointRes;
-
-  const bareMarker = stripTrailingLinkMarker(input);
-  if (bareMarker.marker) {
-    const titleCandidate = bareMarker.cleanPrefix.trimEnd();
-    if (titleCandidate) {
-      const spanOffset = bareMarker.cleanPrefix.length;
-      const rawSuffix = input.slice(spanOffset);
-      return {
-        title: titleCandidate,
-        plan: null,
-        plans: [],
-        planSpan: { offset: spanOffset, length: rawSuffix.length },
-        rawSuffix,
-      };
-    }
-  }
-
-  return { title: input, plan: null, plans: [], planSpan: null, rawSuffix: "" };
-}
 
 function lockTargetDate(tag, diaryDate) {
   if (dateKeyToDayIndex(tag) != null) return tag;
@@ -237,7 +28,7 @@ function normalizeTaskTitle(title) {
   return title.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-function parseTaskLine(line, date, lineNumber = -1) {
+function parseTaskLine(line, date, lineNumber = -1, varMap = null) {
   const match = RE_TASK_LINE.exec(line);
   if (!match || !match[3].trim()) return null;
   const [, indent, status, text] = match;
@@ -264,9 +55,28 @@ function parseTaskLine(line, date, lineNumber = -1) {
   const prefixLength = kind === "once" ? 0 : tagMatch[0].length;
   const rawBody = text.slice(prefixLength);
   const { cleanBody, reminder, reminderSpan: relReminderSpan, rawReminderSuffix } = stripTrailingReminder(rawBody);
-  const { title, plan, plans, planSpan: relPlanSpan, rawSuffix } = splitTaskPlan(cleanBody);
-  if (!title.trim()) return null;
+  const { title: rawTitle, plan, plans, planSpan: relPlanSpan, rawSuffix } = splitTaskPlan(cleanBody);
+  if (!rawTitle.trim()) return null;
   const textOffset = line.length - text.length;
+  const titleLeadWs = rawTitle.length - rawTitle.trimStart().length;
+  const rawTitleTrimmed = rawTitle.trim();
+  const rawTitleStart = textOffset + prefixLength + titleLeadWs;
+  const rawTitleEnd = rawTitleStart + rawTitleTrimmed.length;
+  const vq = stripTitleVarAndQuote(rawTitleTrimmed);
+  if (!vq.title) return null;
+  let resolvedTitle = vq.title;
+  if (vq.varRef && varMap instanceof Map && varMap.has(vq.varRef)) {
+    resolvedTitle = varMap.get(vq.varRef) + (vq.varRefSep ? vq.varRefSep + vq.varRefSub : "");
+  }
+  if (vq.varDef && varMap instanceof Map && !varMap.has(vq.varDef) && resolvedTitle) {
+    varMap.set(vq.varDef, resolvedTitle);
+  }
+  const varDefSpan = vq.varDefRaw
+    ? { from: rawTitleEnd - vq.varDefRaw.length, to: rawTitleEnd }
+    : null;
+  const varRefSpan = vq.varRefRaw
+    ? { from: rawTitleStart, to: rawTitleStart + vq.varRefRaw.length }
+    : null;
   const period = kind === "interval" ? fractionPeriod : null;
   const remaining = kind === "interval" ? fractionRemaining : null;
   const countdown = kind === "countdown" ? countdownNum : null;
@@ -274,7 +84,11 @@ function parseTaskLine(line, date, lineNumber = -1) {
   return {
     lineNumber, status: status.toLowerCase(), statusOffset: indent.length + 3,
     kind, tag: kind === "once" ? "" : tag, period, remaining, countdown, inactive, targetDate,
-    title: title.trim(), name: normalizeTaskTitle(title), plan, plans, rawSuffix,
+    title: resolvedTitle, name: normalizeTaskTitle(resolvedTitle),
+    varDef: vq.varDef, rawVarSuffix: vq.varDefRaw, disambigQuoteRaw: vq.disambigQuoteRaw,
+    varRef: vq.varRef, varRefRaw: vq.varRefRaw,
+    varDefSpan, varRefSpan, varSpan: varDefSpan || varRefSpan,
+    plan, plans, rawSuffix,
     reminder, rawReminderSuffix,
     tagSpan: prefixLength ? { from: textOffset, to: textOffset + tagMatch[0].trimEnd().length } : null,
     planSpan: relPlanSpan ? { from: textOffset + prefixLength + relPlanSpan.offset,
@@ -287,16 +101,29 @@ function parseTaskLine(line, date, lineNumber = -1) {
 function readDiaryTodos(content, date) {
   const fm = extractFrontmatter(content);
   const section = findTimelineSection(fm.lines, fm.unclosed ? fm.lines.length - 1 : fm.endLine);
-  const tasks = section.taskLines.map((line) => parseTaskLine(fm.lines[line], date, line)).filter(Boolean);
+  const varMap = new Map();
+  const tasks = section.taskLines.map((line) => parseTaskLine(fm.lines[line], date, line, varMap)).filter(Boolean);
   return { fm, section, tasks };
 }
 
 function makeTaskLine(task, { keepPlan = true, title = task.title, tag } = {}) {
   const resolvedTag = tag !== undefined ? tag : (task.targetDate || task.tag);
+  let quote = task.disambigQuoteRaw || "";
+  const varSuffix = task.rawVarSuffix || "";
   const plan = keepPlan
     ? (task.rawSuffix || (task.plan ? task.plan.raw : "")) + (task.rawReminderSuffix || "")
     : "";
-  return "- [ ] " + (resolvedTag ? "[" + resolvedTag + "] " : "") + title + plan;
+  if (
+    keepPlan &&
+    plan &&
+    !quote &&
+    !varSuffix &&
+    /\d$/.test(title) &&
+    /^\s*(?:[1-9]\d?[)）]|[\d.])/.test(plan)
+  ) {
+    quote = "'";
+  }
+  return "- [ ] " + (resolvedTag ? "[" + resolvedTag + "] " : "") + title + quote + varSuffix + plan;
 }
 
 function taskKey(task) {
@@ -464,14 +291,15 @@ function plannedTokens(tasks, date) {
   for (const task of tasks) {
     const plans = task.plans || (task.plan ? [task.plan] : []);
     if (!plans.length || task.inactive || (task.status !== " " && task.status !== "x") || (task.targetDate && task.targetDate !== date)) continue;
-    if (!validateProjectShortName(task.title).valid) {
+    const formattedTitle = formatTimelineShortName(task.title);
+    if (!validateProjectShortName(formattedTitle).valid) {
       if (task.status === " ") invalid.add(task.title);
       continue;
     }
     const add = task.status === " " ? addDesired : addCompleted;
     for (const seg of plans) {
       const marker = seg.linkMarker || "";
-      const prefix = task.title + marker;
+      const prefix = formattedTitle + marker;
       const meta = { title: task.title, linkMarker: marker || null };
       const { start, end } = seg;
       if (start != null && end != null && Math.floor(start / 60) === Math.floor(end / 60)) {
@@ -509,16 +337,23 @@ function normalizeSlotMeta(meta) {
   return { title: String(meta || ""), linkMarker: null };
 }
 
+function normalizePlanTitle(title) {
+  return String(title || "").replace(/：/g, ":");
+}
+
 function planSlotSuffix(raw, meta) {
-  const prefix = meta.title + (meta.linkMarker || "");
-  return raw.startsWith(prefix) ? raw.slice(prefix.length) : raw.slice(meta.title.length);
+  const formattedPrefix = formatTimelineShortName(meta.title) + (meta.linkMarker || "");
+  if (raw.startsWith(formattedPrefix)) return raw.slice(formattedPrefix.length);
+  const plainPrefix = meta.title + (meta.linkMarker || "");
+  if (raw.startsWith(plainPrefix)) return raw.slice(plainPrefix.length);
+  return raw.slice(meta.title.length);
 }
 
 function planSnapshot(content, date, options = {}) {
   const { fm, section, tasks } = readDiaryTodos(content, date);
   const { hours } = plannedTokens(tasks, date);
   const hourLines = extractHourLines(fm.lines, section);
-  const { downPairs: crossHourPairs, upPairs } = resolveTimelinePairs(hourLines, {
+  const { downPairs: crossHourPairs, upPairs, resolvedTitles } = resolveTimelinePairs(hourLines, {
     date,
     prior: options.prior,
     prevContent: options.prevContent,
@@ -533,12 +368,15 @@ function planSnapshot(content, date, options = {}) {
     const existing = new Map();
     for (const token of row.tokens) {
       if (token.kind !== "plan-only" || pairedPlanTokens.has(token) || upPlans.has(token)) continue;
+      const tokTitle = normalizePlanTitle(resolvedTitles?.get(token) || token.title);
       for (const [raw, rawMeta] of expected) {
         const meta = normalizeSlotMeta(rawMeta);
         const slot = planSlotSuffix(raw, meta);
         if (
           token.raw === raw ||
-          (token.title === meta.title && (token.linkMarker || "") === (meta.linkMarker || "") && token.planRaw === slot)
+          (tokTitle === normalizePlanTitle(meta.title) &&
+            (token.linkMarker || "") === (meta.linkMarker || "") &&
+            token.planRaw === slot)
         ) {
           existing.set(raw, meta);
           break;
@@ -569,6 +407,11 @@ function getActualTokenTiming(token) {
     return null;
   }
   if (token.kind === "warning") {
+    if (token.isReconcilePlaceholder) {
+      if (token.actualStartMin != null) return { minute: token.actualStartMin, isClose: false };
+      if (token.actualEndMin != null) return { minute: token.actualEndMin, isClose: true };
+      return null;
+    }
     let m = RE_BARE_RANGE_SORT.exec(token.raw);
     if (m) return { minute: Number(m[1]), isClose: false };
     m = RE_BARE_START_SORT.exec(token.raw);
@@ -582,7 +425,8 @@ function isInterpolatedActualToken(token) {
   return (
     token.kind === "interpolated" ||
     (token.kind === "companion-event" && Boolean(token.isInterpolated)) ||
-    (token.kind === "warning" && token.raw === "int")
+    Boolean(token.isBareInt) ||
+    (Boolean(token.isReconcilePlaceholder) && token.placeholderKind === "end")
   );
 }
 
@@ -723,6 +567,10 @@ function keepsReferenceTargets(before, after) {
   return true;
 }
 
+function intHintMeaning(h) {
+  return [h.date, h.lineNumber, h.hour, h.raw, h.placeholderKind || "bare-int", h.startAbs ?? null, h.endAbs ?? null];
+}
+
 function timelineMeaning(parsed) {
   const { endAbs, mainEndAbs, open, companions } = parsed.carry;
   // Omit source positions and parser back-references on unfinished items.
@@ -730,7 +578,19 @@ function timelineMeaning(parsed) {
     item.title, item.startAbs, item.linkMarker, item.inlineCategory, item.planStartMin,
     item.planEndMin, item.linkedPlanStartAbs, item.linkedPlanEndAbs, item.raw,
   ];
-  return JSON.stringify([parsed.events, endAbs, mainEndAbs, pending(open), companions.map(pending)]);
+  // Include writeSeq-ordered companion stack so auto-sort never flips overlapping companion layers.
+  const companionStack = [...parsed.sourceEvents]
+    .filter((ev) => ev.isCompanion)
+    .sort((a, b) => (a.writeSeq ?? 0) - (b.writeSeq ?? 0))
+    .map((ev) => [ev.originDate, ev.lineNumber, ev.title, ev.startAbs, ev.endAbs, ev.linkMarker, ev.raw]);
+  const pendingCompanionStack = [...companions]
+    .sort((a, b) => (a.writeSeq ?? 0) - (b.writeSeq ?? 0))
+    .map(pending);
+  // The last minute item may end before its enclosing interval. Preserve
+  // that original boundary even when every visible item is unchanged.
+  const groups = parsed.sourceEvents.filter((ev) => ev.title.startsWith("{"));
+  const hints = (parsed.intHints || []).map(intHintMeaning);
+  return JSON.stringify([parsed.events, groups, companionStack, endAbs, mainEndAbs, pending(open), pendingCompanionStack, hints]);
 }
 
 function containsAll(items, subset, key) {
@@ -761,6 +621,9 @@ function keepsHourMeaning(before, after, original, row) {
   const recovered = before.sourceEvents.filter((ev) => before.closedByNextStart.has(ev) &&
     ev.closeLineNumber === row.lineNumber && fixedStart(ev));
   if (after.warnings.length === before.warnings.length && !recovered.length) return false;
+
+  // Repairs can recover a rejected hint, but must preserve every existing window.
+  if (!containsAll(after.intHints || [], before.intHints || [], (h) => JSON.stringify(intHintMeaning(h)))) return false;
 
   const required = before.sourceEvents.filter((ev) => {
     // Inserting a previously rejected start can move a provisional end.
@@ -793,6 +656,14 @@ function keepsHourMeaning(before, after, original, row) {
 function planHourLayout(rows, options, busy = new Set()) {
   const { date, dayIndex, prior } = resolvePriorContext(options);
   const draft = rows.slice();
+  if (rows?.taskVarDefs) {
+    Object.defineProperty(draft, "taskVarDefs", {
+      value: rows.taskVarDefs,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+  }
   const parse = () => parseTimelineRows({ date, dayIndex }, draft, null, prior);
   const counts = new Map();
   for (const row of rows) counts.set(row.hour, (counts.get(row.hour) || 0) + 1);
@@ -807,9 +678,11 @@ function planHourLayout(rows, options, busy = new Set()) {
       if (row.tokens.length < 2 || counts.get(row.hour) > 1) continue;
       let tokens, next;
       const hasCompanion = row.tokens.some((token) => token.kind.startsWith("companion-"));
-      for (const keepCompanions of hasCompanion ? [false, true] : [false]) {
+      const preferLocal = hasCompanion && parsed.intHints.some((h) => h.lineNumber === row.lineNumber) &&
+        parsed.warnings.some((w) => w.lineNumber === row.lineNumber);
+      for (const keepCompanions of preferLocal ? [true, false] : hasCompanion ? [false, true] : [false]) {
         const candidate = orderHourTokens(row, parsed, keepCompanions);
-        if (candidate.every((t, idx) => t === row.tokens[idx])) break;
+        if (candidate.every((t, idx) => t === row.tokens[idx])) continue;
         draft[i] = { ...row, tokens: candidate };
         next = parse();
         if (keepsHourMeaning(parsed, next, original, row)) {
@@ -858,7 +731,17 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     const { original, sorted } = cleanupOnly
       ? { original: resolveTimelinePairs(rows, pairOptions), sorted: new Map() }
       : planHourLayout(rows, pairOptions, busyLines);
-    const { downPairs, upPairs, claimedMarkedKeys } = original;
+    const { downPairs, upPairs, claimedMarkedKeys, resolvedTitles } = original;
+    // Reuse one-to-one completion matching. A checked occurrence cannot
+    // also absorb a later same-name plan, nor can a clipped-away tail.
+    let minuteSlots;
+    if (original.events?.some((ev) => ev.isMinutePart)) {
+      const { records } = buildActiveTaskCompletionRecords(content, date, options, original.events);
+      const matchedTasks = records.filter((rec) => rec.task.status === " ").map(({ task, segments }) => ({
+        ...task, plan: null, plans: segments.filter((seg) => seg.hasPlan && seg.matchedMinutePart),
+      }));
+      minuteSlots = plannedTokens(matchedTasks, date).hours;
+    }
     const pairedPlanTokens = downPairs.byPlanToken;
     const upPlans = upPairs.byPlanToken;
     const pairedHours = [
@@ -871,15 +754,16 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     const isLinkedMarkerPlan = (token) =>
       token.kind === "plan-only" &&
       Boolean(token.linkMarker) &&
-      claimedMarkedKeys.has(token.title + "\0" + token.linkMarker);
+      claimedMarkedKeys.has((resolvedTitles?.get(token) || token.title) + "\0" + token.linkMarker);
     const isUnexecutedPlan = (token) => token.kind === "plan-only" && !pairedPlanTokens.has(token);
     const matchesPlanSlot = (token, raw, rawMeta) => {
       if (!isUnexecutedPlan(token) || upPlans.has(token)) return false;
       const meta = normalizeSlotMeta(rawMeta);
       const slot = planSlotSuffix(raw, meta);
+      const tokTitle = normalizePlanTitle(resolvedTitles?.get(token) || token.title);
       return (
         token.raw === raw ||
-        (token.title === meta.title &&
+        (tokTitle === normalizePlanTitle(meta.title) &&
           (token.linkMarker || "") === (meta.linkMarker || "") &&
           token.planRaw === slot)
       );
@@ -887,9 +771,11 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     return {
       downPairs,
       upPairs,
+      resolvedTitles,
       pairedPlanTokens,
       upPlans,
       pairedHours,
+      minuteSlots,
       sorted,
       isLinkedMarkerPlan,
       matchesPlanSlot,
@@ -903,6 +789,7 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     const {
       downPairs,
       upPairs,
+      resolvedTitles,
       pairedPlanTokens,
       upPlans,
       isLinkedMarkerPlan,
@@ -918,9 +805,10 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
         const compTitle =
           upPairs.byRefToken.get(comp)?.title ||
           downPairs.byRefToken?.get(comp)?.title ||
+          resolvedTitles?.get(comp) ||
           comp.title;
         if ((comp.upRef || comp.downRef) && !compTitle) continue;
-        actualEvents.push(compTitle === comp.title ? comp : { ...comp, title: compTitle });
+        if (!comp.minuteParts) actualEvents.push(compTitle === comp.title ? comp : { ...comp, title: compTitle });
       }
     };
     for (const token of row?.tokens ?? []) {
@@ -929,15 +817,17 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
         const title =
           upPairs.byRefToken.get(token)?.title ||
           downPairs.byRefToken?.get(token)?.title ||
+          resolvedTitles?.get(token) ||
           token.title;
         if ((token.upRef || token.downRef) && !title) continue;
-        actualEvents.push(title === token.title ? token : { ...token, title });
+        if (!token.minuteParts) actualEvents.push(title === token.title ? token : { ...token, title });
         if (token.companions?.length) pushCompanionActuals(token.companions);
       } else if (token.kind === "companion-event") {
         if (isReversed(token)) continue;
         pushCompanionActuals(token.companions);
       } else if (pairedPlanTokens.has(token) || upPlans.has(token) || isLinkedMarkerPlan(token)) {
-        actualEvents.push(token);
+        const tokTitle = resolvedTitles?.get(token) || token.title;
+        actualEvents.push(tokTitle === token.title ? token : { ...token, title: tokTitle });
       }
     }
     const desiredMarkerKeys = new Set(
@@ -956,15 +846,17 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
       );
     };
     const consumedActuals = new Set();
-    const matchedDesired = new Set();
+    const matchedDesired = new Set(ctx.minuteSlots?.get(hour)?.keys());
 
     // Pass 1: exact (title + linkMarker + planRaw) match against actual events on this hour row
     for (const [raw, rawMeta] of desired) {
+      if (matchedDesired.has(raw)) continue;
       const meta = normalizeSlotMeta(rawMeta);
+      const metaNormTitle = normalizePlanTitle(meta.title);
       const slot = planSlotSuffix(raw, meta);
       const idx = actualEvents.findIndex((token, i) =>
         !consumedActuals.has(i) &&
-        token.title === meta.title &&
+        normalizePlanTitle(token.title) === metaNormTitle &&
         matchesActualMarker(token, meta, true) &&
         token.planRaw === slot
       );
@@ -978,10 +870,11 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     // never steals a completed task's actual record for another edited open task (A5)
     for (const [raw, rawMeta] of completedSlots) {
       const meta = normalizeSlotMeta(rawMeta);
+      const metaNormTitle = normalizePlanTitle(meta.title);
       const slot = planSlotSuffix(raw, meta);
       const idx = actualEvents.findIndex((token, i) =>
         !consumedActuals.has(i) &&
-        token.title === meta.title &&
+        normalizePlanTitle(token.title) === metaNormTitle &&
         matchesActualMarker(token, meta, true) &&
         token.planRaw === slot
       );
@@ -993,10 +886,11 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     for (const [raw, rawMeta] of desired) {
       if (matchedDesired.has(raw)) continue;
       const meta = normalizeSlotMeta(rawMeta);
+      const metaNormTitle = normalizePlanTitle(meta.title);
       if (row?.tokens.some((token) => matchesPlanSlot(token, raw, meta))) continue;
       const idx = actualEvents.findIndex((token, i) =>
         !consumedActuals.has(i) &&
-        token.title === meta.title &&
+        normalizePlanTitle(token.title) === metaNormTitle &&
         (!(token.upRef || token.downRef) || token.planRaw) &&
         matchesActualMarker(token, meta, false) &&
         (!token.planRaw || !desired.has(token.title + (token.linkMarker || "") + token.planRaw))
@@ -1228,7 +1122,7 @@ function eventBelongsToPrevDayPlan(ev, date, todayBaseAbs) {
     // Closing an open event carried over from yesterday belongs to the previous day.
     // Single-point or interpolated events that only inherited yesterday's closed end
     // (and claimed no prev-day plan above) belong to today.
-    return ev.closeLineNumber != null;
+    return ev.closeLineNumber != null && !ev.isInterpolated;
   }
   return false;
 }
@@ -1277,6 +1171,12 @@ function taskCompletionBaseKey(task) {
 function taskEventPool(events, date, todayBaseAbs) {
   return logicalEvents(events)
     .filter((ev) => !eventBelongsToPrevDayPlan(ev, date, todayBaseAbs))
+    .sort(
+      (a, b) =>
+        a.startAbs - b.startAbs ||
+        Number(Boolean(a.isCompanion)) - Number(Boolean(b.isCompanion)) ||
+        a.endAbs - b.endAbs
+    )
     .map((ev) => ({ ev, ...eventClaimedPlanAbs(ev), consumed: false }));
 }
 
@@ -1287,7 +1187,7 @@ function consumeUnplannedEvent(usableEvents, title, linkMarker) {
   return hit;
 }
 
-function buildActiveTaskCompletionRecords(content, date, options = {}) {
+function buildActiveTaskCompletionRecords(content, date, options = {}, resolvedEvents) {
   const todayIndex = dateKeyToDayIndex(date);
   const { fm, section, tasks } = readDiaryTodos(content, date);
   if (todayIndex == null || !section.found) {
@@ -1295,7 +1195,7 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
   }
 
   const todayBaseAbs = todayIndex * 1440;
-  const events = resolveDayClosedEvents(content, date, fm, section, options);
+  const events = resolvedEvents ?? resolveDayClosedEvents(content, date, fm, section, options);
   const usableEvents = taskEventPool(events, date, todayBaseAbs);
 
   const records = [];
@@ -1379,6 +1279,7 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     if (hit) {
       hit.consumed = true;
       seg.matched = true;
+      seg.matchedMinutePart = Boolean(hit.ev.isMinutePart);
       seg.matchedSig = eventSignature(hit.ev);
       return true;
     }
@@ -1394,6 +1295,9 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     const hasConflictingExplicitPlan = (entry) => {
       if (startTarget != null && entry.startPlanAbs != null && entry.startPlanAbs !== startTarget) return true;
       if (endTarget != null && entry.endPlanAbs != null && entry.endPlanAbs !== endTarget) return true;
+      // A plan edge on a minute group describes only that edge. It
+      // cannot conflict with a task that specifies just the opposite edge.
+      if (entry.ev.isMinutePart) return false;
       if (startTarget == null && entry.startPlanAbs != null && entry.endPlanAbs == null) return true;
       if (endTarget == null && entry.endPlanAbs != null && entry.startPlanAbs == null) return true;
       return false;
@@ -1430,6 +1334,7 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     if (hit) {
       hit.consumed = true;
       seg.matched = true;
+      seg.matchedMinutePart = Boolean(hit.ev.isMinutePart);
       seg.matchedSig = eventSignature(hit.ev);
       return true;
     }
@@ -1440,6 +1345,7 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     const hit = consumeUnplannedEvent(usableEvents, seg.title, seg.linkMarker);
     if (hit) {
       seg.matched = true;
+      seg.matchedMinutePart = Boolean(hit.ev.isMinutePart);
       seg.matchedSig = eventSignature(hit.ev);
       return true;
     }
@@ -1457,6 +1363,14 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     }
   }
 
+  // Explicit plans win. Reserve checked, unplanned occurrences before
+  // letting any same-hour or cross-hour fallback use the remaining pool.
+  for (const rec of checkedRecords) {
+    for (const seg of rec.segments) {
+      if (!seg.hasPlan) matchUnplannedSegment(seg);
+    }
+  }
+
   // Pass 2: Same-hour or marker-linked fallback for planned segments
   for (const rec of orderedRecords) {
     for (const seg of rec.segments) {
@@ -1464,13 +1378,12 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     }
   }
 
-  // Pass 3: Cross-hour fallback symmetrically for checked & open tasks,
-  // only when the remaining unmatched unmarked candidates (planned + unplanned,
-  // checked + open) for this title total exactly 1.
+  // Pass 3: An unmarked, unplanned task still makes a cross-hour
+  // guess ambiguous after reservation, just as it does for reminders.
   const unmatchedUnmarkedCounts = new Map();
   for (const rec of orderedRecords) {
     for (const seg of rec.segments) {
-      if (seg.matched || seg.linkMarker) continue;
+      if ((seg.hasPlan && seg.matched) || seg.linkMarker) continue;
       unmatchedUnmarkedCounts.set(seg.title, (unmatchedUnmarkedCounts.get(seg.title) || 0) + 1);
     }
   }
@@ -1483,8 +1396,8 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     }
   }
 
-  // Pass 4: Unplanned active tasks (exact title + optional bare marker, 1-to-1)
-  for (const rec of orderedRecords) {
+  // Pass 4: Remaining unplanned open tasks (title + optional bare marker, 1-to-1)
+  for (const rec of openRecords) {
     for (const seg of rec.segments) {
       if (!seg.hasPlan && !seg.matched) matchUnplannedSegment(seg);
     }
@@ -1773,6 +1686,8 @@ function reconcilePendingWithDocument(content, date, pendingMap = null, options 
   const completion = new Map();
   const nextPending = new Map();
   const prevPending = pendingMap instanceof Map ? pendingMap : new Map();
+  const delayMs = Number(options.delayMs) > 0 ? Number(options.delayMs) : 0;
+  const nowMs = Number.isFinite(options.nowMs) ? Number(options.nowMs) : Date.now();
 
   for (const rec of records) {
     const entry = prevPending.get(rec.key);
@@ -1780,11 +1695,17 @@ function reconcilePendingWithDocument(content, date, pendingMap = null, options 
       entry &&
       Number.isFinite(entry.dueAt) &&
       rec.task.status === " " &&
-      rec.completed &&
-      entry.signature === rec.signature
+      rec.completed
     ) {
-      nextPending.set(rec.key, { dueAt: entry.dueAt, signature: entry.signature });
-      completion.set(rec.key, false);
+      if (entry.signature === rec.signature) {
+        nextPending.set(rec.key, { dueAt: entry.dueAt, signature: entry.signature });
+        completion.set(rec.key, false);
+      } else if (delayMs > 0) {
+        nextPending.set(rec.key, { dueAt: nowMs + delayMs, signature: rec.signature });
+        completion.set(rec.key, false);
+      } else {
+        completion.set(rec.key, rec.completed);
+      }
     } else {
       completion.set(rec.key, rec.completed);
     }
@@ -2052,6 +1973,8 @@ function collectTodayTodoReminders(content, date, options = {}) {
           linkMarker: seg.linkMarker || null,
           mode: hasStart ? "start" : "end",
           targetMin: hasStart ? seg.start : seg.end,
+          startMin: seg.start,
+          endMin: seg.end,
         });
       }
       continue;
@@ -2063,14 +1986,8 @@ function collectTodayTodoReminders(content, date, options = {}) {
       const hasStart = seg.start != null;
       const hasEnd = seg.end != null;
       if (!hasStart && !hasEnd) continue;
-      if (!seg.linkMarker) {
-        unmarkedTitleCounts.set(task.title, (unmarkedTitleCounts.get(task.title) || 0) + 1);
-      }
-      if (!task.reminder) continue;
       const mode = hasStart ? "start" : "end";
       const targetMin = hasStart ? seg.start : seg.end;
-      const leadMinutes = task.reminder.leadMinutes;
-      const triggerMin = Math.max(0, targetMin - leadMinutes);
       candidates.push({
         taskLineNumber: task.lineNumber,
         segIndex,
@@ -2079,15 +1996,14 @@ function collectTodayTodoReminders(content, date, options = {}) {
         displayTitle: seg.linkMarker ? task.title + seg.linkMarker : task.title,
         mode,
         targetMin,
-        targetTime: formatHHmm(targetMin),
-        leadMinutes,
-        triggerMin,
-        triggerTime: formatHHmm(triggerMin),
+        startMin: seg.start,
+        endMin: seg.end,
+        leadMinutes: task.reminder?.leadMinutes ?? null,
         completed: false,
       });
     }
   }
-  if (!candidates.length) return { date, items: [] };
+  if (!candidates.some((c) => c.leadMinutes != null)) return { date, items: [] };
 
   const dayFiles = [];
   if (
@@ -2117,21 +2033,52 @@ function collectTodayTodoReminders(content, date, options = {}) {
           ? todayBaseAbs + openAtDayEnd.hour * 60 + openAtDayEnd.planStartMin
           : null)
       : null;
+  const openPlanEndAbs =
+    openAtDayEnd && openAtDayEnd.date === date
+      ? (openAtDayEnd.linkedPlanEndAbs != null
+          ? openAtDayEnd.linkedPlanEndAbs
+          : openAtDayEnd.planStartMin != null && openAtDayEnd.planEndMin != null
+          ? todayBaseAbs + openAtDayEnd.hour * 60 + openAtDayEnd.planEndMin
+          : null)
+      : null;
   const openIsUsableToday = Boolean(
     openAtDayEnd &&
     openAtDayEnd.date === date &&
-    (openPlanStartAbs == null || openPlanStartAbs >= todayBaseAbs)
+    (openPlanStartAbs == null || openPlanStartAbs >= todayBaseAbs) &&
+    (openPlanEndAbs == null || openPlanEndAbs >= todayBaseAbs)
   );
 
   const matchExactPlanSlot = (slot) => {
     const targetAbs = todayBaseAbs + slot.targetMin;
-    const exactEv = usableEvents.find((entry) => {
+    const startTarget = slot.startMin != null ? todayBaseAbs + slot.startMin : null;
+    const endTarget = slot.endMin != null ? todayBaseAbs + slot.endMin : null;
+    const isExactMatch = (entry, requireBoth) => {
       if (entry.consumed) return false;
       const ev = entry.ev;
       if (ev.title !== slot.title) return false;
       if (slot.linkMarker ? ev.linkMarker !== slot.linkMarker : Boolean(ev.linkMarker)) return false;
-      return slot.mode === "start" ? entry.startPlanAbs === targetAbs : entry.endPlanAbs === targetAbs;
-    });
+      if (startTarget != null && endTarget != null) {
+        if (requireBoth) {
+          return entry.startPlanAbs === startTarget && entry.endPlanAbs === endTarget;
+        }
+        const startHit =
+          entry.startPlanAbs === startTarget &&
+          (entry.endPlanAbs == null || entry.endPlanAbs === endTarget);
+        const endHit =
+          entry.endPlanAbs === endTarget &&
+          (entry.startPlanAbs == null || entry.startPlanAbs === startTarget);
+        return startHit || endHit;
+      }
+      if (startTarget != null) return entry.startPlanAbs === startTarget;
+      if (endTarget != null) return entry.endPlanAbs === endTarget;
+      return false;
+    };
+
+    const exactEv =
+      (startTarget != null && endTarget != null
+        ? usableEvents.find((entry) => isExactMatch(entry, true))
+        : null) ||
+      usableEvents.find((entry) => isExactMatch(entry, false));
     if (exactEv) {
       exactEv.consumed = true;
       return true;
@@ -2140,7 +2087,11 @@ function collectTodayTodoReminders(content, date, options = {}) {
       const markerMatch = slot.linkMarker
         ? openAtDayEnd.linkMarker === slot.linkMarker
         : !openAtDayEnd.linkMarker;
-      if (markerMatch && openPlanStartAbs === targetAbs) {
+      if (
+        markerMatch &&
+        openPlanStartAbs === targetAbs &&
+        (endTarget == null || openPlanEndAbs == null || openPlanEndAbs === endTarget)
+      ) {
         openConsumed = true;
         return true;
       }
@@ -2151,12 +2102,30 @@ function collectTodayTodoReminders(content, date, options = {}) {
   const matchFallbackSlot = (slot, allowCrossHour) => {
     const targetAbs = todayBaseAbs + slot.targetMin;
     const targetHour = Math.floor(slot.targetMin / 60);
+    const startTarget = slot.startMin != null ? todayBaseAbs + slot.startMin : null;
+    const endTarget = slot.endMin != null ? todayBaseAbs + slot.endMin : null;
+    const startHour = slot.startMin != null ? Math.floor(slot.startMin / 60) : null;
+    const endHour = slot.endMin != null ? Math.floor(slot.endMin / 60) : null;
 
     const hasConflictingExplicitPlan = (entry) => {
-      if (slot.mode === "start") {
-        return entry.startPlanAbs != null && entry.startPlanAbs !== targetAbs;
-      }
-      return entry.endPlanAbs != null && entry.endPlanAbs !== targetAbs;
+      if (startTarget != null && entry.startPlanAbs != null && entry.startPlanAbs !== startTarget) return true;
+      if (endTarget != null && entry.endPlanAbs != null && entry.endPlanAbs !== endTarget) return true;
+      // A plan edge on a minute group describes only that edge. It
+      // cannot conflict with a task that specifies just the opposite edge.
+      if (entry.ev.isMinutePart) return false;
+      if (startTarget == null && entry.startPlanAbs != null && entry.endPlanAbs == null) return true;
+      if (endTarget == null && entry.endPlanAbs != null && entry.startPlanAbs == null) return true;
+      return false;
+    };
+
+    const matchesSameHour = (ev, entry) => {
+      const startOk =
+        startHour != null &&
+        (ev.hasReliableStart || entry.startPlanAbs != null
+          ? Math.floor(ev.startMinOfDay / 60) === startHour
+          : Math.floor(ev.endMinOfDay / 60) === startHour);
+      const endOk = endHour != null && Math.floor(ev.endMinOfDay / 60) === endHour;
+      return startOk || endOk;
     };
 
     const pickEvent = (requireSameHour) =>
@@ -2166,14 +2135,12 @@ function collectTodayTodoReminders(content, date, options = {}) {
         if (ev.title !== slot.title) return false;
         if (hasConflictingExplicitPlan(entry)) return false;
         if (!ev.hasReliableStart && entry.startPlanAbs == null && entry.endPlanAbs == null) {
-          if (Math.floor(ev.endMinOfDay / 60) !== targetHour) return false;
+          if (!matchesSameHour(ev, entry)) return false;
         }
         if (slot.linkMarker) return ev.linkMarker === slot.linkMarker;
         if (ev.linkMarker) return false;
         if (!requireSameHour) return true;
-        return slot.mode === "start"
-          ? Math.floor(ev.startMinOfDay / 60) === targetHour
-          : Math.floor(ev.endMinOfDay / 60) === targetHour;
+        return matchesSameHour(ev, entry);
       });
 
     const matchedEv = slot.linkMarker
@@ -2186,6 +2153,8 @@ function collectTodayTodoReminders(content, date, options = {}) {
 
     if (slot.mode === "start" && openIsUsableToday && !openConsumed && openAtDayEnd.title === slot.title) {
       if (openPlanStartAbs != null && openPlanStartAbs !== targetAbs) return false;
+      if (endTarget != null && openPlanEndAbs != null && openPlanEndAbs !== endTarget) return false;
+      if (endTarget == null && openPlanEndAbs != null && openPlanStartAbs == null) return false;
       const markerMatch = slot.linkMarker
         ? openAtDayEnd.linkMarker === slot.linkMarker
         : !openAtDayEnd.linkMarker;
@@ -2208,29 +2177,41 @@ function collectTodayTodoReminders(content, date, options = {}) {
     if (matchExactPlanSlot(cand)) cand.completed = true;
   }
 
-  // Pass 2: Reserve fallback records belonging to checked [x] tasks so they never cancel later open reminders
-  for (const slot of remainingChecked) {
-    matchFallbackSlot(slot, false);
-  }
-
   // A checked task without a plan still owns one closed occurrence.
   // Pending unplanned tasks also make a cross-hour guess ambiguous.
   for (const slot of checkedUnplanned) {
     consumeUnplannedEvent(usableEvents, slot.title, slot.linkMarker);
   }
 
-  // Pass 3: Fallback match remaining open reminder candidates (cross-hour allowed only for unique unmarked title)
+  // Pass 2: Only unmatched plans add ambiguity, even when manually checked.
+  const countUnmatched = (slot) => {
+    if (!slot.linkMarker) {
+      unmarkedTitleCounts.set(slot.title, (unmarkedTitleCounts.get(slot.title) || 0) + 1);
+    }
+  };
+  for (const slot of remainingChecked) {
+    if (!matchFallbackSlot(slot, false)) countUnmatched(slot);
+  }
   for (const cand of candidates) {
     if (cand.completed) continue;
-    const isUniqueUnmarked = !cand.linkMarker && (unmarkedTitleCounts.get(cand.title) || 0) === 1;
-    if (matchFallbackSlot(cand, isUniqueUnmarked)) cand.completed = true;
+    cand.completed = matchFallbackSlot(cand, false);
+    if (!cand.completed) countUnmatched(cand);
+  }
+
+  // Pass 3: Cross hours only for the sole remaining unmarked task.
+  for (const cand of candidates) {
+    if (cand.completed || cand.linkMarker || unmarkedTitleCounts.get(cand.title) !== 1) continue;
+    cand.completed = matchFallbackSlot(cand, true);
   }
 
   const active = [];
   const dupCounts = new Map();
   for (const cand of candidates) {
-    if (cand.completed) continue;
-    const baseKey = `${date}|${cand.mode}|${cand.targetTime}|${cand.triggerTime}|${cand.displayTitle}`;
+    if (cand.completed || cand.leadMinutes == null) continue;
+    const triggerMin = Math.max(0, cand.targetMin - cand.leadMinutes);
+    const targetTime = formatHHmm(cand.targetMin);
+    const triggerTime = formatHHmm(triggerMin);
+    const baseKey = `${date}|${cand.mode}|${targetTime}|${triggerTime}|${cand.displayTitle}`;
     const seq = (dupCounts.get(baseKey) || 0) + 1;
     dupCounts.set(baseKey, seq);
     active.push({
@@ -2241,10 +2222,10 @@ function collectTodayTodoReminders(content, date, options = {}) {
       linkMarker: cand.linkMarker,
       mode: cand.mode,
       targetMin: cand.targetMin,
-      targetTime: cand.targetTime,
+      targetTime,
       leadMinutes: cand.leadMinutes,
-      triggerMin: cand.triggerMin,
-      triggerTime: cand.triggerTime,
+      triggerMin,
+      triggerTime,
     });
   }
 
@@ -2289,7 +2270,7 @@ function sortTimelineHourLines(content, date, options = {}) {
 
 module.exports = {
   stripTrailingReminder, splitTaskPlan, parseTaskLine, readDiaryTodos, targetCountdown, parseMonthIndex,
-  closePendingTasks, buildTodayTaskLines, addMonthTasks, planSnapshot, reconcilePlans,
+  closePendingTasks, buildTodayTaskLines, addMonthTasks, planSnapshot, mergePlanSnapshots, reconcilePlans,
   sortActualTokens, sortTimelineHourLines,
   todoCompletionSnapshot, reconcilePendingWithDocument, reconcileTodoAutoComplete, reconcileAutoCompleteAfterEdits,
   reconcilePlansWithAutoComplete,

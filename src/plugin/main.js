@@ -1,9 +1,8 @@
 "use strict";
 
-const { Plugin, PluginSettingTab, Setting, Notice, MarkdownView, Platform } = require("obsidian");
+const { Plugin, PluginSettingTab, Setting, Notice, MarkdownView, Platform, Modal } = require("obsidian");
 const {
   extractTimelineMedLabel,
-  extractPrevDayCarry,
   extractPrevDayCarryChain,
   applyBodyTimestamp,
   dateKeyToDayIndex,
@@ -13,6 +12,7 @@ const {
   computeMedListLabel,
   buildTimelineSectionLines,
   formatDateKey,
+  formatDuration,
   parseMultiDayLogs,
   applyQuickTimeInsert,
   applyGapIntInsert,
@@ -25,7 +25,10 @@ const {
 } = require("../core/parser.js");
 const {
   DEFAULT_CATEGORIES,
-  migrateLegacyCategories,
+  CATEGORY_DICT_PATH,
+  categoryTimestamp,
+  normalizeCategories,
+  CategoryDictionarySync,
   findExactKeywordCategoryId,
   addKeywordPermanently,
   removeKeywordPermanently,
@@ -37,9 +40,16 @@ const {
 } = require("../core/stats.js");
 const {
   MONTH_REPORT_FOLDER,
+  readScreenLedger,
   buildMonthExportPayload,
   renderMonthReportHtml,
 } = require("../core/export.js");
+const {
+  isScreenTimeLedgerPath,
+  parseScreenLedgerTimeline,
+  createScreenLedgerTransformer,
+} = require("../core/screentime.js");
+const { reconcileDiaryTimeline } = require("../core/reconcile.js");
 const {
   hasEditorInfoField,
   refreshTimelineDecorationsEffect,
@@ -55,9 +65,9 @@ const {
   buildTodayTaskLines,
   addMonthTasks,
   planSnapshot,
+  mergePlanSnapshots,
   reconcilePlans,
   sortTimelineHourLines,
-  todoCompletionSnapshot,
   reconcilePendingWithDocument,
   reconcileTodoAutoComplete,
   reconcileAutoCompleteAfterEdits,
@@ -71,22 +81,27 @@ const WEEKDAY_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", 
 const RE_DIARY_BASENAME = /^\d{4}-\d{2}-\d{2}$/;
 const RE_MONTH_KEY = /^\d{4}-(0[1-9]|1[0-2])$/;
 const RE_QUIET_TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
-const RE_HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
-const RE_OLD_CHORES_COLOR = /^#b8b1a6$/i;
-const NEW_CHORES_COLOR = "#786E65";
+const RE_BINDING_PATH = /^屏幕时间\/item-bindings(?:\.(?:pc|mobile))?\.json$/i;
 const PREV_DAY_CARRY_MAX_DAYS = 7;
+
+function isScreenTimeBindingPath(relPath) {
+  return RE_BINDING_PATH.test(normalizeRelPath(relPath));
+}
+
+function isInScreenTimeDir(relPath) {
+  const segments = normalizeRelPath(relPath).split("/").filter(Boolean);
+  return segments.some((seg) => seg === "屏幕时间");
+}
+
+function formatUpdatedAtClock(isoStr) {
+  const m = /T(\d{2}:\d{2})/.exec(String(isoStr || ""));
+  return m ? m[1] : "";
+}
 const LATE_HISTORY_CLOSE_DELAY_MS = 5000;
 const TODO_REMINDER_SYNC_DELAY_MS = 2000;
 const JOURNAL_REMINDER_SYNC_DELAY_MS = 2500;
 const AUTO_COMPLETE_DELAY_MS = 60 * 1000;
 const PENDING_AUTO_COMPLETE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-
-function upgradeCategoryColor(id, color) {
-  if (id === "chores" && typeof color === "string" && RE_OLD_CHORES_COLOR.test(color)) {
-    return NEW_CHORES_COLOR;
-  }
-  return color;
-}
 
 function hasParentDirSegment(relPath) {
   return normalizeRelPath(relPath).split("/").some((seg) => seg === "..");
@@ -114,13 +129,13 @@ function hasCarryContent(carry) {
 function cloneDefaultSettings() {
   return {
     diaryFolder: "日记",
+    rewritableItems: "电脑, 手机",
     hourlyReminder: true,
     doNotDisturb: false,
     quietStart: "23:00",
     quietEnd: "08:00",
     categories: DEFAULT_CATEGORIES.map((c) => ({
       ...c,
-      color: upgradeCategoryColor(c.id, c.color),
       keywords: [...c.keywords],
     })),
   };
@@ -157,6 +172,17 @@ class TimelineSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         })
       );
+
+    new Setting(containerEl)
+      .setName("可改写事项字段")
+      .setDesc("供时间轴一键收账识别的可细化占位主事项名称，多项用中文或英文逗号分隔；留空则仅替换空置 int 与 int{...} 占位")
+      .addText((text) => {
+        text.inputEl.addClass("tj-rewritable-items");
+        text.setValue(this.plugin.settings.rewritableItems).onChange(async (value) => {
+          this.plugin.settings.rewritableItems = value;
+          await this.plugin.saveSettings({ skipViewRefresh: true });
+        });
+      });
 
     new Setting(containerEl)
       .setName("本设备启用过零点自动打叉")
@@ -254,7 +280,7 @@ class TimelineSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("恢复默认词典")
-      .setDesc("重置为内置 5 组空白基础分类（清空当前词典）")
+      .setDesc("重置为内置 10 组护眼分类与默认高频事项词")
       .addButton((btn) =>
         btn.setButtonText("恢复默认").onClick(async () => {
           this.plugin.settings.categories = cloneDefaultSettings().categories;
@@ -266,12 +292,218 @@ class TimelineSettingTab extends PluginSettingTab {
   }
 }
 
+class ReconcilePreviewModal extends Modal {
+  constructor(app, plugin, payload) {
+    super(app);
+    this.plugin = plugin;
+    this.payload = payload;
+    this.showAllRows = !payload?.result?.changed;
+    this._submitting = false;
+  }
+
+  formatDeviceLine(label, info) {
+    if (!info?.available) return `${label}：当日缺失（仅按单端收账）`;
+    const activeText = formatDuration(info.activeMin);
+    const updatedClock = formatUpdatedAtClock(info.updatedAt);
+    const coverageText =
+      info.lastActiveLabel && info.lastActiveLabel !== "--"
+        ? `最后活跃 ${info.lastActiveLabel}`
+        : "暂无活跃记录";
+    const syncSuffix = updatedClock ? ` · 同步 ${updatedClock}` : "";
+    return `${label}：${coverageText} · 活跃 ${activeText}${syncSuffix}`;
+  }
+
+  stripHourPrefix(lineText) {
+    const m = /^\s*(?:[01]\d|2[0-3])(?:[:：\s]+)(.*)$/.exec(String(lineText || ""));
+    return m ? m[1].trim() : "";
+  }
+
+  renderPreviewRows(listEl) {
+    listEl.empty();
+    const rows = this.payload?.result?.previewRows || [];
+    const visible = this.showAllRows ? rows : rows.filter((r) => r.changed);
+    if (!visible.length) {
+      listEl.createDiv({ cls: "tj-reconcile-empty tj-muted", text: "无改动整点行可展示。" });
+      return;
+    }
+    for (const row of visible) {
+      const item = listEl.createDiv({
+        cls: "tj-reconcile-row" + (row.changed ? " is-changed" : ""),
+      });
+      item.createSpan({ cls: "tj-reconcile-hour tj-mono", text: row.hourLabel });
+      const body = item.createDiv({ cls: "tj-reconcile-line" });
+      if (row.changed) {
+        const beforeBody = this.stripHourPrefix(row.beforeText);
+        if (beforeBody) {
+          body.createDiv({
+            cls: "tj-reconcile-before tj-mono tj-muted",
+            text: `原：${beforeBody}`,
+          });
+        }
+      }
+      const afterEl = body.createDiv({ cls: "tj-reconcile-after tj-mono" });
+      if (!row.segments || !row.segments.length) {
+        afterEl.createSpan({ cls: "tj-muted", text: "（空）" });
+      } else {
+        row.segments.forEach((seg, idx) => {
+          if (idx > 0) afterEl.appendText("  ");
+          if (seg.added) {
+            afterEl.createEl("mark", { cls: "tj-reconcile-hl", text: seg.text });
+          } else {
+            afterEl.appendText(seg.text);
+          }
+        });
+      }
+    }
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    this.modalEl?.addClass?.("tj-reconcile-modal");
+    contentEl.empty();
+    contentEl.addClass("tj-reconcile-modal-content");
+
+    const { file, date, result } = this.payload;
+    contentEl.createEl("h3", {
+      cls: "tj-reconcile-title",
+      text: `时间轴收账预览（${date}）`,
+    });
+
+    // Summary block
+    const summary = contentEl.createDiv({ cls: "tj-reconcile-summary" });
+    summary.createDiv({ cls: "tj-reconcile-meta", text: `目标日记：${file.path}` });
+    summary.createDiv({
+      cls: "tj-reconcile-meta",
+      text: this.formatDeviceLine("电脑底账", result.ledgerSummary?.pc),
+    });
+    summary.createDiv({
+      cls: "tj-reconcile-meta",
+      text: this.formatDeviceLine("手机底账", result.ledgerSummary?.mobile),
+    });
+    const wlText = result.rewritableItems?.length
+      ? result.rewritableItems.join("、")
+      : "空（仅替换空置 int / int{...}）";
+    summary.createDiv({ cls: "tj-reconcile-meta", text: `可改写白名单：${wlText}` });
+
+    // Priority hint zero-hit warnings
+    if (result.priorityWarnings?.length) {
+      const box = contentEl.createDiv({ cls: "tj-reconcile-alert is-warn" });
+      box.createDiv({
+        cls: "tj-reconcile-alert-title",
+        text: `优先级提示告警（${result.priorityWarnings.length}）`,
+      });
+      for (const w of result.priorityWarnings) {
+        box.createDiv({
+          cls: "tj-reconcile-alert-item",
+          text: `${w.slotLabel} · ${w.message}`,
+        });
+      }
+    }
+
+    // Skipped slots (todo/reminder collisions or safety guard)
+    const skippedList = [
+      ...(result.skippedTodos || []).map((s) => ({ kind: "待办/提醒防撞", ...s })),
+      ...(result.skippedSafety || []).map((s) => ({ kind: "安全护栏", ...s })),
+    ];
+    if (skippedList.length) {
+      const box = contentEl.createDiv({ cls: "tj-reconcile-alert is-warn" });
+      box.createDiv({
+        cls: "tj-reconcile-alert-title",
+        text: `已自动跳过时段（${skippedList.length}）`,
+      });
+      for (const s of skippedList) {
+        box.createDiv({
+          cls: "tj-reconcile-alert-item",
+          text: `[${s.kind}] ${s.slotLabel}：${s.reason}`,
+        });
+      }
+    }
+
+    // Unbound apps / sites list
+    if (result.unboundItems?.length) {
+      const box = contentEl.createDiv({ cls: "tj-reconcile-alert is-info" });
+      box.createDiv({
+        cls: "tj-reconcile-alert-title",
+        text: `待绑定应用 / 站点（${result.unboundItems.length} 项 · 已按设备前缀兜底）`,
+      });
+      const chips = box.createDiv({ cls: "tj-reconcile-unbound-list" });
+      for (const u of result.unboundItems) {
+        const devLabel = u.device === "mobile" ? "手机" : "电脑";
+        chips.createSpan({
+          cls: "tj-reconcile-unbound-chip",
+          text: `${devLabel} · ${u.rawLabel} → ${u.fallbackTitle}（${formatDuration(u.durationMin)}）`,
+        });
+      }
+    }
+
+    // Preview diff toolbar & rows
+    const previewWrap = contentEl.createDiv({ cls: "tj-reconcile-preview" });
+    const bar = previewWrap.createDiv({ cls: "tj-reconcile-toolbar" });
+    bar.createSpan({
+      cls: "tj-reconcile-toolbar-label",
+      text: result.changed
+        ? `改动预览（共 ${result.changedHours.length} 个整点行，高亮为新增/改写片段）`
+        : "当前时间轴预览（无改动）",
+    });
+
+    if (!result.changed) {
+      previewWrap.createDiv({
+        cls: "tj-reconcile-nochange",
+        text: result.reason || "未找到需要改写的时间轴内容。",
+      });
+    }
+
+    const listEl = previewWrap.createDiv({ cls: "tj-reconcile-rows" });
+    if (result.changed) {
+      const toggleBtn = bar.createEl("button", {
+        cls: "tj-link-btn",
+        text: this.showAllRows ? "仅显示改动行" : "显示全部 24 行",
+      });
+      toggleBtn.addEventListener("click", () => {
+        this.showAllRows = !this.showAllRows;
+        toggleBtn.textContent = this.showAllRows ? "仅显示改动行" : "显示全部 24 行";
+        this.renderPreviewRows(listEl);
+      });
+    }
+    this.renderPreviewRows(listEl);
+
+    // Footer actions
+    const actions = contentEl.createDiv({ cls: "tj-reconcile-actions" });
+    const cancelBtn = actions.createEl("button", { text: "取消" });
+    cancelBtn.addEventListener("click", () => this.close());
+
+    const confirmBtn = actions.createEl("button", {
+      cls: "mod-cta",
+      text: "确认替换",
+    });
+    confirmBtn.disabled = !result.changed;
+    confirmBtn.addEventListener("click", async () => {
+      if (this._submitting || !result.changed) return;
+      this._submitting = true;
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = "写入中…";
+      try {
+        const applied = await this.plugin.applyReconcileResult(this.payload);
+        if (applied !== undefined) this.close();
+      } finally {
+        this._submitting = false;
+      }
+    });
+  }
+
+  onClose() {
+    this.contentEl?.empty?.();
+  }
+}
+
 class JournalTimelinePlugin extends Plugin {
   async onload() {
     await this.loadSettings();
     this._refreshTimer = null;
     this._pendingRefreshKind = null;
     this._planTimer = null;
+    this._planSyncQueued = 0;
+    this._syncingPlans = false;
     this._autoCompleteTimer = null;
     this._autoCompleteDelayMs = AUTO_COMPLETE_DELAY_MS;
     this._pendingAutoCompletes = new Map();
@@ -374,13 +606,19 @@ class JournalTimelinePlugin extends Plugin {
       name: "插入四位时间戳（正文新起一行）",
       icon: "clock",
       hotkeys: [{ modifiers: ["Shift"], key: "Enter" }],
-      editorCallback: (editor) => this.insertBodyTimestamp(editor),
+      editorCallback: (editor, view) => this.insertBodyTimestamp(editor, view),
     });
     this.addCommand({
       id: "sort-timeline-hours",
       name: "整理当前日记时间轴排序",
       icon: "arrow-up-narrow-wide",
       callback: () => this.sortActiveDiaryTimeline(),
+    });
+    this.addCommand({
+      id: "reconcile-diary-timeline",
+      name: "时间轴一键收账（预览）",
+      icon: "wand-2",
+      callback: () => this.openReconcilePreviewForActiveOrToday(),
     });
     this.addCommand({
       id: "toggle-hourly-dnd",
@@ -395,10 +633,16 @@ class JournalTimelinePlugin extends Plugin {
       });
     }
 
-    this.addSettingTab(new TimelineSettingTab(this.app, this));
+    this._settingsTab = new TimelineSettingTab(this.app, this);
+    this.addSettingTab(this._settingsTab);
 
     this.registerEvent(
       this.app.vault.on("modify", (file) => {
+        if (file?.path === CATEGORY_DICT_PATH) return this.categorySync.sync();
+        if (isScreenTimeLedgerPath(file?.path) || isScreenTimeBindingPath(file?.path)) {
+          this.scheduleViewRefresh({ source: "diary" });
+          return;
+        }
         const diaryDate = this.getDiaryDateFromFile(file);
         if (diaryDate) {
           this.invalidatePrevDayCarryForDate(diaryDate);
@@ -436,6 +680,15 @@ class JournalTimelinePlugin extends Plugin {
     }));
     for (const event of ["create", "delete", "rename"]) {
       this.registerEvent(this.app.vault.on(event, (file, oldPath) => {
+        if ((event === "create" || event === "rename") && file?.path === CATEGORY_DICT_PATH) return this.categorySync.sync();
+        if (
+          isScreenTimeLedgerPath(file?.path) ||
+          isScreenTimeLedgerPath(oldPath) ||
+          isScreenTimeBindingPath(file?.path) ||
+          isScreenTimeBindingPath(oldPath)
+        ) {
+          this.scheduleViewRefresh({ source: "diary" });
+        }
         if (event !== "create") {
           const prevPath = oldPath ?? file.path;
           this._planSnapshots.delete(prevPath);
@@ -476,22 +729,37 @@ class JournalTimelinePlugin extends Plugin {
         }
       }));
     }
+    this.registerEvent(
+      this.app.workspace.on("layout-change", () => {
+        this.resumeWatchedAutoCompleteTimer();
+      })
+    );
     this.app.workspace.onLayoutReady(() => {
       if (this._unloaded) return;
       this.watchDiary(this.app.workspace.getActiveFile());
       this.checkDateRollover();
       this.scheduleDesktopTodoReminderSync({ force: true });
       this.scheduleDesktopJournalReminderSync({ force: true });
+      return this.categorySync.sync();
     });
     this.registerDomEvent(window, "focus", () => {
       this.checkDateRollover();
+      this.resumeWatchedAutoCompleteTimer();
     });
+    if (typeof document !== "undefined") {
+      this.registerDomEvent(document, "visibilitychange", () => {
+        if (!document.hidden) {
+          this.checkDateRollover();
+          this.resumeWatchedAutoCompleteTimer();
+        }
+      });
+    }
   }
 
   onunload() {
     this._unloaded = true;
     this.cancelScheduledViewRefresh();
-    this.cancelPlanSync();
+    this.cancelPlanSync({ flushPending: true });
     const hadPendingTodoSync = Boolean(this._todoReminderTimer);
     window.clearTimeout(this._todoReminderTimer);
     this._todoReminderTimer = null;
@@ -516,27 +784,7 @@ class JournalTimelinePlugin extends Plugin {
     const defaults = cloneDefaultSettings();
     const raw =
       saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
-    const defaultColorById = new Map(defaults.categories.map((c) => [c.id, c.color]));
-    const cleanedCategories = Array.isArray(raw.categories)
-      ? raw.categories.reduce((acc, item) => {
-          if (!item || typeof item !== "object" || Array.isArray(item)) return acc;
-          const id = typeof item.id === "string" ? item.id.trim() : "";
-          const name = typeof item.name === "string" ? item.name.trim() : "";
-          if (!id || !name) return acc;
-          const rawColor = typeof item.color === "string" ? item.color.trim() : "";
-          const color = RE_HEX_COLOR.test(rawColor)
-            ? upgradeCategoryColor(id, rawColor)
-            : defaultColorById.get(id) || "#8F8A82";
-          const keywords = Array.isArray(item.keywords)
-            ? item.keywords
-                .filter((kw) => typeof kw === "string")
-                .map((kw) => kw.trim())
-                .filter(Boolean)
-            : [];
-          acc.push({ id, name, color, keywords });
-          return acc;
-        }, [])
-      : [];
+    const cleanedCategories = normalizeCategories(raw.categories);
     const rawFolder = typeof raw.diaryFolder === "string" ? raw.diaryFolder.trim() : "";
     const safeDiaryFolder =
       rawFolder && !hasParentDirSegment(rawFolder) && !/^[A-Za-z]:/.test(rawFolder) && !/^[\\/]/.test(rawFolder)
@@ -544,6 +792,7 @@ class JournalTimelinePlugin extends Plugin {
         : defaults.diaryFolder;
     this.settings = {
       diaryFolder: safeDiaryFolder,
+      rewritableItems: typeof raw.rewritableItems === "string" ? raw.rewritableItems : defaults.rewritableItems,
       hourlyReminder:
         typeof raw.hourlyReminder === "boolean"
           ? raw.hourlyReminder
@@ -560,15 +809,61 @@ class JournalTimelinePlugin extends Plugin {
         typeof raw.quietEnd === "string" && RE_QUIET_TIME.test(raw.quietEnd)
           ? raw.quietEnd
           : defaults.quietEnd,
-      categories:
-        cleanedCategories.length > 0
-          ? migrateLegacyCategories(cleanedCategories)
-          : defaults.categories,
+      categories: cleanedCategories.length ? cleanedCategories : defaults.categories,
+      categoriesUpdatedAtMs: cleanedCategories.length ? categoryTimestamp(raw.categoriesUpdatedAtMs) : 0,
     };
+    this.categorySync = new CategoryDictionarySync(this.settings, {
+      persist: (settings) => this.saveData(settings),
+      read: async () => {
+        const vault = this.app.vault;
+        const file = vault.getAbstractFileByPath(CATEGORY_DICT_PATH);
+        return file ? vault.read(file) : null;
+      },
+      write: (content, expected) => this.writeCategoryDictionary(content, expected),
+      refresh: () => {
+        if (this._unloaded) return;
+        this.broadcastEditorRefresh();
+        this.scheduleViewRefresh();
+        if (this._settingsTab?.containerEl?.isShown?.()) this._settingsTab.display();
+      },
+    });
+  }
+
+  async writeCategoryDictionary(content, expected) {
+    const vault = this.app.vault;
+    if (expected === null) {
+      await this.ensureFolder("屏幕时间");
+      try {
+        await vault.create(CATEGORY_DICT_PATH, content);
+        return true;
+      } catch (error) {
+        if (!vault.getAbstractFileByPath(CATEGORY_DICT_PATH)) throw error;
+        // LiveSync created it while we were preparing the folder. Read its version first.
+        void this.categorySync.sync();
+        return false;
+      }
+    }
+    const file = vault.getAbstractFileByPath(CATEGORY_DICT_PATH);
+    if (!file) {
+      void this.categorySync.sync();
+      return false;
+    }
+    const conflict = new Error("分类词典已更新");
+    try {
+      await vault.process(file, (latest) => {
+        if (latest !== expected) throw conflict;
+        return content;
+      });
+      return true;
+    } catch (error) {
+      if (error !== conflict) throw error;
+      void this.categorySync.sync();
+      return false;
+    }
   }
 
   async saveSettings(options = {}) {
-    await this.saveData(this.settings);
+    await this.categorySync.save();
     this.broadcastEditorRefresh();
     if (!options.skipViewRefresh) {
       this.scheduleViewRefresh();
@@ -809,7 +1104,7 @@ class JournalTimelinePlugin extends Plugin {
       return "目标路径包含非法越界片段，已跳过自动写入：" + targetPath;
     }
     if (isProtectedFreeZonePath(targetPath)) {
-      return "目标路径位于受保护自由区（自由笔记/、Notes/ 或 可能箱/），已跳过自动写入：" + targetPath;
+      return "目标路径位于受保护自由区（自由笔记/、Notes/、可能箱/ 或 屏幕时间/），已跳过自动写入：" + targetPath;
     }
     if (isKeepFileName(targetPath)) {
       return "目标文件带有 _keep 人工接管标记，已跳过自动写入：" + targetPath;
@@ -1002,7 +1297,12 @@ class JournalTimelinePlugin extends Plugin {
     new Notice(enabled ? "已开启写日记提醒免打扰" : "已关闭写日记提醒免打扰");
   }
 
-  insertBodyTimestamp(editor) {
+  insertBodyTimestamp(editor, view = null) {
+    const activePath = view?.file?.path || this.app?.workspace?.getActiveFile?.()?.path || "";
+    if (isInScreenTimeDir(activePath)) {
+      new Notice("屏幕时间目录受保护，禁止插入正文时间戳");
+      return;
+    }
     const result = applyBodyTimestamp(editor.getValue(), editor.getCursor(), this.now());
     if (!result.edits || !result.edits.length) return;
     const [edit] = result.edits;
@@ -1485,13 +1785,21 @@ class JournalTimelinePlugin extends Plugin {
       }
       const prior = await this.resolvePriorForDate(diaryDate);
       if (this._unloaded) return false;
+      const prevWatchedCompletion =
+        this._watchedDiary?.path === activeFile.path && this._watchedDiary.completion instanceof Map
+          ? new Map(this._watchedDiary.completion)
+          : null;
+      let beforeContent = null;
       this.clearPlanTimer();
       this._applyingPlans = true;
       let sortResult;
       try {
         sortResult = await this.changeDiary(
           activeFile,
-          (content) => sortTimelineHourLines(content, diaryDate, { prior }),
+          (content) => {
+            beforeContent = content;
+            return sortTimelineHourLines(content, diaryDate, { prior });
+          },
           () => !this._unloaded
         );
       } finally {
@@ -1505,22 +1813,15 @@ class JournalTimelinePlugin extends Plugin {
         new Notice("日记编辑窗格存在冲突，时间轴排序已暂缓。");
         return false;
       }
-      if (this._watchedDiary?.path === activeFile.path) {
-        const watched = this._watchedDiary;
-        const latestContent = sortResult.content ?? (await this.readDiary(activeFile, false));
-        watched.snapshotRev = (watched.snapshotRev ?? 0) + 1;
-        watched.previous = planSnapshot(latestContent, diaryDate, { prior });
-        const synced = reconcilePendingWithDocument(
-          latestContent,
-          diaryDate,
-          this.getPendingAutoCompletes(activeFile.path),
-          { prior }
-        );
-        watched.completion = synced.completion;
-        this.setPendingAutoCompletes(activeFile.path, synced.nextPending);
-        this._planSnapshots.set(activeFile.path, watched.previous);
-        watched.retry = false;
-      }
+      const latestContent = sortResult.content ?? (await this.readDiary(activeFile, false));
+      this.reconcileAutoCompleteAfterCommand(
+        activeFile,
+        diaryDate,
+        beforeContent ?? latestContent,
+        latestContent,
+        prior,
+        prevWatchedCompletion
+      );
       if (sortResult.edits?.length) {
         this.scheduleViewRefresh({ source: "diary" });
         new Notice("已整理时间轴排序（更新 " + sortResult.changedHours.length + " 行）。");
@@ -1842,12 +2143,7 @@ class JournalTimelinePlugin extends Plugin {
       }
       if (prevDays.length > 0) {
         try {
-          if (typeof extractPrevDayCarryChain === "function") {
-            carry = extractPrevDayCarryChain(prevDays);
-          } else {
-            const last = prevDays[prevDays.length - 1];
-            carry = extractPrevDayCarry(last.content, last.date);
-          }
+          carry = extractPrevDayCarryChain(prevDays);
         } catch {
           carry = undefined;
         }
@@ -2001,7 +2297,147 @@ class JournalTimelinePlugin extends Plugin {
     this._autoCompleteTimer = null;
   }
 
-  cancelPlanSync() {
+  hasDirtyEditingLeaf(file) {
+    return this.editingLeaves(file).some(
+      (leaf) => leaf.view.dirty === true || leaf.view.saving === true
+    );
+  }
+
+  flushPendingAutoCompletesBeforeLeave(watched) {
+    if (
+      !watched ||
+      !(this._autoCompleteDelayMs > 0) ||
+      !(watched.completion instanceof Map) ||
+      (!this._planTimer && !this._planSyncQueued && !watched.retry)
+    ) {
+      return;
+    }
+    const buf = this.diaryBuffer(watched.file);
+    let content = null;
+    if (buf.editor && !buf.conflicted) {
+      content = buf.content;
+    } else if (watched.lastDoc && typeof watched.lastDoc.toString === "function") {
+      content = watched.lastDoc.toString();
+    }
+    if (typeof content !== "string") return;
+    const prior = this._prevDayCarryCache?.has(watched.date)
+      ? this._prevDayCarryCache.get(watched.date)
+      : undefined;
+    const preEditSnap = typeof watched.preEditContent === "string"
+      ? planSnapshot(watched.preEditContent, watched.date, { prior })
+      : null;
+    const basePlans = preEditSnap
+      ? mergePlanSnapshots(watched.previous, preEditSnap)
+      : watched.previous instanceof Map
+      ? watched.previous
+      : planSnapshot(content, watched.date, { prior });
+    const stabilized = reconcilePlans(content, watched.date, basePlans, new Set(), { prior });
+    const prevPending = this.getPendingAutoCompletes(watched.path);
+    const auto = reconcileTodoAutoComplete(
+      stabilized.content,
+      watched.date,
+      watched.completion,
+      new Set(),
+      {
+        prior,
+        delayMs: this._autoCompleteDelayMs,
+        recordPendingOnly: true,
+        nowMs: this.now().getTime(),
+        pendingMap: prevPending,
+      }
+    );
+    this.setPendingAutoCompletes(watched.path, auto.nextPending);
+  }
+
+  reconcileAutoCompleteAfterCommand(file, date, beforeContent, afterContent, prior, prevWatchedCompletion = null) {
+    const delayMs = this._autoCompleteDelayMs > 0 ? this._autoCompleteDelayMs : 0;
+    const nowMs = this.now().getTime();
+    const prevPending = this.getPendingAutoCompletes(file.path);
+    let baseCompletion;
+    if (prevWatchedCompletion instanceof Map) {
+      baseCompletion = new Map(prevWatchedCompletion);
+      for (const key of prevPending.keys()) {
+        if (baseCompletion.has(key)) baseCompletion.set(key, false);
+      }
+    } else {
+      baseCompletion = reconcilePendingWithDocument(beforeContent, date, prevPending, {
+        prior,
+        delayMs,
+        nowMs,
+      }).completion;
+    }
+    const auto = reconcileTodoAutoComplete(afterContent, date, baseCompletion, new Set(), {
+      prior,
+      delayMs,
+      recordPendingOnly: true,
+      nowMs,
+      pendingMap: prevPending,
+    });
+    if (delayMs > 0) {
+      this.setPendingAutoCompletes(file.path, auto.nextPending);
+    } else if (auto.checkedKeys.length) {
+      for (const key of auto.checkedKeys) {
+        auto.next.set(key, false);
+      }
+    }
+    if (this._watchedDiary?.path === file.path) {
+      const watched = this._watchedDiary;
+      watched.snapshotRev = (watched.snapshotRev ?? 0) + 1;
+      watched.previous = planSnapshot(afterContent, date, { prior });
+      watched.completion = auto.next;
+      watched.lastDoc = null;
+      watched.preEditContent = null;
+      this._planSnapshots.set(file.path, watched.previous);
+      watched.retry = false;
+      if (delayMs > 0 && auto.nextPending.size > 0 && this.editingLeaves(file).length > 0) {
+        this.scheduleAutoCompleteTimer(watched);
+      } else if (delayMs === 0 && auto.checkedKeys.length > 0 && this.editingLeaves(file).length > 0) {
+        this.schedulePlanSync();
+      }
+    }
+  }
+
+  enqueueSyncOpenPlans(watched) {
+    if (this._unloaded || !watched || this._watchedDiary !== watched) return;
+    this._planSyncQueued = (this._planSyncQueued || 0) + 1;
+    void this.runDiaryAction(async () => {
+      try {
+        await this.syncOpenPlans(watched);
+      } finally {
+        this._planSyncQueued = Math.max(0, (this._planSyncQueued || 1) - 1);
+      }
+    });
+  }
+
+  resumeWatchedAutoCompleteTimer() {
+    const watched = this._watchedDiary;
+    if (
+      this._unloaded ||
+      !watched ||
+      !(this._autoCompleteDelayMs > 0) ||
+      !this.editingLeaves(watched.file).length
+    ) {
+      return;
+    }
+    const pendingMap = this.getPendingAutoCompletes(watched.path);
+    if (!pendingMap.size) return;
+    const nowMs = this.now().getTime();
+    let hasOverdue = false;
+    for (const info of pendingMap.values()) {
+      if (info && Number.isFinite(info.dueAt) && info.dueAt <= nowMs) {
+        hasOverdue = true;
+        break;
+      }
+    }
+    if (!this._autoCompleteTimer || (hasOverdue && !watched.retry)) {
+      this.scheduleAutoCompleteTimer(watched);
+    }
+  }
+
+  cancelPlanSync({ flushPending = false } = {}) {
+    if (flushPending) {
+      this.flushPendingAutoCompletesBeforeLeave(this._watchedDiary);
+    }
     this.clearPlanTimer();
     this.clearAutoCompleteTimer();
     this._watchedDiary = null;
@@ -2036,34 +2472,32 @@ class JournalTimelinePlugin extends Plugin {
     const waitMs = Math.max(0, targetDue - nowMs);
     this._autoCompleteTimer = window.setTimeout(() => {
       this._autoCompleteTimer = null;
-      if (this._unloaded || this._watchedDiary !== watched) return;
-      void this.runDiaryAction(() => this.syncOpenPlans(watched));
+      this.enqueueSyncOpenPlans(watched);
     }, waitMs);
   }
 
   watchDiary(file) {
     if (file && this._watchedDiary?.path === file.path) {
-      if (
-        this._autoCompleteDelayMs > 0 &&
-        !this._autoCompleteTimer &&
-        this.getPendingAutoCompletes(file.path).size > 0 &&
-        this.editingLeaves(file).length > 0
-      ) {
-        this.scheduleAutoCompleteTimer(this._watchedDiary);
-      }
+      this.resumeWatchedAutoCompleteTimer();
       return;
     }
-    this.cancelPlanSync();
+    this.cancelPlanSync({ flushPending: true });
     const date = this.getDiaryDateFromFile(file);
     if (!date || this._unloaded || this.getProtectionReason(file.path) || this.getDiaryWriteConflictReason(file)) return;
     const snapshot = this.diaryBuffer(file);
     const hasPriorReady = Boolean(this._prevDayCarryCache?.has(date));
     const cachedPrior = this.getCachedPriorForDate(date);
     const pendingMap = this.getPendingAutoCompletes(file.path);
+    const delayMs = this._autoCompleteDelayMs > 0 ? this._autoCompleteDelayMs : 0;
+    const nowMs = this.now().getTime();
     let previous;
     let completion;
     if (snapshot.editor && !snapshot.conflicted) {
-      const synced = reconcilePendingWithDocument(snapshot.content, date, pendingMap, { prior: cachedPrior });
+      const synced = reconcilePendingWithDocument(snapshot.content, date, pendingMap, {
+        prior: cachedPrior,
+        delayMs,
+        nowMs,
+      });
       completion = synced.completion;
       if (hasPriorReady) {
         this.setPendingAutoCompletes(file.path, synced.nextPending);
@@ -2089,16 +2523,31 @@ class JournalTimelinePlugin extends Plugin {
       retry: false,
       lastNotice: "",
       snapshotRev: 0,
+      lastDoc: null,
+      preEditContent: null,
     };
     if (previous === undefined) {
       this.refreshWatchedPlanSnapshot(file);
     } else if (!hasPriorReady && pendingMap.size > 0) {
       const watched = this._watchedDiary;
       void this.resolvePriorForDate(date).then((prior) => {
-        if (this._unloaded || this._watchedDiary !== watched || this._applyingPlans || this._planTimer) return;
+        if (
+          this._unloaded ||
+          this._watchedDiary !== watched ||
+          this._applyingPlans ||
+          this._syncingPlans ||
+          this._planSyncQueued > 0 ||
+          this._planTimer
+        ) {
+          return;
+        }
         const liveBuf = this.diaryBuffer(file);
         if (!liveBuf.editor || liveBuf.conflicted) return;
-        const synced = reconcilePendingWithDocument(liveBuf.content, date, this.getPendingAutoCompletes(file.path), { prior });
+        const synced = reconcilePendingWithDocument(liveBuf.content, date, this.getPendingAutoCompletes(file.path), {
+          prior,
+          delayMs: this._autoCompleteDelayMs > 0 ? this._autoCompleteDelayMs : 0,
+          nowMs: this.now().getTime(),
+        });
         watched.completion = synced.completion;
         this.setPendingAutoCompletes(file.path, synced.nextPending);
         if (this._autoCompleteDelayMs > 0 && synced.nextPending.size > 0) {
@@ -2124,8 +2573,11 @@ class JournalTimelinePlugin extends Plugin {
       !watched ||
       watched.path !== file.path ||
       this._applyingPlans ||
+      this._syncingPlans ||
+      this._planSyncQueued > 0 ||
       this._planTimer ||
-      watched.retry
+      watched.retry ||
+      this.hasDirtyEditingLeaf(file)
     ) {
       return;
     }
@@ -2140,19 +2592,35 @@ class JournalTimelinePlugin extends Plugin {
           this._watchedDiary !== watched ||
           watched.snapshotRev !== rev ||
           this._applyingPlans ||
+          this._syncingPlans ||
+          this._planSyncQueued > 0 ||
           this._planTimer ||
           watched.retry ||
+          this.hasDirtyEditingLeaf(file) ||
           typeof content !== "string"
         ) {
           return;
         }
+        const liveBuf = this.diaryBuffer(file);
+        if (liveBuf.conflicted) return;
+        const hasCleanExplicitLeaf = Boolean(
+          liveBuf.leaves?.length && liveBuf.leaves.every((leaf) => leaf.view.dirty === false)
+        );
+        if (hasCleanExplicitLeaf && liveBuf.content !== content) {
+          return;
+        }
         const next = planSnapshot(content, watched.date, { prior });
         watched.previous = next;
+        watched.preEditContent = null;
         const synced = reconcilePendingWithDocument(
           content,
           watched.date,
           this.getPendingAutoCompletes(file.path),
-          { prior }
+          {
+            prior,
+            delayMs: this._autoCompleteDelayMs > 0 ? this._autoCompleteDelayMs : 0,
+            nowMs: this.now().getTime(),
+          }
         );
         watched.completion = synced.completion;
         this.setPendingAutoCompletes(file.path, synced.nextPending);
@@ -2164,22 +2632,26 @@ class JournalTimelinePlugin extends Plugin {
       .catch(() => {});
   }
 
-  handleEditorDocChange({ file, view, doc, isExternalSet } = {}) {
+  handleEditorDocChange({ file, view, doc, beforeDoc, isExternalSet } = {}) {
     const watched = this._watchedDiary;
     if (this._unloaded || !watched || watched.path !== file?.path || this._applyingPlans) return;
     if (isExternalSet) {
       const prior = this.getCachedPriorForDate(watched.date);
       const docText = doc.toString();
       const pendingMap = this.getPendingAutoCompletes(watched.path);
-      const extSynced = reconcilePendingWithDocument(docText, watched.date, pendingMap, { prior });
-      const hasDirtyLeaf = this.editingLeaves(watched.file).some(
-        (leaf) => leaf.view.dirty === true || leaf.view.saving === true
-      );
+      const extSynced = reconcilePendingWithDocument(docText, watched.date, pendingMap, {
+        prior,
+        delayMs: this._autoCompleteDelayMs > 0 ? this._autoCompleteDelayMs : 0,
+        nowMs: this.now().getTime(),
+      });
+      const hasDirtyLeaf = this.hasDirtyEditingLeaf(watched.file);
       if (!this._planTimer && view?.dirty !== true && view?.saving !== true && !hasDirtyLeaf) {
         watched.snapshotRev = (watched.snapshotRev ?? 0) + 1;
         const next = planSnapshot(docText, watched.date, { prior });
         watched.previous = next;
         watched.completion = extSynced.completion;
+        watched.lastDoc = null;
+        watched.preEditContent = null;
         this.setPendingAutoCompletes(watched.path, extSynced.nextPending);
         this._planSnapshots.set(watched.path, next);
         watched.retry = false;
@@ -2187,6 +2659,9 @@ class JournalTimelinePlugin extends Plugin {
       } else if (!(watched.completion instanceof Map)) {
         watched.completion = extSynced.completion;
         this.setPendingAutoCompletes(watched.path, extSynced.nextPending);
+        if (!this._planTimer && extSynced.nextPending.size > 0 && this.editingLeaves(watched.file).length > 0) {
+          this.scheduleAutoCompleteTimer(watched);
+        }
       } else {
         this.setPendingAutoCompletes(watched.path, extSynced.nextPending);
         for (const [key, completed] of extSynced.completion) {
@@ -2196,9 +2671,16 @@ class JournalTimelinePlugin extends Plugin {
             watched.completion.set(key, completed);
           }
         }
+        if (!this._planTimer && extSynced.nextPending.size > 0 && this.editingLeaves(watched.file).length > 0) {
+          this.scheduleAutoCompleteTimer(watched);
+        }
       }
       return;
     }
+    if (watched.preEditContent == null && beforeDoc && typeof beforeDoc.toString === "function") {
+      watched.preEditContent = beforeDoc.toString();
+    }
+    watched.lastDoc = doc ?? null;
     this.schedulePlanSync();
   }
 
@@ -2208,84 +2690,324 @@ class JournalTimelinePlugin extends Plugin {
     this.clearPlanTimer();
     this._planTimer = window.setTimeout(() => {
       this._planTimer = null;
-      void this.runDiaryAction(() => this.syncOpenPlans(watched));
+      this.enqueueSyncOpenPlans(watched);
     }, 600);
   }
 
   async syncOpenPlans(watched) {
     const guard = () => !this._unloaded && watched && this._watchedDiary === watched;
     if (!guard() || !this.editingLeaves(watched.file).length) return;
-    const prior = await this.resolvePriorForDate(watched.date);
-    if (!guard()) return;
-    this._applyingPlans = true;
+    this._syncingPlans = true;
     let synced;
     try {
-      const result = await this.changeDiary(watched.file, (content, buffer) => {
-        const busy = new Set();
-        const active = this.app.workspace.getActiveViewOfType(MarkdownView) ?? this._lastMarkdownView;
-        for (const leaf of buffer.leaves ?? []) {
-          const editor = leaf.view.editor;
-          if (leaf.view !== active && !editor.hasFocus?.()) continue;
-          const selections = editor.listSelections?.() ??
-            [{ anchor: editor.getCursor(), head: editor.getCursor() }];
-          for (const { anchor, head } of selections) {
-            const from = Math.min(anchor.line, head.line);
-            const to = Math.max(anchor.line, head.line);
-            for (let line = from; line <= to; line++) busy.add(line);
+      const prior = await this.resolvePriorForDate(watched.date);
+      if (!guard()) return;
+      this._applyingPlans = true;
+      try {
+        const result = await this.changeDiary(watched.file, (content, buffer) => {
+          const busy = new Set();
+          const active = this.app.workspace.getActiveViewOfType(MarkdownView) ?? this._lastMarkdownView;
+          for (const leaf of buffer.leaves ?? []) {
+            const editor = leaf.view.editor;
+            if (leaf.view !== active && !editor.hasFocus?.()) continue;
+            const selections = editor.listSelections?.() ??
+              [{ anchor: editor.getCursor(), head: editor.getCursor() }];
+            for (const { anchor, head } of selections) {
+              const from = Math.min(anchor.line, head.line);
+              const to = Math.max(anchor.line, head.line);
+              for (let line = from; line <= to; line++) busy.add(line);
+            }
           }
-        }
-        const pendingMap = this.getPendingAutoCompletes(watched.path);
-        const basePlans = watched.previous instanceof Map
-          ? watched.previous
-          : planSnapshot(content, watched.date, { prior });
-        const baseCompletion = watched.completion instanceof Map
-          ? watched.completion
-          : reconcilePendingWithDocument(content, watched.date, pendingMap, { prior }).completion;
-        synced = reconcilePlansWithAutoComplete(
-          content,
-          watched.date,
-          basePlans,
-          baseCompletion,
-          busy,
-          {
-            prior,
-            delayMs: this._autoCompleteDelayMs,
-            nowMs: this.now().getTime(),
-            pendingMap,
+          const pendingMap = this.getPendingAutoCompletes(watched.path);
+          const preEditContent = typeof watched.preEditContent === "string"
+            ? watched.preEditContent
+            : null;
+          const preEditSnap = preEditContent != null
+            ? planSnapshot(preEditContent, watched.date, { prior })
+            : null;
+          const basePlans = preEditSnap
+            ? mergePlanSnapshots(watched.previous, preEditSnap)
+            : watched.previous instanceof Map
+            ? watched.previous
+            : planSnapshot(content, watched.date, { prior });
+          const baseCompletion = watched.completion instanceof Map
+            ? watched.completion
+            : reconcilePendingWithDocument(preEditContent ?? content, watched.date, pendingMap, {
+                prior,
+                delayMs: this._autoCompleteDelayMs > 0 ? this._autoCompleteDelayMs : 0,
+                nowMs: this.now().getTime(),
+              }).completion;
+          synced = reconcilePlansWithAutoComplete(
+            content,
+            watched.date,
+            basePlans,
+            baseCompletion,
+            busy,
+            {
+              prior,
+              delayMs: this._autoCompleteDelayMs,
+              nowMs: this.now().getTime(),
+              pendingMap,
+            }
+          );
+          return { edits: synced.edits };
+        }, guard);
+        if (result.skippedProtected) return;
+        if (result.skippedConflict) {
+          if (result.reason && result.reason !== watched.lastNotice) {
+            new Notice(result.reason, 4000);
+            watched.lastNotice = result.reason;
           }
-        );
-        return { edits: synced.edits };
-      }, guard);
-      if (result.skippedProtected) return;
-      if (result.skippedConflict) {
-        if (result.reason && result.reason !== watched.lastNotice) {
-          new Notice(result.reason, 4000);
-          watched.lastNotice = result.reason;
+          return;
         }
-        return;
+        if (result.deferred) {
+          watched.retry = true;
+          return;
+        }
+      } finally {
+        this._applyingPlans = false;
       }
-      if (result.deferred) {
-        watched.retry = true;
-        return;
+      watched.snapshotRev = (watched.snapshotRev ?? 0) + 1;
+      watched.previous = synced.nextPlans;
+      watched.completion = synced.nextCompletion;
+      watched.lastDoc = null;
+      watched.preEditContent = null;
+      if (this._autoCompleteDelayMs > 0) {
+        this.setPendingAutoCompletes(watched.path, synced.nextPending);
       }
+      this._planSnapshots.set(watched.path, synced.nextPlans);
+      watched.retry = Boolean(synced.deferred);
+      this.scheduleAutoCompleteTimer(watched);
+      const message = synced.invalid.size
+        ? "以下待办保留计划时间，未写入时间轴：" + [...synced.invalid].join("、")
+        : "";
+      if (message && message !== watched.lastNotice) new Notice(message, 4000);
+      watched.lastNotice = message;
+      if (synced.edits.length) this.scheduleViewRefresh({ source: "diary" });
     } finally {
-      this._applyingPlans = false;
+      this._syncingPlans = false;
     }
-    watched.snapshotRev = (watched.snapshotRev ?? 0) + 1;
-    watched.previous = synced.nextPlans;
-    watched.completion = synced.nextCompletion;
-    if (this._autoCompleteDelayMs > 0) {
-      this.setPendingAutoCompletes(watched.path, synced.nextPending);
+  }
+
+  async readScreenTimeBindings() {
+    const { adapter } = this.app.vault;
+    const result = { pc: null, mobile: null, legacy: null };
+    if (!adapter?.read || !adapter?.exists) return result;
+    const readJson = async (relPath, rulesKey = null) => {
+      try {
+        if (!(await adapter.exists(relPath))) return { status: "missing", data: null };
+        const raw = await adapter.read(relPath);
+        const parsed = JSON.parse(String(raw || "").replace(/^\uFEFF/, ""));
+        if (!parsed || typeof parsed !== "object") return { status: "invalid", data: null };
+        if (parsed.schemaVersion !== undefined && parsed.schemaVersion !== 1) {
+          return { status: "invalid", data: null };
+        }
+        if (rulesKey && !Array.isArray(parsed[rulesKey]) && !Array.isArray(parsed.rules)) {
+          return { status: "invalid", data: null };
+        }
+        return { status: "ok", data: parsed };
+      } catch {
+        return { status: "invalid", data: null };
+      }
+    };
+    const [pcRes, mobileRes] = await Promise.all([
+      readJson("屏幕时间/item-bindings.pc.json", "pcRules"),
+      readJson("屏幕时间/item-bindings.mobile.json", "mobileRules"),
+    ]);
+    // Keep missing separate from corrupt/unsupported files so a broken device binding
+    // falls back to the ledger's own boundItem instead of reviving legacy rules.
+    result.pc = pcRes.status === "ok" ? pcRes.data : (pcRes.status === "invalid" ? { rules: [] } : null);
+    result.mobile = mobileRes.status === "ok" ? mobileRes.data : (mobileRes.status === "invalid" ? { rules: [] } : null);
+    if (pcRes.status === "missing" || mobileRes.status === "missing") {
+      const legacyRes = await readJson("屏幕时间/item-bindings.json");
+      if (legacyRes.status === "ok") {
+        const { pcRules, mobileRules } = legacyRes.data;
+        result.legacy = {};
+        if (pcRes.status === "missing" && Array.isArray(pcRules)) result.legacy.pcRules = pcRules;
+        if (mobileRes.status === "missing" && Array.isArray(mobileRules)) result.legacy.mobileRules = mobileRules;
+      }
     }
-    this._planSnapshots.set(watched.path, synced.nextPlans);
-    watched.retry = Boolean(synced.deferred);
-    this.scheduleAutoCompleteTimer(watched);
-    const message = synced.invalid.size
-      ? "以下待办保留计划时间，未写入时间轴：" + [...synced.invalid].join("、")
-      : "";
-    if (message && message !== watched.lastNotice) new Notice(message, 4000);
-    watched.lastNotice = message;
-    if (synced.edits.length) this.scheduleViewRefresh({ source: "diary" });
+    return result;
+  }
+
+  async readRawScreenLedgerPair(date) {
+    const pair = { pc: null, mobile: null };
+    const { adapter } = this.app.vault;
+    if (!adapter?.read || !adapter?.exists || !date) return pair;
+    const month = date.slice(0, 7);
+    await Promise.all(
+      ["pc", "mobile"].map(async (device) => {
+        const relPath = `屏幕时间/${month}/${date}.${device}.json`;
+        try {
+          if (!(await adapter.exists(relPath))) return;
+          pair[device] = await adapter.read(relPath);
+        } catch {
+          // Ignore transient read failures while recorder or sync updates the ledger.
+        }
+      })
+    );
+    return pair;
+  }
+
+  openReconcilePreviewForActiveOrToday() {
+    const activeFile =
+      this.app.workspace?.getActiveFile?.() ?? this._lastMarkdownView?.file ?? null;
+    const targetDate = this.getDiaryDateFromFile(activeFile) || formatDateKey(this.now());
+    return this.openReconcilePreviewForDate(targetDate);
+  }
+
+  async buildReconcilePreviewForDate(dateStr) {
+    const cleanDate = String(dateStr || "").trim();
+    if (!RE_DIARY_BASENAME.test(cleanDate) || dateKeyToDayIndex(cleanDate) == null) {
+      throw new Error("无效的日记日期：" + dateStr);
+    }
+    const resolved = this.resolveDiaryByDate(cleanDate);
+    if (resolved.status === "missing") {
+      throw new Error(`未找到 ${cleanDate} 的日记，无法执行一键收账。`);
+    }
+    if (resolved.status === "conflict") {
+      throw new Error(
+        "发现多份同日期日记，已中止收账：" + resolved.files.map((f) => f.path).join("、")
+      );
+    }
+    const file = resolved.file;
+    const protectedReason = this.getProtectionReason(file.path);
+    if (protectedReason) throw new Error(protectedReason);
+
+    const prevDate = this.prevDateOf(cleanDate);
+    const nextDate = this.nextDateOf(cleanDate);
+    const prevResolved = prevDate ? this.resolveDiaryByDate(prevDate) : { status: "missing" };
+    const nextResolved = nextDate ? this.resolveDiaryByDate(nextDate) : { status: "missing" };
+
+    const [snapshotContent, prevContent, nextContent, todayLedgers, prevLedgers, bindings] =
+      await Promise.all([
+        this.readDiary(file, true),
+        prevResolved.status === "found" ? this.readDiary(prevResolved.file, false) : Promise.resolve(undefined),
+        nextResolved.status === "found" ? this.readDiary(nextResolved.file, false) : Promise.resolve(undefined),
+        this.readRawScreenLedgerPair(cleanDate),
+        prevDate ? this.readRawScreenLedgerPair(prevDate) : Promise.resolve({ pc: null, mobile: null }),
+        this.readScreenTimeBindings(),
+      ]);
+
+    const result = reconcileDiaryTimeline({
+      content: snapshotContent,
+      date: cleanDate,
+      path: file.path,
+      prevDate,
+      prevContent,
+      nextDate,
+      nextContent,
+      pcLedger: todayLedgers.pc,
+      mobileLedger: todayLedgers.mobile,
+      prevPcLedger: prevLedgers.pc,
+      prevMobileLedger: prevLedgers.mobile,
+      pcBindings: bindings.pc,
+      mobileBindings: bindings.mobile,
+      legacyBindings: bindings.legacy,
+      rewritableItems: this.settings.rewritableItems,
+      categories: this.settings.categories,
+    });
+
+    return { file, date: cleanDate, snapshotContent, result };
+  }
+
+  async openReconcilePreviewForDate(dateStr) {
+    if (this._unloaded) return null;
+    try {
+      const payload = await this.buildReconcilePreviewForDate(dateStr);
+      if (this._unloaded) return null;
+      if (!payload.result.ok) {
+        new Notice("无法预览收账：" + (payload.result.reason || "底账或时间轴异常"), 4500);
+        return payload;
+      }
+      const modal = new ReconcilePreviewModal(this.app, this, payload);
+      modal.open();
+      return payload;
+    } catch (error) {
+      if (!this._unloaded) {
+        new Notice("时间轴收账预览失败：" + (error?.message || String(error)), 4500);
+      }
+      return null;
+    }
+  }
+
+  applyReconcileResult({ file, date, snapshotContent, result }) {
+    return this.runDiaryAction(async () => {
+      if (this._unloaded || !file || !result?.changed || !result.edits?.length) return false;
+      const prior = await this.resolvePriorForDate(date);
+      if (this._unloaded) return false;
+      const prevWatchedCompletion =
+        this._watchedDiary?.path === file.path && this._watchedDiary.completion instanceof Map
+          ? new Map(this._watchedDiary.completion)
+          : null;
+      const planTimer = this._planTimer;
+      this._applyingPlans = true;
+      let writeResult;
+      try {
+        writeResult = await this.changeDiary(
+          file,
+          (latest) => {
+            if (latest.replace(/\r\n/g, "\n") !== snapshotContent.replace(/\r\n/g, "\n")) {
+              return { edits: [], stale: true };
+            }
+            return { edits: result.edits, content: result.content };
+          },
+          () => !this._unloaded
+        );
+      } finally {
+        this._applyingPlans = false;
+      }
+      if (writeResult.stale) {
+        new Notice("日记内容在预览期间已发生变化，已中止写入，请重新打开收账预览。", 5000);
+        return false;
+      }
+      if (writeResult.skippedProtected || writeResult.skippedConflict) {
+        new Notice(writeResult.reason || "当前日记受保护或存在同名冲突，已跳过收账写入。", 4500);
+        return false;
+      }
+      if (writeResult.deferred) {
+        new Notice("日记编辑窗格存在冲突，收账写入已暂缓。", 4500);
+        return false;
+      }
+      // The vault path validates twice. Only a successful write supersedes this diary's queued sync.
+      if (this._watchedDiary?.path === file.path && this._planTimer === planTimer) this.clearPlanTimer();
+      const latestContent = writeResult.content ?? (await this.readDiary(file, false));
+      this.reconcileAutoCompleteAfterCommand(
+        file,
+        date,
+        snapshotContent,
+        latestContent,
+        prior,
+        prevWatchedCompletion
+      );
+      this.scheduleViewRefresh({ source: "diary" });
+      new Notice(`时间轴一键收账完成（更新 ${result.changedHours.length} 行）。`, 3500);
+      return true;
+    });
+  }
+
+  async readScreenLedgersForDates(dates, options = {}) {
+    const map = new Map();
+    const { adapter } = this.app.vault;
+    if (!adapter?.read || !adapter?.exists || !dates?.size) return map;
+    const bindings = options.bindings ?? (await this.readScreenTimeBindings());
+    const parseOpts = { bindings, categories: this.settings?.categories };
+    await Promise.all([...dates].map(async (date) => {
+      const month = date.slice(0, 7);
+      const pair = {};
+      for (const device of ["pc", "mobile"]) {
+        const path = `屏幕时间/${month}/${date}.${device}.json`;
+        try {
+          if (!await adapter.exists(path)) continue;
+          const parsed = parseScreenLedgerTimeline(await adapter.read(path), date, device, parseOpts);
+          if (parsed) pair[device] = parsed;
+        } catch {
+          // Ignore transient read errors while recorder or sync replaces the ledger.
+        }
+      }
+      if (pair.pc || pair.mobile) map.set(date, pair);
+    }));
+    return map;
   }
 
   async loadAllEnrichedDays() {
@@ -2300,7 +3022,24 @@ class JournalTimelinePlugin extends Plugin {
       tasks: readDiaryTodos(doc.content, doc.date).tasks,
       duplicates: doc.duplicates,
     }]));
-    const parsed = parseMultiDayLogs(docs).map((day) => {
+    const ledgerDates = new Set();
+    for (const doc of docs) {
+      if (!/\{[^}\n]+m\}/.test(doc.content)) continue;
+      ledgerDates.add(doc.date);
+      const idx = dateKeyToDayIndex(doc.date);
+      if (idx != null) {
+        const prev = dayIndexToDateKey(idx - 1);
+        const next = dayIndexToDateKey(idx + 1);
+        if (prev) ledgerDates.add(prev);
+        if (next) ledgerDates.add(next);
+      }
+    }
+    const screenLedgersByDate = await this.readScreenLedgersForDates(ledgerDates);
+    const transformDayEvents = createScreenLedgerTransformer(screenLedgersByDate);
+    const parsed = parseMultiDayLogs(
+      docs,
+      transformDayEvents ? { transformDayEvents } : undefined
+    ).map((day) => {
       const meta = metaByPath.get(day.path);
       const warnings = [...day.warnings];
       if (meta?.duplicates) {
@@ -2317,6 +3056,28 @@ class JournalTimelinePlugin extends Plugin {
     return enrichDaysWithCategories(parsed, this.settings.categories);
   }
 
+  async readMonthScreenLedgers(month) {
+    // JSON files need not be indexed as Obsidian notes. Read one day/device
+    // at a time so raw window titles never accumulate in the report input.
+    const { adapter } = this.app.vault;
+    const folder = "屏幕时间/" + month;
+    const ledgers = [];
+    if (!adapter?.list || !await adapter.exists(folder)) return ledgers;
+    const { files } = await adapter.list(folder);
+    for (const path of files) {
+      if (!path.startsWith(folder + "/")) continue;
+      const name = path.slice(folder.length + 1);
+      if (!name.startsWith(month + "-") || !/^\d{4}-\d{2}-\d{2}\.(pc|mobile)\.json$/.test(name)) continue;
+      try {
+        const ledger = readScreenLedger(await adapter.read(path), month, name);
+        if (ledger) ledgers.push(ledger);
+      } catch {
+        // A file may disappear while the recorder replaces it.
+      }
+    }
+    return ledgers;
+  }
+
   async exportMonthReportHtml(monthPrefix) {
     const cleanMonth = String(monthPrefix || "").trim();
     if (!RE_MONTH_KEY.test(cleanMonth)) {
@@ -2328,6 +3089,7 @@ class JournalTimelinePlugin extends Plugin {
     const payload = buildMonthExportPayload({
       month: cleanMonth,
       monthDays,
+      screenLedgers: await this.readMonthScreenLedgers(cleanMonth),
       categories: this.settings.categories,
       now,
       todayStr: formatDateKey(now),

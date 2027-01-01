@@ -117,8 +117,10 @@ const ALLOWED_EXTERNALS = new Set([
 
 const MODULES = [
   { id: "./core/parser.js", file: "src/core/parser.js" },
+  { id: "./core/screentime.js", file: "src/core/screentime.js" },
   { id: "./core/todo.js", file: "src/core/todo.js" },
   { id: "./core/stats.js", file: "src/core/stats.js" },
+  { id: "./core/reconcile.js", file: "src/core/reconcile.js" },
   { id: "./core/search.js", file: "src/core/search.js" },
   { id: "./core/svg.js", file: "src/core/svg.js" },
   { id: "./core/export.js", file: "src/core/export.js" },

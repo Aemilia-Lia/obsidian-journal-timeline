@@ -25,6 +25,19 @@ const RE_ACTUAL_END_LEGACY = /^([0-5]\d)\.([^\d.].*)$/;
 const RE_ACTUAL_START = /^([0-5]\d)(.+)$/;
 const RE_INTERPOLATED_EVENT = /^int(.+)$/;
 const RE_TRAILING_LINK_MARKER = /([1-9]\d?)([)）])$/;
+const RE_TRAILING_VAR_MARKER = /([A-Z])([)）])$/;
+const RE_VAR_REF_PREFIX = /^([A-Z])([)）])(?:([:：])(.+))?$/;
+
+const RE_TASK_CLOCK = "(?:[01]\\d|2[0-3]):?[0-5]\\d";
+const RE_TASK_RANGE = new RegExp("(" + RE_TASK_CLOCK + ")[ \\t]*[-.][ \\t]*(" + RE_TASK_CLOCK + ")$");
+const RE_TASK_END_POINT = new RegExp("\\.(" + RE_TASK_CLOCK + ")$");
+const RE_TASK_POINT = new RegExp("(" + RE_TASK_CLOCK + ")$");
+const RE_TASK_EXACT_RANGE = new RegExp("^(" + RE_TASK_CLOCK + ")[ \\t]*[-.][ \\t]*(" + RE_TASK_CLOCK + ")$");
+const RE_TASK_EXACT_END_POINT = new RegExp("^\\.(" + RE_TASK_CLOCK + ")$");
+const RE_TASK_EXACT_POINT = new RegExp("^(" + RE_TASK_CLOCK + ")$");
+const RE_TASK_TAG = /^(?:\[([^\]]+)\]|【([^】]+)】)[ \t]*/;
+const RE_TRAILING_REMINDER = /([ \t]*)([(（][Tt](?:[=＝](\d+))?)$/;
+const MAX_REMINDER_LEAD_MINUTES = 720;
 
 const SLEEP_TITLE_SET = new Set(["睡觉", "上床", "入睡", "就寝", "睡眠"]);
 
@@ -54,6 +67,313 @@ function stripTrailingLinkMarker(text) {
     rawMarker,
     markerId: m[1],
   };
+}
+
+function stripTrailingVarMarker(text) {
+  const input = String(text || "");
+  const m = RE_TRAILING_VAR_MARKER.exec(input);
+  if (!m) {
+    return { cleanPrefix: input, varDef: null, rawVar: "" };
+  }
+  const rawVar = m[0];
+  const cleanPrefix = input.slice(0, input.length - rawVar.length);
+  if (!cleanPrefix.trim() || hasUnmatchedOpenParen(cleanPrefix)) {
+    return { cleanPrefix: input, varDef: null, rawVar: "" };
+  }
+  return {
+    cleanPrefix,
+    varDef: m[1],
+    rawVar,
+  };
+}
+
+function parseVarRefPrefix(text) {
+  const m = RE_VAR_REF_PREFIX.exec(String(text || ""));
+  if (!m) return null;
+  return {
+    varRef: m[1],
+    rawVarRef: m[1] + m[2],
+    varRefSep: m[3] || "",
+    varRefSub: m[4] || "",
+  };
+}
+
+function stripTitleVarAndQuote(rawText) {
+  let text = String(rawText || "").trim();
+  let varDef = null;
+  let varDefRaw = "";
+  const v = stripTrailingVarMarker(text);
+  if (v.varDef) {
+    text = v.cleanPrefix.trimEnd();
+    varDef = v.varDef;
+    varDefRaw = v.rawVar;
+  }
+  let disambigQuoteRaw = "";
+  if (/\d'$/.test(text)) {
+    text = text.slice(0, -1);
+    disambigQuoteRaw = "'";
+  }
+  const ref = parseVarRefPrefix(text);
+  return {
+    title: text,
+    varDef,
+    varDefRaw,
+    disambigQuoteRaw,
+    varRef: ref ? ref.varRef : null,
+    varRefRaw: ref ? ref.rawVarRef : "",
+    varRefSep: ref ? ref.varRefSep : "",
+    varRefSub: ref ? ref.varRefSub : "",
+  };
+}
+
+function stripTrailingReminder(text) {
+  const input = String(text || "").trimEnd();
+  const match = RE_TRAILING_REMINDER.exec(input);
+  if (!match) {
+    return { cleanBody: input, reminder: null, reminderSpan: null, rawReminderSuffix: "" };
+  }
+  const cleanBody = input.slice(0, match.index);
+  if (!cleanBody.trim()) {
+    return { cleanBody: input, reminder: null, reminderSpan: null, rawReminderSuffix: "" };
+  }
+  const leadMinutes = match[3] != null ? Number(match[3]) : 1;
+  if (!Number.isSafeInteger(leadMinutes) || leadMinutes < 0 || leadMinutes > MAX_REMINDER_LEAD_MINUTES) {
+    return { cleanBody: input, reminder: null, reminderSpan: null, rawReminderSuffix: "" };
+  }
+  const leadingWs = match[1] || "";
+  const tokenText = match[2];
+  const tokenStart = match.index + leadingWs.length;
+  return {
+    cleanBody,
+    reminder: { leadMinutes, raw: tokenText },
+    reminderSpan: { from: tokenStart, to: tokenStart + tokenText.length },
+    rawReminderSuffix: input.slice(match.index),
+  };
+}
+
+function parseClockPlanSpec(spec) {
+  const s = String(spec || "").trim();
+  if (!s) return null;
+  let m = RE_TASK_EXACT_RANGE.exec(s);
+  if (m) {
+    const start = parseClockMinutes(m[1]);
+    const end = parseClockMinutes(m[2]);
+    if (end <= start) return null;
+    return { start, end, raw: s };
+  }
+  m = RE_TASK_EXACT_END_POINT.exec(s);
+  if (m) {
+    return { start: null, end: parseClockMinutes(m[1]), raw: s };
+  }
+  m = RE_TASK_EXACT_POINT.exec(s);
+  if (m) {
+    return { start: parseClockMinutes(m[1]), end: null, raw: s };
+  }
+  return null;
+}
+
+function splitMultiBoundPlan(input) {
+  const eqMatch = /[=＝]([^=＝]*)$/.exec(input);
+  if (!eqMatch) return null;
+  const left = input.slice(0, eqMatch.index).trimEnd();
+  let cur = left;
+  const markers = [];
+  while (true) {
+    const stripped = stripTrailingLinkMarker(cur);
+    if (!stripped.marker) break;
+    markers.push({ marker: stripped.marker, rawMarker: stripped.rawMarker });
+    cur = stripped.cleanPrefix;
+  }
+  if (!markers.length) return null;
+  const baseTitle = cur.trimEnd();
+  if (!baseTitle.trim()) return null;
+
+  markers.reverse();
+  const suffixOffset = baseTitle.length;
+  const rawSuffix = input.slice(suffixOffset);
+  const right = eqMatch[1].trim();
+  const uniqueMarkers = new Set(markers.map((item) => item.marker));
+  const hasDuplicates = uniqueMarkers.size !== markers.length;
+
+  if (hasDuplicates || !right || !/[)）]$/.test(right)) {
+    return {
+      title: baseTitle,
+      plan: null,
+      plans: [],
+      planSpan: null,
+      rawSuffix,
+    };
+  }
+
+  const parts = right.slice(0, -1).split(/[)）]/);
+  if (parts.length !== markers.length) {
+    return {
+      title: baseTitle,
+      plan: null,
+      plans: [],
+      planSpan: null,
+      rawSuffix,
+    };
+  }
+
+  const plans = [];
+  for (let i = 0; i < parts.length; i++) {
+    const parsed = parseClockPlanSpec(parts[i]);
+    if (!parsed) {
+      return {
+        title: baseTitle,
+        plan: null,
+        plans: [],
+        planSpan: null,
+        rawSuffix,
+      };
+    }
+    plans.push({
+      linkMarker: markers[i].marker,
+      start: parsed.start,
+      end: parsed.end,
+      raw: parsed.raw,
+    });
+  }
+
+  return {
+    title: baseTitle,
+    plan: {
+      start: plans[0].start,
+      end: plans[0].end,
+      linkMarker: plans[0].linkMarker,
+      raw: rawSuffix,
+      offset: suffixOffset,
+    },
+    plans,
+    planSpan: { offset: suffixOffset, length: rawSuffix.length },
+    rawSuffix,
+  };
+}
+
+function splitTaskPlan(text) {
+  const input = String(text || "").trimEnd();
+  const multi = splitMultiBoundPlan(input);
+  if (multi) return multi;
+
+  const trySingleClock = (regex, extractTimes) => {
+    const match = regex.exec(input);
+    if (!match) return null;
+    const beforeClock = input.slice(0, match.index).trimEnd();
+    if (!beforeClock) return null;
+    const stripped = stripTrailingLinkMarker(beforeClock);
+    const titleCandidate = stripped.marker ? stripped.cleanPrefix.trimEnd() : beforeClock;
+    if (!titleCandidate || (!stripped.marker && /[\dVv.:：/\\-]$/.test(titleCandidate))) return null;
+    const times = extractTimes(match);
+    if (!times) return { title: input, plan: null, plans: [], planSpan: null, rawSuffix: "" };
+    const spanOffset = stripped.marker ? stripped.cleanPrefix.length : match.index;
+    const rawSuffix = input.slice(spanOffset);
+    const singlePlan = {
+      start: times.start,
+      end: times.end,
+      raw: match[0],
+      offset: spanOffset,
+    };
+    const planItem = {
+      linkMarker: stripped.marker || null,
+      start: times.start,
+      end: times.end,
+      raw: match[0],
+    };
+    return {
+      title: titleCandidate,
+      plan: singlePlan,
+      plans: [planItem],
+      planSpan: { offset: spanOffset, length: rawSuffix.length },
+      rawSuffix,
+    };
+  };
+
+  const rangeRes = trySingleClock(RE_TASK_RANGE, (m) => {
+    const start = parseClockMinutes(m[1]);
+    const end = parseClockMinutes(m[2]);
+    return end > start ? { start, end } : null;
+  });
+  if (rangeRes) return rangeRes;
+
+  const endRes = trySingleClock(RE_TASK_END_POINT, (m) => ({
+    start: null,
+    end: parseClockMinutes(m[1]),
+  }));
+  if (endRes) return endRes;
+
+  const pointRes = trySingleClock(RE_TASK_POINT, (m) => ({
+    start: parseClockMinutes(m[1]),
+    end: null,
+  }));
+  if (pointRes) return pointRes;
+
+  const bareMarker = stripTrailingLinkMarker(input);
+  if (bareMarker.marker) {
+    const titleCandidate = bareMarker.cleanPrefix.trimEnd();
+    if (titleCandidate) {
+      const spanOffset = bareMarker.cleanPrefix.length;
+      const rawSuffix = input.slice(spanOffset);
+      return {
+        title: titleCandidate,
+        plan: null,
+        plans: [],
+        planSpan: { offset: spanOffset, length: rawSuffix.length },
+        rawSuffix,
+      };
+    }
+  }
+
+  return { title: input, plan: null, plans: [], planSpan: null, rawSuffix: "" };
+}
+
+function isRecognizedTaskPrefixTag(tag) {
+  if (!tag) return false;
+  if (tag === "每日" || tag === "日") return true;
+  const fractionMatch = /^(\d+)\s*\/\s*(\d+)$/.exec(tag);
+  if (fractionMatch) {
+    const rem = Number(fractionMatch[1]);
+    const per = Number(fractionMatch[2]);
+    if (Number.isSafeInteger(per) && per >= 2 && Number.isSafeInteger(rem) && rem >= 1 && rem <= per) {
+      return true;
+    }
+  }
+  const countdownMatch = /^(\d+)$/.exec(tag);
+  if (countdownMatch) {
+    const num = Number(countdownMatch[1]);
+    if (Number.isSafeInteger(num) && num >= 1) return true;
+  }
+  if (dateKeyToDayIndex(tag) != null) return true;
+  if (/^\d{2}-\d{2}$/.test(tag) && dateKeyToDayIndex("2000-" + tag) != null) return true;
+  return false;
+}
+
+function extractTaskVarDefs(lines, section) {
+  if (!section || !section.found || !Array.isArray(section.taskLines) || !section.taskLines.length) {
+    return [];
+  }
+  const seeds = [];
+  for (const lineNumber of section.taskLines) {
+    const line = lines[lineNumber];
+    const match = RE_TASK_LINE.exec(line || "");
+    if (!match || !match[3].trim()) continue;
+    const text = match[3];
+    const tagMatch = RE_TASK_TAG.exec(text);
+    const tag = (tagMatch?.[1] ?? tagMatch?.[2] ?? "").trim();
+    const prefixLength = isRecognizedTaskPrefixTag(tag) ? tagMatch[0].length : 0;
+    const rawBody = text.slice(prefixLength);
+    const { cleanBody } = stripTrailingReminder(rawBody);
+    const { title: rawTitle } = splitTaskPlan(cleanBody);
+    if (!rawTitle || !rawTitle.trim()) continue;
+    const parsed = stripTitleVarAndQuote(rawTitle);
+    if (!parsed.varDef && !parsed.varRef) continue;
+    seeds.push({
+      lineNumber,
+      raw: rawTitle.trim(),
+      ...parsed,
+    });
+  }
+  return seeds;
 }
 
 function formatEventDisplayTitle(ev) {
@@ -259,8 +579,46 @@ function extractSubTitle(title) {
   return index > 0 ? text.slice(index + 1).trim() : "";
 }
 
+// Consume the whole minute group before interpreting any outer plan syntax.
+function minuteParts(title) {
+  if (!title.startsWith("{") || !title.endsWith("}")) return null;
+  const parts = [];
+  let offset = 1;
+  for (const raw of title.slice(1, -1).split("/")) {
+    const numMatch = /(\d+)m$/.exec(raw);
+    if (!numMatch || numMatch.index <= 0) return null;
+    const stem = raw.slice(0, numMatch.index);
+    if (stem.endsWith("-")) return null;
+    const labelMatch = /^([^\s#+/{}]+)(#[^\s#+/{}]+)?$/.exec(stem);
+    if (!labelMatch) return null;
+    const [, rawName, tag = ""] = labelMatch;
+    const vq = stripTitleVarAndQuote(rawName);
+    if (!vq.title || /^\d+$/.test(vq.title)) return null;
+    const minutes = Number(numMatch[1]);
+    if (!Number.isSafeInteger(minutes) || minutes < 1) return null;
+    parts.push({
+      title: vq.title,
+      varDef: vq.varDef,
+      varDefRaw: vq.varDefRaw,
+      disambigQuoteRaw: vq.disambigQuoteRaw,
+      varRef: vq.varRef,
+      varRefRaw: vq.varRefRaw,
+      varRefSep: vq.varRefSep,
+      varRefSub: vq.varRefSub,
+      inlineCategory: tag.slice(1) || null,
+      durationMin: minutes,
+      offset,
+      length: raw.length,
+      tagLength: tag.length,
+    });
+    offset += raw.length + 1;
+  }
+  return parts;
+}
+
 function splitDualSubProjectTitle(title) {
   const text = String(title || "").trim();
+  if (text.startsWith("{")) return null;
   const colonIdx = text.search(/[:：]/);
   if (colonIdx <= 0) return null;
   const mainPart = text.slice(0, colonIdx);
@@ -280,47 +638,88 @@ function logicalEvents(events) {
   return [...new Set(events.map((ev) => ev.sourceEvent || ev))];
 }
 
-function expandDualSubProjectEvents(events, dayBaseAbs) {
+function expandEvents(events, dayBaseAbs, warnings) {
   const expanded = [];
-  for (const ev of events || []) {
-    const pair = splitDualSubProjectTitle(ev.title);
-    if (!pair || !(ev.durationMin >= 2) || ev.startAbs == null || ev.endAbs == null) {
-      expanded.push(ev);
+  for (const ev of events) {
+    const parts = Array.isArray(ev.minuteParts) ? ev.minuteParts : minuteParts(ev.title);
+    const pair = parts ? null : splitDualSubProjectTitle(ev.title);
+    if (!parts && (!pair || ev.durationMin < 2)) {
+      if (ev.minuteParts !== undefined) {
+        const cleanEv = { ...ev };
+        delete cleanEv.minuteParts;
+        expanded.push(cleanEv);
+      } else {
+        expanded.push(ev);
+      }
       continue;
     }
-    const firstDur = Math.floor(ev.durationMin / 2);
-    const secondDur = ev.durationMin - firstDur;
-    const midAbs = ev.startAbs + firstDur;
-
-    const makeHalf = (title, hStartAbs, hEndAbs, dur, isFirst) => {
-      const startCrossDay = hStartAbs < dayBaseAbs;
-      const endCrossDay = hEndAbs < dayBaseAbs;
-      return {
-        ...ev,
-        title,
-        sourceTitle: ev.title,
-        sourceEvent: ev,
-        startAbs: hStartAbs,
-        endAbs: hEndAbs,
-        startMinOfDay: startCrossDay ? 0 : hStartAbs - dayBaseAbs,
-        endMinOfDay: hEndAbs <= dayBaseAbs ? 0 : hEndAbs - dayBaseAbs,
-        durationMin: dur,
-        crossDay: startCrossDay,
-        startLabel: (startCrossDay ? "前日 " : "") + formatHHmm(hStartAbs),
-        endLabel: (endCrossDay ? "前日 " : "") + formatHHmm(hEndAbs),
-        planStartMin: isFirst ? ev.planStartMin : null,
-        planStartAbs: isFirst ? ev.planStartAbs : null,
-        planStartDelta: isFirst ? ev.planStartDelta : null,
-        planEndMin: isFirst ? null : ev.planEndMin,
-        planEndAbs: isFirst ? null : ev.planEndAbs,
-        planEndDelta: isFirst ? null : ev.planEndDelta,
-      };
-    };
-
-    expanded.push(
-      makeHalf(pair[0], ev.startAbs, midAbs, firstDur, true),
-      makeHalf(pair[1], midAbs, ev.endAbs, secondDur, false)
-    );
+    const items = parts || [
+      { title: pair[0], durationMin: Math.floor(ev.durationMin / 2) },
+      { title: pair[1], durationMin: Math.ceil(ev.durationMin / 2) },
+    ];
+    const total = items.reduce((sum, item) => sum + item.durationMin, 0);
+    if (total > ev.durationMin) {
+      warnings.push({ date: ev.originDate, lineNumber: ev.lineNumber, raw: ev.raw,
+        hour: Math.floor(((ev.startAbs % 1440 + 1440) % 1440) / 60),
+        reason: "分钟构成合计 " + total + " 分钟，超过实际跨度 " + ev.durationMin + " 分钟，已截断至主段终点" });
+    }
+    const minuteGroup = parts
+      ? {
+          date: ev.date,
+          originDate: ev.originDate,
+          lineNumber: ev.lineNumber,
+          ...(ev.closeLineNumber != null ? { closeLineNumber: ev.closeLineNumber } : {}),
+          raw: ev.raw,
+          startAbs: ev.startAbs,
+          endAbs: ev.endAbs,
+          durationMin: ev.durationMin,
+          declaredTotalMin: total,
+          titles: parts.map((item) => item.title),
+          parts: parts.map((item) => ({ title: item.title, durationMin: item.durationMin })),
+          partCategories: parts
+            .filter((item) => item.inlineCategory)
+            .map((item) => ({ title: item.title, inlineCategory: item.inlineCategory })),
+          linkMarker: ev.linkMarker || null,
+          inlineCategory: ev.inlineCategory || null,
+          planStartMin: ev.planStartMin ?? null,
+          planStartAbs: ev.planStartAbs ?? null,
+          planStartDelta: ev.planStartDelta ?? null,
+          planEndMin: ev.planEndMin ?? null,
+          planEndAbs: ev.planEndAbs ?? null,
+          planEndDelta: ev.planEndDelta ?? null,
+          isInterpolated: Boolean(ev.isInterpolated),
+        }
+      : null;
+    const baseEv = ev.minuteParts !== undefined ? (() => { const copy = { ...ev }; delete copy.minuteParts; return copy; })() : ev;
+    let startAbs = ev.startAbs;
+    for (const item of items) {
+      if (startAbs >= ev.endAbs) break;
+      const endAbs = Math.min(ev.endAbs, startAbs + item.durationMin);
+      const first = startAbs === ev.startAbs;
+      const last = item === items[items.length - 1] || endAbs === ev.endAbs;
+      const crossDay = startAbs < dayBaseAbs;
+      expanded.push({
+        ...baseEv,
+        // Only legacy halves share the parent. Minute items own their coverage slices.
+        ...(pair ? { sourceTitle: ev.title, sourceEvent: baseEv } : { isMinutePart: true, minuteGroup }),
+        title: item.title,
+        inlineCategory: item.inlineCategory || ev.inlineCategory,
+        startAbs, endAbs, crossDay,
+        startMinOfDay: Math.max(0, startAbs - dayBaseAbs),
+        endMinOfDay: Math.max(0, endAbs - dayBaseAbs),
+        durationMin: endAbs - startAbs,
+        startLabel: (crossDay ? "前日 " : "") + formatHHmm(startAbs),
+        endLabel: (endAbs < dayBaseAbs ? "前日 " : "") + formatHHmm(endAbs),
+        // The plan belongs to the outer interval, including any trailing blank.
+        planStartMin: first ? ev.planStartMin : null,
+        planStartAbs: first ? ev.planStartAbs : null,
+        planStartDelta: first ? ev.planStartDelta : null,
+        planEndMin: last ? ev.planEndMin : null,
+        planEndAbs: last ? ev.planEndAbs : null,
+        planEndDelta: last ? ev.planEndDelta : null,
+      });
+      startAbs = endAbs;
+    }
   }
   return expanded;
 }
@@ -411,8 +810,17 @@ function splitPlanSuffix(body) {
     }
   }
 
+  const vq = stripTitleVarAndQuote(text);
+
   return {
-    title: text.trim(),
+    title: vq.title,
+    varDef: vq.varDef,
+    varDefRaw: vq.varDefRaw,
+    disambigQuoteRaw: vq.disambigQuoteRaw,
+    varRef: vq.varRef,
+    varRefRaw: vq.varRefRaw,
+    varRefSep: vq.varRefSep,
+    varRefSub: vq.varRefSub,
     inlineCategory,
     tagRaw,
     planStartMin,
@@ -425,6 +833,19 @@ function splitPlanSuffix(body) {
 }
 
 function splitActualSuffix(body) {
+  if (body.startsWith("{")) {
+    const end = body.indexOf("}");
+    const title = body.slice(0, end + 1);
+    const parts = minuteParts(title);
+    if (!parts) return { reason: "分钟构成格式有误，须写为 {事项名#分类正整数m/事项名正整数m}" };
+    // A single placeholder keeps internal tags, punctuation and numbers opaque.
+    const outer = splitActualSuffix("}" + body.slice(end + 1));
+    if (outer.reason) return outer;
+    if (outer.title !== "}" || outer.varDef || outer.varRef || outer.disambigQuoteRaw) {
+      return { reason: "分钟构成后缀格式有误" };
+    }
+    return { ...outer, title, minuteParts: parts };
+  }
   const suffix = splitPlanSuffix(body);
   const rawBody = String(body || "");
   const arrows = [];
@@ -447,14 +868,23 @@ function splitActualSuffix(body) {
   ) {
     return { reason: arrow + " 不能与绑定序号混用" };
   }
-  if (!suffix.title.endsWith(arrow) || suffix.title.includes("#")) {
+  if (!suffix.title.endsWith(arrow) || suffix.title.includes("#") || suffix.varDef || suffix.disambigQuoteRaw) {
     return { reason: arrow + " 须紧跟事项名称，位于计划时间和标签之前" };
   }
+  const beforeArrow = suffix.title.slice(0, -1);
+  const vq = stripTitleVarAndQuote(beforeArrow);
   return {
     ...suffix,
     upRef: arrow === "↑",
     downRef: arrow === "↓",
-    title: suffix.title.slice(0, -1),
+    title: vq.title,
+    varDef: vq.varDef,
+    varDefRaw: vq.varDefRaw,
+    disambigQuoteRaw: vq.disambigQuoteRaw,
+    varRef: vq.varRef,
+    varRefRaw: vq.varRefRaw,
+    varRefSep: vq.varRefSep,
+    varRefSub: vq.varRefSub,
   };
 }
 
@@ -484,6 +914,316 @@ function splitCompanionSegments(rest) {
   return { main, companions, isCompanionOnly };
 }
 
+function parseReconcileSpec(inner, innerOffset) {
+  if (typeof inner !== "string") return null;
+  if (/\s|[{}]/.test(inner)) return null;
+  if (inner === "") {
+    return {
+      items: [],
+      hintEntries: [],
+      transformEntries: [],
+      sepOffset: null,
+      varDefWarning: null,
+      specError: null,
+    };
+  }
+
+  let sepIdx = -1;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === ";" || ch === "；") {
+      if (sepIdx !== -1) {
+        return {
+          items: [],
+          hintEntries: [],
+          transformEntries: [],
+          sepOffset: null,
+          varDefWarning: null,
+          specError: "收账占位花括号内最多允许一个分号分隔优先级区与替换区",
+        };
+      }
+      sepIdx = i;
+    }
+  }
+
+  const sections =
+    sepIdx >= 0
+      ? [
+          { zone: "priority", text: inner.slice(0, sepIdx), offset: innerOffset },
+          { zone: "transform", text: inner.slice(sepIdx + 1), offset: innerOffset + sepIdx + 1 },
+        ]
+      : [{ zone: "mixed", text: inner, offset: innerOffset }];
+
+  const items = [];
+  const hintEntries = [];
+  const transformEntries = [];
+  let varDefWarning = null;
+  let specError = null;
+
+  const parseOperand = (rawOperand, opOffset) => {
+    if (!rawOperand || /^\d+m$/.test(rawOperand) || /(?:^|\D)0m$|-\d+m$/.test(rawOperand) || /[#{}↑↓/+]/.test(rawOperand)) {
+      return null;
+    }
+    const vq = stripTitleVarAndQuote(rawOperand);
+    if (!vq.title) return null;
+    if (vq.varDef && !varDefWarning) {
+      varDefWarning = "不允许在收账占位内定义变量 " + vq.varDefRaw;
+    }
+    return {
+      ...vq,
+      offset: opOffset,
+      length: rawOperand.length,
+    };
+  };
+
+  for (const sec of sections) {
+    if (!sec.text) continue;
+    const rawParts = sec.text.split(/[,，]/);
+    let cursor = sec.offset;
+    for (const part of rawParts) {
+      const partOffset = cursor;
+      cursor += part.length + 1;
+      if (!part) {
+        specError = specError || "收账占位花括号内存在空条目";
+        continue;
+      }
+      if (/^\d+m$/.test(part) || /(?:^|\D)0m$|-\d+m$/.test(part) || /[#{}↑↓/]/.test(part)) {
+        return null;
+      }
+
+      // Check rename / blank arrow (`A>B`, `A→B`, `A>+`, `A→+`)
+      let arrowIdx = -1;
+      let arrowCount = 0;
+      for (let i = 0; i < part.length; i++) {
+        if (part[i] === ">" || part[i] === "→") {
+          if (arrowIdx === -1) arrowIdx = i;
+          arrowCount++;
+        }
+      }
+      if (arrowCount > 1) {
+        specError = specError || `替换指令「${part}」格式有误`;
+        continue;
+      }
+      if (arrowIdx >= 0) {
+        const srcRaw = part.slice(0, arrowIdx);
+        const dstRaw = part.slice(arrowIdx + 1);
+        if (!srcRaw || !dstRaw || srcRaw.startsWith("-") || srcRaw.startsWith("=")) {
+          specError = specError || `替换指令「${part}」缺少源事项或目标事项`;
+          continue;
+        }
+        if (dstRaw === "+") {
+          const targetEntry = parseOperand(srcRaw, partOffset);
+          if (!targetEntry) {
+            specError = specError || `留空指令「${part}」事项名格式有误`;
+            continue;
+          }
+          transformEntries.push({
+            op: "blank",
+            raw: part,
+            offset: partOffset,
+            length: part.length,
+            opSpans: [{ from: partOffset + arrowIdx, to: partOffset + part.length }],
+            targetEntry,
+          });
+          continue;
+        }
+        if (dstRaw.startsWith("-") || dstRaw.startsWith("=")) {
+          specError = specError || `替换指令「${part}」目标事项格式有误`;
+          continue;
+        }
+        const sourceEntry = parseOperand(srcRaw, partOffset);
+        const targetEntry = parseOperand(dstRaw, partOffset + arrowIdx + 1);
+        if (!sourceEntry || !targetEntry) {
+          specError = specError || `替换指令「${part}」事项名格式有误`;
+          continue;
+        }
+        transformEntries.push({
+          op: "rename",
+          raw: part,
+          offset: partOffset,
+          length: part.length,
+          opSpans: [{ from: partOffset + arrowIdx, to: partOffset + arrowIdx + 1 }],
+          sourceEntry,
+          targetEntry,
+        });
+        continue;
+      }
+
+      // Check blank prefix `-A`
+      if (part.startsWith("-")) {
+        const dstRaw = part.slice(1);
+        if (!dstRaw || dstRaw.startsWith("-") || dstRaw.startsWith("=")) {
+          specError = specError || `留空指令「${part}」缺少事项名`;
+          continue;
+        }
+        const targetEntry = parseOperand(dstRaw, partOffset + 1);
+        if (!targetEntry) {
+          specError = specError || `留空指令「${part}」事项名格式有误`;
+          continue;
+        }
+        transformEntries.push({
+          op: "blank",
+          raw: part,
+          offset: partOffset,
+          length: part.length,
+          opSpans: [{ from: partOffset, to: partOffset + 1 }],
+          targetEntry,
+        });
+        continue;
+      }
+
+      // Check refine prefix `=A:子` or `=A:子:二级`
+      if (part.startsWith("=")) {
+        const dstRaw = part.slice(1);
+        if (!dstRaw || dstRaw.startsWith("-") || dstRaw.startsWith("=")) {
+          specError = specError || `细化指令「${part}」缺少目标事项`;
+          continue;
+        }
+        const targetEntry = parseOperand(dstRaw, partOffset + 1);
+        if (!targetEntry) {
+          specError = specError || `细化指令「${part}」目标事项格式有误`;
+          continue;
+        }
+        if (!/[:：]/.test(targetEntry.title)) {
+          specError = specError || `细化指令「${part}」须包含子事项冒号（如 =主事项:子事项）`;
+          continue;
+        }
+        transformEntries.push({
+          op: "refine",
+          raw: part,
+          offset: partOffset,
+          length: part.length,
+          opSpans: [{ from: partOffset, to: partOffset + 1 }],
+          targetEntry,
+        });
+        continue;
+      }
+
+      // Plain priority hint entry
+      if (sec.zone === "transform") {
+        specError = specError || `分号右侧「${part}」须使用替换或留空指令（-A、=A:子、A>B）`;
+        continue;
+      }
+      const entry = parseOperand(part, partOffset);
+      if (!entry) return null;
+      items.push(entry.title);
+      hintEntries.push(entry);
+    }
+  }
+
+  return {
+    items,
+    hintEntries,
+    transformEntries,
+    sepOffset: sepIdx >= 0 ? innerOffset + sepIdx : null,
+    varDefWarning,
+    specError,
+  };
+}
+
+function parseReconcilePlaceholder(raw, hour) {
+  let m = /^int\{([^{}\s]*)\}$/.exec(raw);
+  if (m) {
+    const spec = parseReconcileSpec(m[1], 4);
+    if (!spec) return null;
+    const err = spec.specError || spec.varDefWarning || null;
+    return {
+      kind: "warning",
+      isBareInt: true,
+      isReconcilePlaceholder: true,
+      placeholderKind: "bare-int",
+      placeholderInvalid: Boolean(err),
+      actualRaw: "int",
+      actualStartMin: null,
+      actualEndMin: null,
+      priorityHints: spec.items,
+      hintEntries: spec.hintEntries,
+      transformEntries: spec.transformEntries,
+      sepOffset: spec.sepOffset,
+      varDefWarning: err,
+      hour,
+      raw,
+      reason: err || "待收账优先级占位 int",
+    };
+  }
+  m = /^([0-5]\d)\.([0-5]\d)\{([^{}\s]*)\}$/.exec(raw);
+  if (m) {
+    const actualRaw = m[1] + "." + m[2];
+    const spec = parseReconcileSpec(m[3], actualRaw.length + 1);
+    if (!spec) return null;
+    const err = spec.specError || spec.varDefWarning || null;
+    return {
+      kind: "warning",
+      isBareInt: false,
+      isReconcilePlaceholder: true,
+      placeholderKind: "range",
+      placeholderInvalid: Boolean(err),
+      actualRaw,
+      actualStartMin: Number(m[1]),
+      actualEndMin: Number(m[2]),
+      priorityHints: spec.items,
+      hintEntries: spec.hintEntries,
+      transformEntries: spec.transformEntries,
+      sepOffset: spec.sepOffset,
+      varDefWarning: err,
+      hour,
+      raw,
+      reason: err || "待收账时段占位",
+    };
+  }
+  m = /^\.([0-5]\d)\{([^{}\s]*)\}$/.exec(raw);
+  if (m) {
+    const actualRaw = "." + m[1];
+    const spec = parseReconcileSpec(m[2], actualRaw.length + 1);
+    if (!spec) return null;
+    const err = spec.specError || spec.varDefWarning || null;
+    return {
+      kind: "warning",
+      isBareInt: false,
+      isReconcilePlaceholder: true,
+      placeholderKind: "end",
+      placeholderInvalid: Boolean(err),
+      actualRaw,
+      actualStartMin: null,
+      actualEndMin: Number(m[1]),
+      priorityHints: spec.items,
+      hintEntries: spec.hintEntries,
+      transformEntries: spec.transformEntries,
+      sepOffset: spec.sepOffset,
+      varDefWarning: err,
+      hour,
+      raw,
+      reason: err || "待收账时段占位",
+    };
+  }
+  m = /^([0-5]\d)\{([^{}\s]*)\}$/.exec(raw);
+  if (m) {
+    const actualRaw = m[1];
+    const spec = parseReconcileSpec(m[2], actualRaw.length + 1);
+    if (!spec) return null;
+    const err = spec.specError || spec.varDefWarning || null;
+    return {
+      kind: "warning",
+      isBareInt: false,
+      isReconcilePlaceholder: true,
+      placeholderKind: "open",
+      placeholderInvalid: Boolean(err),
+      actualRaw,
+      actualStartMin: Number(m[1]),
+      actualEndMin: null,
+      priorityHints: spec.items,
+      hintEntries: spec.hintEntries,
+      transformEntries: spec.transformEntries,
+      sepOffset: spec.sepOffset,
+      varDefWarning: err,
+      hour,
+      raw,
+      reason: err || "待收账时段占位",
+    };
+  }
+  return null;
+}
+
 function parseEventToken(token, hour) {
   const raw = String(token || "").trim();
   if (!raw) return null;
@@ -491,6 +1231,17 @@ function parseEventToken(token, hour) {
   if (raw === "int") {
     return {
       kind: "warning",
+      isBareInt: true,
+      isReconcilePlaceholder: true,
+      placeholderKind: "bare-int",
+      placeholderInvalid: false,
+      actualRaw: "int",
+      actualStartMin: null,
+      actualEndMin: null,
+      priorityHints: [],
+      hintEntries: [],
+      transformEntries: [],
+      sepOffset: null,
       hour,
       raw,
       reason: "空插值时间戳，缺少事项名称",
@@ -499,7 +1250,11 @@ function parseEventToken(token, hour) {
   const intMatch = RE_INTERPOLATED_EVENT.exec(raw);
   if (intMatch) {
     const split = splitCompanionSegments(intMatch[1]);
-    if (split.reason) return { kind: "warning", hour, raw, reason: split.reason };
+    if (split.reason) {
+      const placeholder = parseReconcilePlaceholder(raw, hour);
+      if (placeholder) return placeholder;
+      return { kind: "warning", hour, raw, reason: split.reason };
+    }
     if (split.isCompanionOnly) {
       return {
         kind: "companion-event",
@@ -526,8 +1281,24 @@ function parseEventToken(token, hour) {
   }
 
   if (!/^[\d.]/.test(raw) && !raw.includes("↑") && !raw.includes("↓") && !raw.includes("+")) {
-    const suffix = splitPlanSuffix(raw);
+    const suffix = raw.startsWith("{") ? splitActualSuffix(raw) : splitPlanSuffix(raw);
     if (suffix.title && suffix.planRaw) return { kind: "plan-only", hour, raw, ...suffix };
+  }
+
+  // Omitted-start minute group `{A10m/B5m}` (inherits previous closed event's end time, replacing `mm{...}` / `int{...}`)
+  if (raw.startsWith("{")) {
+    const split = splitCompanionSegments(raw);
+    if (!split.reason && !split.isCompanionOnly && split.main?.minuteParts?.length) {
+      return {
+        kind: "interpolated",
+        implicitBrace: true,
+        hour,
+        raw,
+        actualRaw: "",
+        ...split.main,
+        ...(split.companions.length ? { companions: split.companions } : {}),
+      };
+    }
   }
 
   // A8: intercept bare `mm.mm` and bare `mm` before legacy/prefix fallbacks
@@ -641,7 +1412,21 @@ function parseEventToken(token, hour) {
   }
 
   const split = splitCompanionSegments(rest);
-  if (split.reason) return { kind: "warning", hour, raw, reason: split.reason };
+  if (split.reason) {
+    if (!legacyDot && rest.startsWith("{")) {
+      const placeholder = parseReconcilePlaceholder(raw, hour);
+      if (placeholder) return placeholder;
+      // An unfinished mm{... still owns its closing point while the user types.
+      if (actualStartMin != null && actualEndMin == null) {
+        return {
+          kind: "warning", hour, raw, actualRaw, actualStartMin, actualEndMin,
+          isReconcilePlaceholder: true, placeholderKind: "open", placeholderInvalid: true,
+          reason: split.reason,
+        };
+      }
+    }
+    return { kind: "warning", hour, raw, reason: split.reason };
+  }
   if (split.isCompanionOnly) {
     return {
       kind: "companion-event",
@@ -682,19 +1467,49 @@ function validateProjectShortName(shortName) {
   if (s.includes("#")) return { valid: false, reason: "短名不能包含 # 标签符" };
   if (/^[.\d]/.test(s)) return { valid: false, reason: "短名不能以数字或小数点开头" };
   if (s.startsWith("int")) return { valid: false, reason: "短名不能以 int 开头" };
+  const expectedTitle = /\d'$/.test(s) ? s.slice(0, -1) : s;
   const parsed = parseEventToken("00" + s, 8);
   if (
     !parsed ||
     parsed.kind !== "event" ||
-    parsed.title !== s ||
+    parsed.title !== expectedTitle ||
     parsed.planStartMin != null ||
     parsed.planEndMin != null ||
     parsed.linkMarker != null ||
-    parsed.inlineCategory != null
+    parsed.inlineCategory != null ||
+    parsed.varDef != null ||
+    parsed.varRef != null
   ) {
     return { valid: false, reason: "短名结尾会触发规划时间或标签歧义" };
   }
   return { valid: true, reason: "" };
+}
+
+function formatTimelineShortName(name) {
+  const s = String(name || "").trim();
+  if (!s) return "";
+  const roundTrips = (candidate, expected) => {
+    const parsed = parseEventToken("00" + candidate, 8);
+    return Boolean(
+      parsed &&
+        parsed.kind === "event" &&
+        parsed.title === expected &&
+        parsed.planStartMin == null &&
+        parsed.planEndMin == null &&
+        parsed.linkMarker == null &&
+        parsed.inlineCategory == null &&
+        parsed.varDef == null &&
+        parsed.varRef == null
+    );
+  };
+  if (/\d$/.test(s)) {
+    const quoted = s + "'";
+    if (roundTrips(quoted, s)) return quoted;
+  }
+  if (roundTrips(s, s)) return s;
+  const quoted = s + "'";
+  if (roundTrips(quoted, s)) return quoted;
+  return s;
 }
 
 function formatClockHHmm(dt) {
@@ -798,6 +1613,17 @@ function buildSuffixSpans(part, startCursor) {
   const titleFrom = startCursor;
   const titleTo = titleFrom + (part.title || "").length;
   let cursor = titleTo;
+  const quoteLen = (part.disambigQuoteRaw || "").length;
+  if (quoteLen > 0) cursor += quoteLen;
+  let varDefSpan = null;
+  const varDefLen = (part.varDefRaw || "").length;
+  if (varDefLen > 0) {
+    varDefSpan = { from: cursor, to: cursor + varDefLen };
+    cursor += varDefLen;
+  }
+  const varRefLen = (part.varRefRaw || "").length;
+  const varRefSpan = varRefLen > 0 ? { from: titleFrom, to: titleFrom + varRefLen } : null;
+  const varSpan = varDefSpan || varRefSpan;
   let markerSpan = null;
   const markerTextLen = (part.linkMarkerRaw || part.linkMarker || "").length;
   if (markerTextLen > 0 && part.linkMarkerPos === "after-title") {
@@ -818,8 +1644,41 @@ function buildSuffixSpans(part, startCursor) {
     cursor += part.tagRaw.length;
   }
   return {
+    minuteSpans: part.minuteParts?.map((item) => {
+      const from = titleFrom + item.offset;
+      const itemTitleTo = from + item.title.length;
+      const itemQuoteLen = (item.disambigQuoteRaw || "").length;
+      const itemVarDefFrom = itemTitleTo + itemQuoteLen;
+      const itemVarDefLen = (item.varDefRaw || "").length;
+      const itemVarDefSpan = itemVarDefLen > 0 ? { from: itemVarDefFrom, to: itemVarDefFrom + itemVarDefLen } : null;
+      const itemVarRefLen = (item.varRefRaw || "").length;
+      const itemVarRefSpan = itemVarRefLen > 0 ? { from, to: from + itemVarRefLen } : null;
+      const tagFrom = itemVarDefFrom + itemVarDefLen;
+      const durationFrom = tagFrom + item.tagLength;
+      return {
+        item,
+        title: item.title,
+        varRef: item.varRef || null,
+        varRefRaw: item.varRefRaw || "",
+        varRefSep: item.varRefSep || "",
+        varRefSub: item.varRefSub || "",
+        varDef: item.varDef || null,
+        varDefRaw: item.varDefRaw || "",
+        inlineCategory: item.inlineCategory,
+        titleSpan: { from, to: itemTitleTo },
+        mainTitleSpan: { from, to: from + extractMainTitle(item.title).length },
+        varRefSpan: itemVarRefSpan,
+        varDefSpan: itemVarDefSpan,
+        varSpan: itemVarDefSpan || itemVarRefSpan,
+        tagSpan: item.tagLength ? { from: tagFrom, to: durationFrom } : null,
+        durationSpan: { from: durationFrom, to: from + item.length },
+      };
+    }),
     titleSpan: { from: titleFrom, to: titleTo },
     mainTitleSpan: { from: titleFrom, to: titleFrom + extractMainTitle(part.title).length },
+    varRefSpan,
+    varDefSpan,
+    varSpan,
     markerSpan,
     upRefSpan,
     downRefSpan,
@@ -841,8 +1700,12 @@ function buildCompanionSpans(companions, startCursor) {
     out.push({
       ...comp,
       plusSpan,
+      minuteSpans: spans.minuteSpans,
       titleSpan: spans.titleSpan,
       mainTitleSpan: spans.mainTitleSpan,
+      varRefSpan: spans.varRefSpan,
+      varDefSpan: spans.varDefSpan,
+      varSpan: spans.varSpan,
       markerSpan: spans.markerSpan,
       upRefSpan: spans.upRefSpan,
       downRefSpan: spans.downRefSpan,
@@ -883,7 +1746,7 @@ function tokenizeHourLineWithSpans(lineText) {
     if (!parsed) continue;
     const span = { from, to };
     if (parsed.kind === "plan-only") {
-      tokens.push({ ...parsed, span, planSpan: span });
+      tokens.push({ ...parsed, span, pairedSpans: buildSuffixSpans(parsed, from), planSpan: span });
     } else if (parsed.kind === "close-only") {
       tokens.push({
         ...parsed,
@@ -916,14 +1779,61 @@ function tokenizeHourLineWithSpans(lineText) {
         ...parsed,
         span,
         actualSpan: { from: actualFrom, to: actualTo },
+        minuteSpans: mainSpans.minuteSpans,
         titleSpan: mainSpans.titleSpan,
         mainTitleSpan: mainSpans.mainTitleSpan,
+        varRefSpan: mainSpans.varRefSpan,
+        varDefSpan: mainSpans.varDefSpan,
+        varSpan: mainSpans.varSpan,
         markerSpan: mainSpans.markerSpan,
         upRefSpan: mainSpans.upRefSpan,
         downRefSpan: mainSpans.downRefSpan,
         planSpan: mainSpans.planSpan,
         tagSpan: mainSpans.tagSpan,
         ...(companions.length ? { companions } : {}),
+      });
+    } else if (parsed.isReconcilePlaceholder || parsed.isBareInt) {
+      const makeHintSpan = (entry) => {
+        const hFrom = from + entry.offset;
+        const hTitleTo = hFrom + entry.title.length;
+        const hVarRefLen = (entry.varRefRaw || "").length;
+        const hVarDefFrom = hTitleTo + (entry.disambigQuoteRaw || "").length;
+        const hVarDefLen = (entry.varDefRaw || "").length;
+        return {
+          entry,
+          title: entry.title,
+          varRef: entry.varRef || null,
+          varRefRaw: entry.varRefRaw || "",
+          varRefSep: entry.varRefSep || "",
+          varRefSub: entry.varRefSub || "",
+          titleSpan: { from: hFrom, to: hTitleTo },
+          mainTitleSpan: { from: hFrom, to: hFrom + extractMainTitle(entry.title).length },
+          varRefSpan: hVarRefLen > 0 ? { from: hFrom, to: hFrom + hVarRefLen } : null,
+          varDefSpan: hVarDefLen > 0 ? { from: hVarDefFrom, to: hVarDefFrom + hVarDefLen } : null,
+        };
+      };
+      const hintSpans = [];
+      const opSpans = [];
+      if (parsed.sepOffset != null) {
+        opSpans.push({ from: from + parsed.sepOffset, to: from + parsed.sepOffset + 1 });
+      }
+      for (const entry of parsed.hintEntries || []) {
+        hintSpans.push(makeHintSpan(entry));
+      }
+      for (const tr of parsed.transformEntries || []) {
+        for (const os of tr.opSpans || []) {
+          opSpans.push({ from: from + os.from, to: from + os.to });
+        }
+        if (tr.sourceEntry) hintSpans.push(makeHintSpan(tr.sourceEntry));
+        if (tr.targetEntry) hintSpans.push(makeHintSpan(tr.targetEntry));
+      }
+      const actualLen = (parsed.actualRaw || "int").length;
+      tokens.push({
+        ...parsed,
+        span,
+        actualSpan: { from, to: from + actualLen },
+        ...(hintSpans.length ? { hintSpans } : {}),
+        ...(opSpans.length ? { opSpans } : {}),
       });
     } else {
       tokens.push({ ...parsed, span });
@@ -945,6 +1855,15 @@ function extractHourLines(lines, section) {
     if (!text || !text.trim()) continue;
     const parsed = tokenizeHourLineWithSpans(text);
     if (parsed) result.push({ lineNumber: i, text, ...parsed });
+  }
+  const taskVarDefs = extractTaskVarDefs(lines, section);
+  if (taskVarDefs.length) {
+    Object.defineProperty(result, "taskVarDefs", {
+      value: taskVarDefs,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
   }
   return result;
 }
@@ -1000,28 +1919,61 @@ function emptyTimelinePairs() {
       byPlanToken: new Map(),
     },
     claimedMarkedKeys: new Set(),
+    varMap: new Map(),
+    resolvedTitles: new Map(),
+    resolvedMinuteParts: new Map(),
   };
+}
+
+function hasVarAnnotation(part) {
+  if (!part) return false;
+  if (part.varDef || part.varRef) return true;
+  if (part.minuteParts?.some((mp) => mp.varDef || mp.varRef)) return true;
+  if (part.hintEntries?.some((he) => he.varDef || he.varRef)) return true;
+  if (
+    part.transformEntries?.some(
+      (te) =>
+        te.sourceEntry?.varDef ||
+        te.sourceEntry?.varRef ||
+        te.targetEntry?.varDef ||
+        te.targetEntry?.varRef
+    )
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function resolveTimelinePairs(hourLines, options = {}) {
   if (!Array.isArray(hourLines) || !hourLines.length) {
+    if (Array.isArray(hourLines?.taskVarDefs) && hourLines.taskVarDefs.length) {
+      const { date, dayIndex, prior } = resolvePriorContext(options);
+      const { upPairs, downPairs, claimedMarkedKeys, varMap, resolvedTitles, resolvedMinuteParts } =
+        parseTimelineRows({ date, dayIndex }, hourLines, null, prior);
+      return { upPairs, downPairs, claimedMarkedKeys, varMap, resolvedTitles, resolvedMinuteParts };
+    }
     return emptyTimelinePairs();
   }
-  const hasCandidate = hourLines.some((row) =>
-    row.tokens.some(
-      (tok) =>
-        tok.upRef ||
-        tok.downRef ||
-        tok.linkMarker ||
-        tok.kind === "close-only" ||
-        tok.companions?.some((c) => c.upRef || c.downRef || c.linkMarker) ||
-        (tok.kind === "warning" && (RE_BARE_RANGE.test(tok.raw) || RE_BARE_START.test(tok.raw)))
-    )
-  );
+  const hasCandidate =
+    Boolean(hourLines.taskVarDefs?.length) ||
+    hourLines.some((row) =>
+      row.tokens.some(
+        (tok) =>
+          tok.upRef ||
+          tok.downRef ||
+          tok.linkMarker ||
+          tok.kind === "close-only" ||
+          tok.isReconcilePlaceholder ||
+          hasVarAnnotation(tok) ||
+          tok.companions?.some((c) => c.upRef || c.downRef || c.linkMarker || hasVarAnnotation(c)) ||
+          (tok.kind === "warning" && (RE_BARE_RANGE.test(tok.raw) || RE_BARE_START.test(tok.raw)))
+      )
+    );
   if (!hasCandidate) return emptyTimelinePairs();
   const { date, dayIndex, prior } = resolvePriorContext(options);
-  const { upPairs, downPairs, claimedMarkedKeys } = parseTimelineRows({ date, dayIndex }, hourLines, null, prior);
-  return { upPairs, downPairs, claimedMarkedKeys };
+  const { upPairs, downPairs, claimedMarkedKeys, varMap, resolvedTitles, resolvedMinuteParts } =
+    parseTimelineRows({ date, dayIndex }, hourLines, null, prior);
+  return { upPairs, downPairs, claimedMarkedKeys, varMap, resolvedTitles, resolvedMinuteParts };
 }
 
 /**
@@ -1076,7 +2028,7 @@ function computePlanEndDelta(endAbs, planEndMin, sameHourBaseAbs = null) {
     : plannedEndDelta(endAbs, planEndMin);
 }
 
-const PROTECTED_FREE_DIRS = new Set(["自由笔记", "notes", "可能箱"]);
+const PROTECTED_FREE_DIRS = new Set(["自由笔记", "notes", "可能箱", "屏幕时间"]);
 
 function normalizeRelPath(relPath) {
   return String(relPath || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
@@ -1170,46 +2122,12 @@ function scanBodyStamps(lines, start, target = -1) {
   return { latest, unclosedAt: fence && target >= fenceStart ? fenceStart : null };
 }
 
-function applyBodyTimestamp(content, cursor, now) {
+function applyBodyTimestamp(content, _cursor, now) {
   const fm = extractFrontmatter(content);
   const section = findTimelineSection(fm.lines, fm.endLine);
   const stamp = formatClockHHmm(now);
   const lines = fm.lines;
   const lastIdx = Math.max(0, lines.length - 1);
-  let curLine = Math.max(0, Math.min(lastIdx, Number(cursor?.line) || 0));
-  const bodyStart = bodyStartLine(section, fm.endLine);
-  if (!fm.unclosed && bodyStart <= lastIdx) {
-    // A redirect from the header can also land inside an unfinished fence.
-    const target = curLine < bodyStart ? lastIdx : curLine;
-    const { fenceEnd, unclosedAt } = scanBodyStamps(lines, bodyStart, target);
-    if (unclosedAt != null) {
-      const pos = { line: unclosedAt, ch: 0 };
-      return {
-        blocked: false,
-        edits: [{ from: pos, to: pos, text: stamp + "\n" }],
-        cursorLine: unclosedAt,
-        cursorCh: stamp.length,
-      };
-    }
-    if (fenceEnd != null && curLine >= bodyStart) curLine = fenceEnd;
-  }
-
-  // Cursor already in normal body line: insert directly at cursor line
-  if (!isTimestampProtected(fm, section, curLine)) {
-    const line = lines[curLine];
-    const blank = !line.trim();
-    const end = { line: curLine, ch: line.length };
-    return {
-      blocked: false,
-      edits: [{
-        from: blank ? { line: curLine, ch: 0 } : end,
-        to: end,
-        text: blank ? stamp : "\n" + stamp,
-      }],
-      cursorLine: curLine + (blank ? 0 : 1),
-      cursorCh: stamp.length,
-    };
-  }
 
   // Unclosed frontmatter fallback: append to document end without blocking
   if (fm.unclosed) {
@@ -1228,23 +2146,22 @@ function applyBodyTimestamp(content, cursor, now) {
     };
   }
 
-  // Cursor is already in body region (e.g., on a body heading or horizontal rule): insert right below
-  if (curLine >= bodyStart) {
-    const line = lines[curLine];
-    const end = { line: curLine, ch: line.length };
-    return {
-      blocked: false,
-      edits: [{
-        from: end,
-        to: end,
-        text: "\n" + stamp,
-      }],
-      cursorLine: curLine + 1,
-      cursorCh: stamp.length,
-    };
+  const bodyStart = bodyStartLine(section, fm.endLine);
+  if (bodyStart <= lastIdx) {
+    // Always target the end of the body; if it ends inside an unfinished fence, insert before the fence.
+    const { unclosedAt } = scanBodyStamps(lines, bodyStart, lastIdx);
+    if (unclosedAt != null) {
+      const pos = { line: unclosedAt, ch: 0 };
+      return {
+        blocked: false,
+        edits: [{ from: pos, to: pos, text: stamp + "\n" }],
+        cursorLine: unclosedAt,
+        cursorCh: stamp.length,
+      };
+    }
   }
 
-  // Cursor is inside frontmatter, timeline, or timeline separator: redirect insertion into body
+  // Always append to the latest line in body (independent of cursor position)
   if (section.found && section.separatorLine === -1 && bodyStart >= lines.length) {
     const lastLine = lines[lastIdx];
     const lastBlank = !lastLine.trim();
@@ -1366,6 +2283,8 @@ function finalizePendingOpen(pendingOpen, endAbs, closeLineNumber, doc, dayBaseA
   // A4: preserve start-side category and plan unless closing side explicitly overrides
   const title =
     closingToken && closingToken.title ? closingToken.title : pendingOpen.title;
+  const resolvedMinuteParts =
+    (closingToken && closingToken.minuteParts) || pendingOpen.minuteParts || null;
   const linkMarker =
     (closingToken && closingToken.linkMarker) || pendingOpen.linkMarker || null;
   const inlineCategory =
@@ -1419,6 +2338,7 @@ function finalizePendingOpen(pendingOpen, endAbs, closeLineNumber, doc, dayBaseA
       lineNumber: pendingOpen.lineNumber,
       closeLineNumber,
       title,
+      ...(resolvedMinuteParts ? { minuteParts: resolvedMinuteParts } : {}),
       linkMarker,
       inlineCategory,
       startAbs: pendingOpen.startAbs,
@@ -1428,6 +2348,7 @@ function finalizePendingOpen(pendingOpen, endAbs, closeLineNumber, doc, dayBaseA
       durationMin: duration,
       crossDay,
       hasReliableStart: true,
+      ...(pendingOpen.isImplicitBrace ? { isInterpolated: true } : {}),
       startLabel: (crossDay ? "前日 " : "") + formatHHmm(pendingOpen.startAbs),
       endLabel: formatHHmm(endAbs),
       planStartMin,
@@ -1520,7 +2441,7 @@ function countBodyCharacters(lines, section, fmEndLine) {
 // Candidate order also determines the meaning of consecutive, unnamed ↑ references.
 // Keep a single chronological order for finding adjacent plan halves. Upward
 // references visit hours in reverse but still consume each hour left to right.
-function createPlanSlots(hourLines, dayBaseAbs) {
+function createPlanSlots(hourLines, dayBaseAbs, getTitle = (t) => t?.title || "", getMinuteParts = (t) => t?.minuteParts || null) {
   const slots = [];
   for (let rowIdx = 0; rowIdx < hourLines.length; rowIdx++) {
     const row = hourLines[rowIdx];
@@ -1531,6 +2452,8 @@ function createPlanSlots(hourLines, dayBaseAbs) {
       slots.push({
         planLine: row,
         planToken: tok,
+        title: getTitle(tok),
+        minuteParts: getMinuteParts(tok),
         rowIdx,
         tokIdx,
         hourBase,
@@ -1546,7 +2469,7 @@ function comparePlanSlots(a, b) {
   return a.hourBase - b.hourBase || a.rowIdx - b.rowIdx || a.tokIdx - b.tokIdx;
 }
 
-function createUpRefMatcher(slots, dayBaseAbs, previousNight, consumedPlans) {
+function createUpRefMatcher(slots, dayBaseAbs, previousNight, consumedPlans, getTitle = (t) => t?.title || "") {
   const byRefToken = new Map();
   const byPlanToken = new Map();
   const today = [...slots].sort((a, b) => b.hourBase - a.hourBase);
@@ -1554,15 +2477,15 @@ function createUpRefMatcher(slots, dayBaseAbs, previousNight, consumedPlans) {
   function match(pool, refLine, refToken) {
     const available = pool.filter((slot) =>
       slot.hourBase < dayBaseAbs + refLine.hour * 60 && !consumedPlans.has(slot.planToken));
-    const title = refToken.title;
-    let hit = title ? available.find((slot) => slot.planToken.title === title) : available[0];
+    const title = getTitle(refToken);
+    let hit = title ? available.find((slot) => slot.title === title) : available[0];
     if (!hit && title && !/[:：]/.test(title)) {
-      hit = available.find((slot) => extractMainTitle(slot.planToken.title) === title);
+      hit = available.find((slot) => extractMainTitle(slot.title) === title);
     }
     if (!hit) return null;
     let start = hit;
     if (hit.planStartAbs == null && hit.planEndAbs != null) {
-      const before = (slot) => slot.planToken.title === hit.planToken.title && comparePlanSlots(slot, hit) < 0;
+      const before = (slot) => slot.title === hit.title && comparePlanSlots(slot, hit) < 0;
       let earlier = available.filter(before);
       if (!earlier.length && pool === today && refLine.hour < 6) {
         earlier = previousNight.filter((slot) => !consumedPlans.has(slot.planToken) && before(slot));
@@ -1578,7 +2501,8 @@ function createUpRefMatcher(slots, dayBaseAbs, previousNight, consumedPlans) {
     }
     const plan = hit.planToken;
     return {
-      ...hit, refLine, refToken, title: plan.title,
+      ...hit, refLine, refToken, title: hit.title,
+      minuteParts: hit.minuteParts || start.minuteParts || null,
       planLines: start === hit ? [hit.planLine] : [start.planLine, hit.planLine],
       planTokens: start === hit ? [plan] : [start.planToken, plan],
       planStartAbs: start.planStartAbs, planStartMin: start.planToken.planStartMin,
@@ -1613,7 +2537,7 @@ function createUpRefMatcher(slots, dayBaseAbs, previousNight, consumedPlans) {
 
 // Forward/downward sequential matcher shared by bare timestamps (`mm.mm`, `mm`,
 // isolated `.mm`/`mm.`) and explicit `↓` references (unnamed or named).
-function createDownRefMatcher(slots, dayBaseAbs, consumedPlans) {
+function createDownRefMatcher(slots, dayBaseAbs, consumedPlans, getTitle = (t) => t?.title || "") {
   const byBareToken = new Map();
   const byDownToken = new Map();
   const byRefToken = new Map();
@@ -1626,10 +2550,10 @@ function createDownRefMatcher(slots, dayBaseAbs, consumedPlans) {
         !consumedPlans.has(slot.planToken) &&
         (slot.hourBase > refHourBase || (slot.planLine === refLine && slot.tokIdx > refTokIdx))
     );
-    const title = refToken?.title || "";
-    let hit = title ? available.find((slot) => slot.planToken.title === title) : available[0];
+    const title = isBare ? "" : getTitle(refToken);
+    let hit = title ? available.find((slot) => slot.title === title) : available[0];
     if (!hit && title && !/[:：]/.test(title)) {
-      hit = available.find((slot) => extractMainTitle(slot.planToken.title) === title);
+      hit = available.find((slot) => extractMainTitle(slot.title) === title);
     }
     if (!hit) return null;
 
@@ -1637,7 +2561,7 @@ function createDownRefMatcher(slots, dayBaseAbs, consumedPlans) {
     let end = hit;
     if (hit.planStartAbs != null && hit.planEndAbs == null) {
       const nextSameTitle = available.find(
-        (slot) => comparePlanSlots(slot, hit) > 0 && slot.planToken.title === plan.title
+        (slot) => comparePlanSlots(slot, hit) > 0 && slot.title === hit.title
       );
       if (nextSameTitle && nextSameTitle.planStartAbs == null && nextSameTitle.planEndAbs != null) {
         end = nextSameTitle;
@@ -1653,7 +2577,8 @@ function createDownRefMatcher(slots, dayBaseAbs, consumedPlans) {
       planToken: plan,
       planLines: end === hit ? [hit.planLine] : [hit.planLine, end.planLine],
       planTokens: end === hit ? [plan] : [plan, end.planToken],
-      title: plan.title,
+      title: hit.title,
+      minuteParts: hit.minuteParts || end.minuteParts || null,
       planStartAbs: hit.planStartAbs,
       planEndAbs: end.planEndAbs,
       planStartMin: plan.planStartMin,
@@ -1727,6 +2652,8 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
   let producedMainEndAbs = null;
   let producedOpen = null;
   let pendingInt = null;
+  let companionWriteSeq = Number.isSafeInteger(prior.companionWriteSeq) ? prior.companionWriteSeq : 0;
+  let openSeq = 0;
   const pendingCompanions = (prior.companions || []).map((item) => ({ ...item }));
 
   const dayBaseAbs = doc.dayIndex * 1440;
@@ -1742,6 +2669,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     if (
       !pendingOpen &&
       !pendingInt &&
+      activeBareIntHint?.placeholderKind !== "open" &&
       lastEndAbs != null &&
       lastEndSource != null &&
       lastEndSource.abs === lastEndAbs &&
@@ -1779,10 +2707,127 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     lastEndInterrupted = true;
     pendingBareInt = null;
   };
+  const events = [];
+  const closedByNextStart = new Set();
+  const warnings = [];
+  const intHints = [];
+  // Token identity distinguishes repeated placeholders on the same line.
+  const placeholderHints = new Map();
+  const skippedTokens = new Set();
+  const addPlaceholderHint = (token, hint) => {
+    // Even a rejected directive can delimit a neighboring slot. Keep that
+    // boundary internally without advertising it as a writable placeholder.
+    placeholderHints.set(token, hint);
+    if (!skippedTokens.has(token)) intHints.push(hint);
+  };
+  let lastMainWasToday = false;
+  let activeBareIntHint = null;
+  const closeActiveBareIntHint = (nextStartAbs) => {
+    if (!activeBareIntHint) return;
+    if (nextStartAbs != null && nextStartAbs >= activeBareIntHint.startAbs) {
+      const endLabel = (nextStartAbs < dayBaseAbs ? "前日 " : "") + formatHHmm(nextStartAbs);
+      const durationMin = nextStartAbs - activeBareIntHint.startAbs;
+      activeBareIntHint.endAbs = nextStartAbs;
+      activeBareIntHint.endLabel = endLabel;
+      activeBareIntHint.durationMin = durationMin;
+      activeBareIntHint.rangeLabel = `${activeBareIntHint.startLabel}–${endLabel}（${formatDuration(durationMin)}）`;
+      activeBareIntHint.reason = `对应时段 ${activeBareIntHint.rangeLabel}`;
+    }
+    activeBareIntHint = null;
+  };
+  const dropActiveBareIntHint = () => {
+    activeBareIntHint = null;
+  };
+
+  // Day-scoped variable symbol table: tasks (top-to-bottom) -> hour lines (top-to-bottom,
+  // left-to-right: main -> brace minuteParts left-to-right -> companions). Never inherited across days.
+  const varMap = new Map();
+  const resolvedTitles = new Map();
+  const resolvedMinuteParts = new Map();
+  const resolveSinglePartVars = (part, meta, allowDefine = true) => {
+    if (!part) return "";
+    let resolved = part.title || "";
+    if (part.varRef) {
+      if (varMap.has(part.varRef)) {
+        resolved = varMap.get(part.varRef) + (part.varRefSep ? part.varRefSep + part.varRefSub : "");
+      } else {
+        warnings.push({
+          date: doc.date,
+          lineNumber: meta.lineNumber,
+          hour: meta.hour,
+          raw: meta.raw,
+          reason: (meta.isTask ? "待办引用了未定义的当日变量 " : "引用了未定义的当日变量 ") + part.varRefRaw,
+        });
+      }
+    }
+    if (allowDefine && part.varDef) {
+      if (varMap.has(part.varDef)) {
+        warnings.push({
+          date: doc.date,
+          lineNumber: meta.lineNumber,
+          hour: meta.hour,
+          raw: meta.raw,
+          reason: "当日变量 " + part.varDefRaw + " 重复定义，已保留首次定义「" + varMap.get(part.varDef) + "」",
+        });
+      } else if (resolved) {
+        varMap.set(part.varDef, resolved);
+      }
+    }
+    resolvedTitles.set(part, resolved);
+    return resolved;
+  };
+  const resolvePartOrMinuteVars = (part, meta) => {
+    if (!part) return;
+    if (Array.isArray(part.minuteParts) && part.minuteParts.length) {
+      const nextParts = part.minuteParts.map((mp) => {
+        const title = resolveSinglePartVars(mp, meta, true);
+        return { ...mp, title };
+      });
+      resolvedMinuteParts.set(part, nextParts);
+      resolvedTitles.set(part, part.title);
+      return;
+    }
+    resolveSinglePartVars(part, meta, true);
+  };
+  for (const seed of hourLines?.taskVarDefs || []) {
+    resolveSinglePartVars(seed, { lineNumber: seed.lineNumber, hour: null, raw: seed.raw, isTask: true }, true);
+  }
+  for (const hl of hourLines) {
+    for (const tok of hl.tokens) {
+      const meta = { lineNumber: hl.lineNumber, hour: hl.hour, raw: tok.raw, isTask: false };
+      if (tok.kind === "event" || tok.kind === "interpolated" || tok.kind === "plan-only") {
+        resolvePartOrMinuteVars(tok, meta);
+        if (Array.isArray(tok.companions)) {
+          for (const comp of tok.companions) resolvePartOrMinuteVars(comp, meta);
+        }
+      } else if (tok.kind === "companion-event") {
+        if (Array.isArray(tok.companions)) {
+          for (const comp of tok.companions) resolvePartOrMinuteVars(comp, meta);
+        }
+      } else if (tok.isReconcilePlaceholder || tok.isBareInt) {
+        const warningCount = warnings.length;
+        if (Array.isArray(tok.hintEntries)) {
+          for (const entry of tok.hintEntries) {
+            resolveSinglePartVars(entry, meta, false);
+          }
+        }
+        if (Array.isArray(tok.transformEntries)) {
+          for (const tr of tok.transformEntries) {
+            if (tr.sourceEntry) resolveSinglePartVars(tr.sourceEntry, meta, false);
+            if (tr.targetEntry) resolveSinglePartVars(tr.targetEntry, meta, false);
+          }
+        }
+        if (warnings.length > warningCount) skippedTokens.add(tok);
+      }
+    }
+  }
+  const getTitle = (obj) => (obj ? (resolvedTitles.get(obj) ?? obj.title ?? "") : "");
+  const getMinuteParts = (obj) => (obj ? (resolvedMinuteParts.get(obj) ?? obj.minuteParts ?? null) : null);
+
   const consumedPlans = new Set();
-  const slots = createPlanSlots(hourLines, dayBaseAbs);
-  const up = createUpRefMatcher(slots, dayBaseAbs, prior.night || [], consumedPlans);
-  const down = createDownRefMatcher(slots, dayBaseAbs, consumedPlans);
+  const slots = createPlanSlots(hourLines, dayBaseAbs, getTitle, getMinuteParts);
+  const up = createUpRefMatcher(slots, dayBaseAbs, prior.night || [], consumedPlans, getTitle);
+  const down = createDownRefMatcher(slots, dayBaseAbs, consumedPlans, getTitle);
   const commitRefs = (upPair, downPair, markedPlan) => {
     up.commit(upPair);
     down.commit(downPair);
@@ -1799,9 +2844,6 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     down.release(entry.downPair);
     if (entry.markedPlan) consumedPlans.delete(entry.markedPlan);
   };
-  const events = [];
-  const closedByNextStart = new Set();
-  const warnings = [];
   const markedPlanCandidates = new Map();
   const todayMarkedMap = new Map();
   for (const [k, entry] of inheritedMarkedPlans) {
@@ -1827,14 +2869,15 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     const rowBaseAbs = dayBaseAbs + hl.hour * 60;
     for (const tok of hl.tokens) {
       if (tok.kind !== "plan-only" || !tok.linkMarker) continue;
-      const key = tok.title + "\0" + tok.linkMarker;
+      const tokTitle = getTitle(tok);
+      const key = tokTitle + "\0" + tok.linkMarker;
       let slot = todayMarkedMap.get(key);
       if (!slot) {
         slot = {
           date: doc.date,
           lineNumber: hl.lineNumber,
           hour: hl.hour,
-          title: tok.title,
+          title: tokTitle,
           linkMarker: tok.linkMarker,
           planStartMin: null,
           planStartAbs: null,
@@ -1909,6 +2952,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
   const advanceEndAnchorFromMain = (endAbs, hl, token) => {
     lastMainEndAbs = endAbs;
     producedMainEndAbs = endAbs;
+    lastMainWasToday = true;
     if (lastEndAbs == null || endAbs >= lastEndAbs) {
       lastEndAbs = endAbs;
       producedEndAbs = endAbs;
@@ -1917,19 +2961,13 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     recordTime(endAbs);
     firstEventSeen = true;
   };
-  const advanceEndAnchorFromCompanion = (endAbs, hl, token) => {
-    recordTime(endAbs);
-    if (!pendingOpen && !pendingInt && (lastEndAbs == null || endAbs > lastEndAbs)) {
-      lastEndAbs = endAbs;
-      producedEndAbs = endAbs;
-      setLastEndSource(endAbs, hl, token);
-      firstEventSeen = true;
-    }
-  };
   const resolveCompanionRefs = (compSpec, hl, tokIdx, refStartAbs, refEndAbs, closingOnly = false) => {
     const cUp = compSpec.upRef ? up.lookup(hl, compSpec) : null;
     const cDown = compSpec.downRef ? down.lookup(hl, tokIdx, compSpec, { isBare: false }) : null;
-    const resolvedTitle = cUp ? cUp.title : cDown ? cDown.title : compSpec.title;
+    const baseTitle = getTitle(compSpec);
+    const baseParts = getMinuteParts(compSpec);
+    const resolvedTitle = cUp ? cUp.title : cDown ? cDown.title : baseTitle;
+    const resolvedParts = cUp ? cUp.minuteParts : cDown ? cDown.minuteParts : baseParts;
     if (compSpec.upRef && !cUp) {
       warnings.push({
         date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: compSpec.rawPart || compSpec.title || "+",
@@ -1942,16 +2980,20 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         reason: "找不到更晚时段对应的未完成计划事项",
       });
     }
-    const effectiveSpec = resolvedTitle !== compSpec.title ? { ...compSpec, title: resolvedTitle } : compSpec;
+    const effectiveSpec =
+      resolvedTitle !== compSpec.title || resolvedParts !== compSpec.minuteParts
+        ? { ...compSpec, title: resolvedTitle, ...(resolvedParts ? { minuteParts: resolvedParts } : {}) }
+        : compSpec;
     const cMarked = cUp || cDown ? null : lookupMarkedPlan(effectiveSpec, refStartAbs, { refEndAbs, closingOnly });
     return { effectiveSpec, cUp, cDown, cMarked };
   };
-  const openCompanionItem = (compSpec, startAbs, hl, token, tokIdx) => {
+  const openCompanionItem = (compSpec, startAbs, hl, token, tokIdx, opts = {}) => {
     const rowBaseAbs = dayBaseAbs + hl.hour * 60;
     const { effectiveSpec, cUp, cDown, cMarked } = resolveCompanionRefs(compSpec, hl, tokIdx, startAbs, null, false);
     if (!effectiveSpec.title) return;
     commitRefs(cUp, cDown, cMarked);
     const linked = cUp || cDown || cMarked;
+    const writeSeq = opts.writeSeq ?? ++companionWriteSeq;
     pendingCompanions.push({
       upPair: cUp,
       downPair: cDown,
@@ -1961,12 +3003,15 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       lineNumber: hl.lineNumber,
       hour: hl.hour,
       title: effectiveSpec.title,
+      ...(effectiveSpec.minuteParts ? { minuteParts: effectiveSpec.minuteParts } : {}),
       linkMarker: effectiveSpec.linkMarker || null,
       ...resolvePlanFields(effectiveSpec, linked, rowBaseAbs),
       startAbs,
       planStartAbs: effectiveSpec.planStartMin != null
         ? rowBaseAbs + effectiveSpec.planStartMin
         : linked?.planStartAbs ?? null,
+      writeSeq,
+      attachedOpenId: opts.attachedOpenId || null,
       raw: token.raw,
     });
     recordTime(startAbs);
@@ -2001,11 +3046,13 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       : planEndDelta != null
       ? endAbs - planEndDelta
       : null;
+    const writeSeq = opts.writeSeq ?? ++companionWriteSeq;
     events.push({
       date: doc.date,
       originDate: crossDay ? inheritedPrevDate || doc.date : doc.date,
       lineNumber: opts.lineNumber ?? hl.lineNumber,
       title: effectiveSpec.title,
+      ...(effectiveSpec.minuteParts ? { minuteParts: effectiveSpec.minuteParts } : {}),
       linkMarker: effectiveSpec.linkMarker || null,
       inlineCategory: plan.inlineCategory,
       startAbs,
@@ -2017,6 +3064,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       hasReliableStart,
       ...(opts.isInterpolated ? { isInterpolated: true } : {}),
       isCompanion: true,
+      writeSeq,
       startLabel: (crossDay ? "前日 " : "") + formatHHmm(startAbs),
       endLabel: formatHHmm(endAbs),
       planStartMin: plan.planStartMin,
@@ -2028,9 +3076,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       isSleepInBed: false,
       raw: token.raw,
     });
-    if (!opts.skipAnchorAdvance) {
-      advanceEndAnchorFromCompanion(endAbs, hl, token);
-    }
+    recordTime(endAbs);
   };
   const closeCompanionAt = (idx, endAbs, hl, token, closingSpec = null, tokIdx = 0) => {
     const openComp = pendingCompanions[idx];
@@ -2072,21 +3118,41 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     markDownPairClosed(openComp.downPair, endAbs);
     markDownPairClosed(cDown, endAbs);
     pendingCompanions.splice(idx, 1);
-    events.push({ ...finalized.event, isCompanion: true });
-    advanceEndAnchorFromCompanion(endAbs, hl, token);
+    if (openComp.attachedOpenId && pendingOpen && openComp.attachedOpenId === pendingOpen.openId && hl) {
+      if (hl.lineNumber !== pendingOpen.lineNumber) {
+        pendingOpen._attachedCloseLine = Math.max(pendingOpen._attachedCloseLine ?? -1, hl.lineNumber);
+      } else if (token?.span?.to != null) {
+        pendingOpen.tokenSpanEnd = Math.max(pendingOpen.tokenSpanEnd ?? 0, token.span.to);
+      }
+    }
+    events.push({ ...finalized.event, isCompanion: true, writeSeq: openComp.writeSeq ?? ++companionWriteSeq });
+    recordTime(endAbs);
     return true;
   };
+  const closeAttachedCompanions = (openId, endAbs, hl, token) => {
+    if (!openId) return;
+    let i = 0;
+    while (i < pendingCompanions.length) {
+      if (pendingCompanions[i].attachedOpenId === openId) {
+        const closed = closeCompanionAt(i, endAbs, hl, token, null, 0);
+        if (!closed) i++;
+      } else {
+        i++;
+      }
+    }
+  };
   const findMatchingCompanionIndex = (compSpec) => {
+    const targetTitle = getTitle(compSpec);
     for (let i = pendingCompanions.length - 1; i >= 0; i--) {
       const c = pendingCompanions[i];
       const markerOk = !c.linkMarker || !compSpec.linkMarker || c.linkMarker === compSpec.linkMarker;
-      if (markerOk && c.title === compSpec.title) return i;
+      if (markerOk && c.title === targetTitle) return i;
     }
-    if (compSpec.title && !/[:：]/.test(compSpec.title)) {
+    if (targetTitle && !/[:：]/.test(targetTitle)) {
       for (let i = pendingCompanions.length - 1; i >= 0; i--) {
         const c = pendingCompanions[i];
         const markerOk = !c.linkMarker || !compSpec.linkMarker || c.linkMarker === compSpec.linkMarker;
-        if (markerOk && extractMainTitle(c.title) === compSpec.title) return i;
+        if (markerOk && extractMainTitle(c.title) === targetTitle) return i;
       }
     }
     return -1;
@@ -2140,6 +3206,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       originDate: crossDay ? inheritedPrevDate || doc.date : doc.date,
       lineNumber: pendingInt.lineNumber,
       title: pendingInt.title,
+      ...(pendingInt.minuteParts ? { minuteParts: pendingInt.minuteParts } : {}),
       linkMarker: pendingInt.linkMarker || null,
       inlineCategory: pendingInt.inlineCategory,
       startAbs: pendingInt.startAbs,
@@ -2162,15 +3229,15 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       raw: pendingInt.raw,
     });
     if (pendingInt.companions?.length) {
-      for (const comp of pendingInt.companions) {
+      for (const compEntry of pendingInt.companions) {
         emitClosedCompanionItem(
-          comp,
+          compEntry.spec,
           pendingInt.startAbs,
           nextStartAbs,
           { lineNumber: pendingInt.lineNumber, hour: pendingInt.hour },
           { raw: pendingInt.raw },
           pendingInt.tokIdx || 0,
-          { isInterpolated: true, skipAnchorAdvance: true, lineNumber: pendingInt.lineNumber }
+          { isInterpolated: true, lineNumber: pendingInt.lineNumber, writeSeq: compEntry.writeSeq }
         );
       }
     }
@@ -2179,8 +3246,11 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     pendingInt = null;
     return true;
   };
-  const closePendingOpenByNextStart = (nextStartAbs, nextLineNumber, fallbackWarnReason) => {
+  // Only warnings emitted while this open is pending interrupt its trailing gap.
+  let warningsAtOpen = warnings.length;
+  const closePendingOpenByNextStart = (nextStartAbs, nextLineNumber, fallbackWarnReason, hl = null, token = null) => {
     if (!pendingOpen) return;
+    const closedOpenId = pendingOpen.openId || null;
     const finalized = finalizePendingOpen(
       pendingOpen,
       nextStartAbs,
@@ -2205,6 +3275,85 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       events.push(finalized.event);
       closedByNextStart.add(finalized.event);
       advanceEndAnchorFromMain(nextStartAbs, null, null);
+      // If an open minute group (`{...}`) ends earlier than the next explicit start,
+      // its trailing blank is fillable by inserting a bare close `.mm` before `int`.
+      const openParts = Array.isArray(pendingOpen.minuteParts)
+        ? pendingOpen.minuteParts
+        : minuteParts(pendingOpen.title);
+      // A synthetic close would also end every still-attached companion early.
+      if (
+        openParts?.length &&
+        !pendingOpen._gapInterrupted &&
+        warnings.length === warningsAtOpen &&
+        !(closedOpenId && pendingCompanions.some((comp) => comp.attachedOpenId === closedOpenId))
+      ) {
+        const declaredTotal = openParts.reduce((sum, item) => sum + item.durationMin, 0);
+        const braceEndAbs = pendingOpen.startAbs + declaredTotal;
+        if (
+          declaredTotal > 0 &&
+          braceEndAbs < nextStartAbs &&
+          braceEndAbs >= dayBaseAbs &&
+          nextStartAbs <= dayBaseAbs + 1440
+        ) {
+          const braceEndMinOfDay = braceEndAbs - dayBaseAbs;
+          const braceEndHour = Math.floor(braceEndMinOfDay / 60);
+          const braceEndMinute = braceEndMinOfDay % 60;
+          const sameAsOpenHour =
+            pendingOpen.dayIndex === doc.dayIndex &&
+            pendingOpen.lineNumber != null &&
+            braceEndHour === pendingOpen.hour &&
+            !(pendingOpen._attachedCloseLine > pendingOpen.lineNumber);
+          const sameAsNextHour = Boolean(hl && token && braceEndHour === hl.hour);
+          if (sameAsOpenHour && sameAsNextHour) {
+            intGapAnchors.push({
+              startMin: braceEndMinOfDay,
+              endMin: nextStartAbs - dayBaseAbs,
+              prevLine: pendingOpen.lineNumber,
+              prevHour: pendingOpen.hour,
+              prevTokenEnd: pendingOpen.tokenSpanEnd ?? null,
+              nextLine: hl.lineNumber,
+              nextHour: hl.hour,
+              nextTokenFrom: token.span ? token.span.from : null,
+              existingBareInt: null,
+              closeMinute: braceEndMinute,
+            });
+          } else if (sameAsOpenHour) {
+            intGapAnchors.push({
+              startMin: braceEndMinOfDay,
+              endMin: nextStartAbs - dayBaseAbs,
+              prevLine: pendingOpen.lineNumber,
+              prevHour: pendingOpen.hour,
+              prevTokenEnd: pendingOpen.tokenSpanEnd ?? null,
+              nextLine: hl ? hl.lineNumber : null,
+              nextHour: hl ? hl.hour : null,
+              nextTokenFrom: token?.span ? token.span.from : null,
+              existingBareInt: null,
+              closeMinute: braceEndMinute,
+            });
+          } else if (sameAsNextHour) {
+            intGapAnchors.push({
+              startMin: braceEndMinOfDay,
+              endMin: nextStartAbs - dayBaseAbs,
+              prevLine: null,
+              prevHour: null,
+              prevTokenEnd: null,
+              nextLine: hl.lineNumber,
+              nextHour: hl.hour,
+              nextTokenFrom: token.span ? token.span.from : null,
+              existingBareInt: null,
+              closeMinute: braceEndMinute,
+            });
+          }
+        }
+      }
+      if (closedOpenId) {
+        closeAttachedCompanions(
+          closedOpenId,
+          nextStartAbs,
+          hl || { lineNumber: nextLineNumber, hour: Math.floor(((nextStartAbs - dayBaseAbs) % 1440 + 1440) % 1440 / 60) },
+          token || { raw: pendingOpen.raw }
+        );
+      }
     }
     pendingOpen = null;
     producedOpen = null;
@@ -2259,12 +3408,6 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             });
             continue;
           }
-          if (!pendingOpen) {
-            recordIntGapAnchor(startAbs, hl, token);
-            if (pendingInt && startAbs >= pendingInt.startAbs) {
-              resolvePendingInt(startAbs);
-            }
-          }
           for (const comp of comps) {
             emitClosedCompanionItem(comp, startAbs, endAbs, hl, token, tokIdx);
           }
@@ -2272,12 +3415,6 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         }
         if (token.actualStartMin != null && token.actualEndMin == null) {
           const startAbs = lineBaseAbs + token.actualStartMin;
-          if (!pendingOpen) {
-            recordIntGapAnchor(startAbs, hl, token);
-            if (pendingInt && startAbs >= pendingInt.startAbs) {
-              resolvePendingInt(startAbs);
-            }
-          }
           for (const comp of comps) {
             openCompanionItem(comp, startAbs, hl, token, tokIdx);
           }
@@ -2290,16 +3427,14 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             if (matchIdx !== -1) {
               closeCompanionAt(matchIdx, endAbs, hl, token, comp, tokIdx);
             } else {
-              const canInherit = !pendingOpen && !pendingInt && lastEndAbs != null && endAbs >= lastEndAbs && endAbs - lastEndAbs <= 1440;
-              emitClosedCompanionItem(
-                comp,
-                canInherit ? lastEndAbs : endAbs,
-                endAbs,
-                hl,
-                token,
-                tokIdx,
-                { hasReliableStart: canInherit }
-              );
+              recordTime(endAbs);
+              warnings.push({
+                date: doc.date,
+                lineNumber: hl.lineNumber,
+                hour: hl.hour,
+                raw: token.raw,
+                reason: "找不到对应的未闭合伴随事项",
+              });
             }
           }
           continue;
@@ -2307,13 +3442,42 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         continue;
       }
 
-      let parsed = token;
+      let parsed =
+        token.kind === "event" || token.kind === "interpolated"
+          ? {
+              ...token,
+              title: getTitle(token),
+              ...(getMinuteParts(token) ? { minuteParts: getMinuteParts(token) } : {}),
+            }
+          : token;
       let downPair = null;
 
-      // 1) Bare timestamps (`mm.mm` or `mm`) try sequential downward pairing after overlap guard.
+      // Every main start must pass this guard before pairing, closing or moving anchors.
+      const bareRange = parsed.kind === "warning" && RE_BARE_RANGE.exec(parsed.raw);
+      const bareStart = parsed.kind === "warning" && !bareRange && RE_BARE_START.exec(parsed.raw);
+      if (activeBareIntHint) {
+        const explicitStart = parsed.actualStartMin ?? (bareRange || bareStart)?.[1];
+        let conflict;
+        if (explicitStart != null && lineBaseAbs + Number(explicitStart) < activeBareIntHint.startAbs) {
+          conflict = "开始时间早于占位起点，存在时间重叠";
+        } else if (parsed.kind === "interpolated" ||
+            (parsed.kind === "event" && parsed.actualStartMin == null && parsed.actualEndMin != null)) {
+          conflict = "前一条待收账占位尚未闭合，请先闭合占位再省略事项起点";
+        } else if (parsed.kind === "close-only" && lineBaseAbs + parsed.endMin < activeBareIntHint.startAbs) {
+          conflict = "结束时间早于占位起点，存在时间重叠";
+        }
+        if (conflict) {
+          skippedTokens.add(token);
+          warnings.push({
+            date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+            reason: conflict + "（已跳过，未改写前序锚点）",
+          });
+          continue;
+        }
+      }
+
+      // 1) Bare timestamps try sequential downward pairing after overlap guard.
       if (parsed.kind === "warning") {
-        const bareRange = RE_BARE_RANGE.exec(parsed.raw);
-        const bareStart = !bareRange ? RE_BARE_START.exec(parsed.raw) : null;
         if (bareRange) {
           const sMin = Number(bareRange[1]);
           const eMin = Number(bareRange[2]);
@@ -2353,6 +3517,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
               ...token,
               kind: "event",
               title: downPair.title,
+              ...(downPair.minuteParts ? { minuteParts: downPair.minuteParts } : {}),
               actualStartMin: sMin,
               actualEndMin: eMin,
               actualRaw: parsed.raw,
@@ -2391,13 +3556,16 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
           const immediateClose = findImmediateNamedCloseForBareStart(hourLines, rowIdx, tokIdx, dayBaseAbs, sAbs);
           if (immediateClose) {
             const openedGapAnchor = recordIntGapAnchor(sAbs, hl, token);
+            closeActiveBareIntHint(sAbs);
             if (pendingInt) {
               resolvePendingInt(sAbs);
             }
             closePendingOpenByNextStart(
               sAbs,
               hl.lineNumber,
-              "前一条跨小时事项未写结束时间，已被新事项覆盖"
+              "前一条跨小时事项未写结束时间，已被新事项覆盖",
+              hl,
+              token
             );
             pendingOpen = {
               _gapAnchor: openedGapAnchor,
@@ -2433,6 +3601,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
               ...token,
               kind: "event",
               title: downPair.title,
+              ...(downPair.minuteParts ? { minuteParts: downPair.minuteParts } : {}),
               actualStartMin: sMin,
               actualEndMin: null,
               actualRaw: parsed.raw,
@@ -2452,19 +3621,221 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             continue;
           }
         } else {
-          if (
-            parsed.raw === "int" &&
-            !pendingOpen &&
-            !pendingInt &&
-            lastEndSource &&
-            lastEndSource.abs === lastEndAbs &&
-            !pendingBareInt &&
-            token.span
-          ) {
-            pendingBareInt = { lineNumber: hl.lineNumber, ch: token.span.to };
-          } else {
-            markLastEndInterrupted();
+          if (parsed.isReconcilePlaceholder || parsed.isBareInt) {
+            if (parsed.varDefWarning || parsed.placeholderInvalid) {
+              skippedTokens.add(token);
+              warnings.push({
+                date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                reason: parsed.varDefWarning || parsed.reason,
+              });
+              // An invalid open still consumes .mm, but never becomes a writable hint.
+              if (parsed.placeholderKind !== "open") continue;
+            }
+            const pKind = parsed.placeholderKind || "bare-int";
+            if (pKind === "range") {
+              const sAbs = lineBaseAbs + parsed.actualStartMin;
+              const eAbs = lineBaseAbs + parsed.actualEndMin;
+              if (eAbs <= sAbs) {
+                warnings.push({
+                  date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                  reason: "待收账时段结束时间须晚于开始时间（已跳过，未改写前序锚点）",
+                });
+                continue;
+              }
+              if (lastMainEndAbs != null && sAbs < lastMainEndAbs) {
+                warnings.push({
+                  date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                  reason: "开始时间早于上一条有效结束时间，存在时间重叠（已跳过，未改写前序锚点）",
+                });
+                continue;
+              }
+              if (pendingOpen && sAbs < pendingOpen.startAbs) {
+                warnings.push({
+                  date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                  reason: "时间早于前序事项，存在时间重叠（已跳过，未改写前序锚点）",
+                });
+                continue;
+              }
+              recordIntGapAnchor(sAbs, hl, token);
+              closeActiveBareIntHint(sAbs);
+              if (pendingInt) resolvePendingInt(sAbs);
+              closePendingOpenByNextStart(
+                sAbs,
+                hl.lineNumber,
+                "前一条跨小时事项未写结束时间，已被新事项覆盖",
+                hl,
+                token
+              );
+              const startLabel = formatHHmm(sAbs);
+              const endLabel = formatHHmm(eAbs);
+              const durationMin = eAbs - sAbs;
+              const rangeLabel = `${startLabel}–${endLabel}（${formatDuration(durationMin)}）`;
+              addPlaceholderHint(token, {
+                date: doc.date,
+                lineNumber: hl.lineNumber,
+                hour: hl.hour,
+                raw: parsed.raw,
+                placeholderKind: "range",
+                startAbs: sAbs,
+                endAbs: eAbs,
+                startLabel,
+                endLabel,
+                durationMin,
+                rangeLabel,
+                reason: `对应时段 ${rangeLabel}`,
+                priorityHints: Array.isArray(parsed.priorityHints) ? [...parsed.priorityHints] : [],
+              });
+              advanceEndAnchorFromMain(eAbs, hl, token);
+              recordTime(eAbs);
+              continue;
+            }
+            if (pKind === "open") {
+              const sAbs = lineBaseAbs + parsed.actualStartMin;
+              if (lastMainEndAbs != null && sAbs < lastMainEndAbs) {
+                warnings.push({
+                  date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                  reason: "开始时间早于上一条有效结束时间，存在时间重叠（已跳过，未改写前序锚点）",
+                });
+                continue;
+              }
+              if (pendingOpen && sAbs < pendingOpen.startAbs) {
+                warnings.push({
+                  date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                  reason: "时间早于前序事项，存在时间重叠（已跳过，未改写前序锚点）",
+                });
+                continue;
+              }
+              recordIntGapAnchor(sAbs, hl, token);
+              closeActiveBareIntHint(sAbs);
+              if (pendingInt) resolvePendingInt(sAbs);
+              closePendingOpenByNextStart(
+                sAbs,
+                hl.lineNumber,
+                "前一条跨小时事项未写结束时间，已被新事项覆盖",
+                hl,
+                token
+              );
+              markLastEndInterrupted();
+              const startLabel = formatHHmm(sAbs);
+              const hint = {
+                date: doc.date,
+                lineNumber: hl.lineNumber,
+                hour: hl.hour,
+                raw: parsed.raw,
+                placeholderKind: "open",
+                startAbs: sAbs,
+                endAbs: null,
+                startLabel,
+                endLabel: null,
+                durationMin: null,
+                rangeLabel: `${startLabel} 起`,
+                reason: `对应时段 ${startLabel} 起`,
+                priorityHints: Array.isArray(parsed.priorityHints) ? [...parsed.priorityHints] : [],
+              };
+              addPlaceholderHint(token, hint);
+              activeBareIntHint = hint;
+              recordTime(sAbs);
+              continue;
+            }
+            if (pKind === "end") {
+              if (pendingOpen || pendingInt || activeBareIntHint) {
+                markLastEndInterrupted();
+                warnings.push({
+                  date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                  reason: pendingOpen
+                    ? "待收账终点占位之前缺少已结束的前序事项"
+                    : "连续出现待收账占位，缺少带明确时间的后续事项",
+                });
+                continue;
+              }
+              let startAbs;
+              if (lastMainWasToday && lastMainEndAbs != null) {
+                startAbs = lastMainEndAbs;
+              } else if (!lastMainWasToday && hl.hour === 0 && lastMainEndAbs != null) {
+                startAbs = lastMainEndAbs;
+              } else {
+                startAbs = lineBaseAbs;
+              }
+              const eAbs = lineBaseAbs + parsed.actualEndMin;
+              if (eAbs <= startAbs) {
+                warnings.push({
+                  date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                  reason: "待收账终点时间早于或等于前序结束时间（已跳过，未改写前序锚点）",
+                });
+                continue;
+              }
+              const startLabel = (startAbs < dayBaseAbs ? "前日 " : "") + formatHHmm(startAbs);
+              const endLabel = formatHHmm(eAbs);
+              const durationMin = eAbs - startAbs;
+              const rangeLabel = `${startLabel}–${endLabel}（${formatDuration(durationMin)}）`;
+              addPlaceholderHint(token, {
+                date: doc.date,
+                lineNumber: hl.lineNumber,
+                hour: hl.hour,
+                raw: parsed.raw,
+                placeholderKind: "end",
+                startAbs,
+                endAbs: eAbs,
+                startLabel,
+                endLabel,
+                durationMin,
+                rangeLabel,
+                reason: `对应时段 ${rangeLabel}`,
+                priorityHints: Array.isArray(parsed.priorityHints) ? [...parsed.priorityHints] : [],
+              });
+              advanceEndAnchorFromMain(eAbs, hl, token);
+              recordTime(eAbs);
+              continue;
+            }
+            if (pendingOpen || pendingInt || activeBareIntHint) {
+              markLastEndInterrupted();
+              warnings.push({
+                date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                reason: pendingOpen
+                  ? "int 之前缺少已结束的前序事项"
+                  : "连续出现 int，缺少带明确开始时间的后续事项",
+              });
+              continue;
+            }
+            if (
+              lastEndSource &&
+              lastEndSource.abs === lastEndAbs &&
+              !pendingBareInt &&
+              token.span
+            ) {
+              pendingBareInt = { lineNumber: hl.lineNumber, ch: token.span.to };
+            } else {
+              markLastEndInterrupted();
+            }
+            let startAbs;
+            if (lastMainWasToday && lastMainEndAbs != null) {
+              startAbs = lastMainEndAbs;
+            } else if (!lastMainWasToday && hl.hour === 0 && lastMainEndAbs != null) {
+              startAbs = lastMainEndAbs;
+            } else {
+              startAbs = lineBaseAbs;
+            }
+            const startLabel = (startAbs < dayBaseAbs ? "前日 " : "") + formatHHmm(startAbs);
+            const hint = {
+              date: doc.date,
+              lineNumber: hl.lineNumber,
+              hour: hl.hour,
+              raw: parsed.raw,
+              placeholderKind: "bare-int",
+              startAbs,
+              endAbs: null,
+              startLabel,
+              endLabel: null,
+              durationMin: null,
+              rangeLabel: `${startLabel} 起`,
+              reason: `对应时段 ${startLabel} 起`,
+              priorityHints: Array.isArray(parsed.priorityHints) ? [...parsed.priorityHints] : [],
+            };
+            addPlaceholderHint(token, hint);
+            activeBareIntHint = hint;
+            continue;
           }
+          markLastEndInterrupted();
           warnings.push({
             date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
             reason: parsed.reason,
@@ -2494,8 +3865,16 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         continue;
       }
 
-      // 2) Isolated bare close (`.mm` / `mm.`) pairs downward ONLY when no `pendingOpen` awaits closure.
+      // 2) Isolated bare close (`.mm` / `mm.`) closes an active open placeholder (`mm{...}`)
+      //    first (preventing false downward plan claiming), otherwise pairs downward ONLY when no `pendingOpen` awaits closure.
       if (parsed.kind === "close-only" && !pendingOpen) {
+        if (activeBareIntHint?.placeholderKind === "open") {
+          const endAbs = dayBaseAbs + hl.hour * 60 + parsed.endMin;
+          closeActiveBareIntHint(endAbs);
+          advanceEndAnchorFromMain(endAbs, hl, token);
+          recordTime(endAbs);
+          continue;
+        }
         // A valid bare close invalidates a preceding `int`; release its reserved
         // plan before choosing the nearest downward plan (keep `pendingInt` so
         // the failure warning and `blockedByPending` guard still run below).
@@ -2510,6 +3889,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             ...token,
             kind: "event",
             title: downPair.title,
+            ...(downPair.minuteParts ? { minuteParts: downPair.minuteParts } : {}),
             actualStartMin: null,
             actualEndMin: parsed.endMin,
             actualRaw: parsed.raw,
@@ -2536,7 +3916,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         releaseRefs(pendingInt);
         const retryUp = token.upRef ? up.lookup(hl, token) : null;
         const retryDown = token.downRef ? down.lookup(hl, tokIdx, token, { isBare: false }) : null;
-        if (token.title || retryUp || retryDown) {
+        if (parsed.title || retryUp || retryDown) {
           pendingInt.upPair = null;
           pendingInt.downPair = null;
           upPair = retryUp;
@@ -2546,8 +3926,11 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
           down.commit(savedDown);
         }
       }
-      if (upPair) parsed = { ...token, title: upPair.title };
-      else if (downPair && token.downRef) parsed = { ...token, title: downPair.title };
+      if (upPair) {
+        parsed = { ...parsed, title: upPair.title, ...(upPair.minuteParts ? { minuteParts: upPair.minuteParts } : {}) };
+      } else if (downPair && token.downRef) {
+        parsed = { ...parsed, title: downPair.title, ...(downPair.minuteParts ? { minuteParts: downPair.minuteParts } : {}) };
+      }
 
       if (parsed.upRef && !upPair) {
         warnings.push({
@@ -2571,6 +3954,78 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       }
 
       if (parsed.kind === "interpolated") {
+        dropActiveBareIntHint();
+        if (parsed.implicitBrace) {
+          if (pendingInt) {
+            failPendingInt("连续出现省略起点的事项，缺少带明确开始时间的后续事项");
+            markLastEndInterrupted();
+            warnings.push({
+              date: doc.date,
+              lineNumber: hl.lineNumber,
+              hour: hl.hour,
+              raw: parsed.raw,
+              reason: "省略开始时间的分钟构成之前缺少已结束的前序事项",
+            });
+            continue;
+          }
+          if (pendingOpen || lastEndAbs == null) {
+            warnings.push({
+              date: doc.date,
+              lineNumber: hl.lineNumber,
+              hour: hl.hour,
+              raw: parsed.raw,
+              reason: "省略开始时间的分钟构成之前缺少已结束的前序事项",
+            });
+            if (pendingOpen && !parsed.upRef && !parsed.downRef) {
+              releaseRefs(pendingOpen);
+              dropGapAnchor(pendingOpen._gapAnchor);
+              pendingOpen = null;
+              producedOpen = null;
+            }
+            markLastEndInterrupted();
+            continue;
+          }
+          const startAbs = lastEndAbs;
+          const crossDayStart = startAbs < dayBaseAbs;
+          const markedPlan = upPair || downPair ? null : lookupMarkedPlan(parsed, startAbs);
+          commitRefs(upPair, downPair, markedPlan);
+          const linkedOpenPlan = upPair || downPair || markedPlan;
+          const openId = `${doc.date || doc.dayIndex}#${++openSeq}`;
+          const openObj = {
+            openId,
+            _gapAnchor: null,
+            isImplicitBrace: true,
+            tokenSpanEnd: token.span ? token.span.to : null,
+            upPair,
+            downPair,
+            markedPlan,
+            date: crossDayStart ? (inheritedPrevDate || doc.date) : doc.date,
+            dayIndex: crossDayStart ? Math.floor(startAbs / 1440) : doc.dayIndex,
+            lineNumber: hl.lineNumber,
+            hour: hl.hour,
+            title: parsed.title,
+            ...(parsed.minuteParts ? { minuteParts: parsed.minuteParts } : {}),
+            linkMarker: parsed.linkMarker || null,
+            ...resolvePlanFields(parsed, linkedOpenPlan, lineBaseAbs),
+            startAbs,
+            planStartAbs: parsed.planStartMin != null
+              ? lineBaseAbs + parsed.planStartMin
+              : linkedOpenPlan?.planStartAbs ?? null,
+            raw: parsed.raw,
+          };
+          pendingOpen = openObj;
+          producedOpen = openObj;
+          warningsAtOpen = warnings.length;
+          markLastEndInterrupted();
+          recordTime(startAbs);
+          firstEventSeen = true;
+          if (parsed.companions?.length) {
+            for (const comp of parsed.companions) {
+              openCompanionItem(comp, startAbs, hl, token, tokIdx, { attachedOpenId: openId });
+            }
+          }
+          continue;
+        }
         if (pendingInt) {
           failPendingInt("连续出现 int，缺少带明确开始时间的后续事项");
           markLastEndInterrupted();
@@ -2615,8 +4070,11 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
           tokIdx,
           startAbs: lastEndAbs,
           title: parsed.title,
+          ...(parsed.minuteParts ? { minuteParts: parsed.minuteParts } : {}),
           linkMarker: parsed.linkMarker || null,
-          companions: parsed.companions || null,
+          companions: parsed.companions
+            ? parsed.companions.map((spec) => ({ spec, writeSeq: ++companionWriteSeq }))
+            : null,
           ...resolvePlanFields(parsed, linkedIntPlan, lineBaseAbs),
           raw: parsed.raw,
         };
@@ -2624,11 +4082,13 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       }
 
       if (parsed.kind === "close-only") {
+        dropActiveBareIntHint();
         if (pendingInt) {
           failPendingInt("int 之后必须是带明确开始时间的事项");
         }
         const endAbs = dayBaseAbs + hl.hour * 60 + parsed.endMin;
         if (pendingOpen) {
+          const closedOpenId = pendingOpen.openId || null;
           const finalized = finalizePendingOpen(
             pendingOpen,
             endAbs,
@@ -2651,6 +4111,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             advanceEndAnchorFromMain(endAbs, hl, token);
             pendingOpen = null;
             producedOpen = null;
+            if (closedOpenId) closeAttachedCompanions(closedOpenId, endAbs, hl, token);
           }
         } else {
           recordTime(endAbs);
@@ -2670,19 +4131,25 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       if (parsed.actualStartMin != null && parsed.actualEndMin == null) {
         const nextStartAbs = lineBaseAbs + parsed.actualStartMin;
         const openedGapAnchor = recordIntGapAnchor(nextStartAbs, hl, token);
+        closeActiveBareIntHint(nextStartAbs);
         if (pendingInt) {
           resolvePendingInt(nextStartAbs);
         }
         closePendingOpenByNextStart(
           nextStartAbs,
           hl.lineNumber,
-          "前一条跨小时事项未写结束时间，已被新事项覆盖"
+          "前一条跨小时事项未写结束时间，已被新事项覆盖",
+          hl,
+          token
         );
         const markedPlan = upPair || downPair ? null : lookupMarkedPlan(parsed, nextStartAbs);
         commitRefs(upPair, downPair, markedPlan);
         const linkedOpenPlan = upPair || downPair || markedPlan;
+        const openId = `${doc.date || doc.dayIndex}#${++openSeq}`;
         const openObj = {
+          openId,
           _gapAnchor: openedGapAnchor,
+          tokenSpanEnd: token.span ? token.span.to : null,
           upPair,
           downPair,
           markedPlan,
@@ -2691,6 +4158,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
           lineNumber: hl.lineNumber,
           hour: hl.hour,
           title: parsed.title,
+          ...(parsed.minuteParts ? { minuteParts: parsed.minuteParts } : {}),
           linkMarker: parsed.linkMarker || null,
           ...resolvePlanFields(parsed, linkedOpenPlan, lineBaseAbs),
           startAbs: nextStartAbs,
@@ -2701,12 +4169,13 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         };
         pendingOpen = openObj;
         producedOpen = openObj;
+        warningsAtOpen = warnings.length;
         markLastEndInterrupted();
         recordTime(openObj.startAbs);
         firstEventSeen = true;
         if (parsed.companions?.length) {
           for (const comp of parsed.companions) {
-            openCompanionItem(comp, nextStartAbs, hl, token, tokIdx);
+            openCompanionItem(comp, nextStartAbs, hl, token, tokIdx, { attachedOpenId: openId });
           }
         }
         continue;
@@ -2718,12 +4187,13 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         const endAbs = lineBaseAbs + parsed.actualEndMin;
         const duration = endAbs - startAbs;
         recordIntGapAnchor(startAbs, hl, token);
+        closeActiveBareIntHint(startAbs);
         if (pendingInt) {
           resolvePendingInt(startAbs);
         }
 
         // A3: only close/invalidate pendingOpen after validation succeeds
-        closePendingOpenByNextStart(startAbs, hl.lineNumber, "未写结束时间，已被后续闭合事项中止");
+        closePendingOpenByNextStart(startAbs, hl.lineNumber, "未写结束时间，已被后续闭合事项中止", hl, token);
 
         const markedPlan = upPair || downPair ? null : lookupMarkedPlan(parsed, startAbs, { refEndAbs: endAbs });
         commitRefs(upPair, downPair, markedPlan);
@@ -2749,6 +4219,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
           lineNumber: hl.lineNumber,
           ...(downPair?.isBare ? { closeLineNumber: downPair.planLine.lineNumber } : {}),
           title: parsed.title,
+          ...(parsed.minuteParts ? { minuteParts: parsed.minuteParts } : {}),
           linkMarker: parsed.linkMarker || null,
           inlineCategory: plan.inlineCategory,
           startAbs,
@@ -2772,9 +4243,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         advanceEndAnchorFromMain(endAbs, hl, token);
         if (parsed.companions?.length) {
           for (const comp of parsed.companions) {
-            emitClosedCompanionItem(comp, startAbs, endAbs, hl, token, tokIdx, {
-              skipAnchorAdvance: true,
-            });
+            emitClosedCompanionItem(comp, startAbs, endAbs, hl, token, tokIdx);
           }
         }
         continue;
@@ -2849,6 +4318,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             title: finalized.event.title,
           });
         }
+        const closedOpenId = pendingOpen.openId || null;
         pendingOpen = null;
         producedOpen = null;
         events.push(finalized.event);
@@ -2859,16 +4329,16 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             if (matchIdx !== -1) {
               closeCompanionAt(matchIdx, endAbs, hl, token, comp, tokIdx);
             } else {
-              emitClosedCompanionItem(comp, finalized.event.startAbs, endAbs, hl, token, tokIdx, {
-                skipAnchorAdvance: true,
-              });
+              emitClosedCompanionItem(comp, finalized.event.startAbs, endAbs, hl, token, tokIdx);
             }
           }
         }
+        if (closedOpenId) closeAttachedCompanions(closedOpenId, endAbs, hl, token);
         continue;
       }
 
       const hadPendingInt = Boolean(pendingInt);
+      dropActiveBareIntHint();
       if (pendingInt) {
         failPendingInt("int 之后必须是带明确开始时间的事项");
       }
@@ -2962,6 +4432,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         originDate: crossDay ? inheritedPrevDate || doc.date : doc.date,
         lineNumber: hl.lineNumber,
         title: parsed.title,
+        ...(parsed.minuteParts ? { minuteParts: parsed.minuteParts } : {}),
         linkMarker: parsed.linkMarker || null,
         inlineCategory: plan.inlineCategory,
         startAbs,
@@ -2992,7 +4463,6 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
           } else {
             emitClosedCompanionItem(comp, startAbs, endAbs, hl, token, tokIdx, {
               hasReliableStart,
-              skipAnchorAdvance: true,
             });
           }
         }
@@ -3000,16 +4470,22 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     }
   }
 
+  dropActiveBareIntHint();
   if (pendingInt) {
     failPendingInt("int 之后缺少带开始时间的后续事项");
   }
 
-  const expandedEvents = expandDualSubProjectEvents(events, dayBaseAbs);
+  // The next day starts a fresh warning list. Preserve interruptions across midnight.
+  if (producedOpen && warnings.length > warningsAtOpen) producedOpen._gapInterrupted = true;
+  const expandedEvents = expandEvents(events, dayBaseAbs, warnings);
+  // Keep source order for simultaneous companions, before sorting into
+  // canonical start-time order (matching parseMultiDayLogs).
+  const companionOrigins = logicalEvents(expandedEvents.filter((ev) => ev.isCompanion));
   expandedEvents.sort(
     (a, b) =>
-      a.endAbs - b.endAbs ||
+      a.startAbs - b.startAbs ||
       Number(Boolean(a.isCompanion)) - Number(Boolean(b.isCompanion)) ||
-      a.startAbs - b.startAbs
+      a.endAbs - b.endAbs
   );
 
   const markedPlans = new Map();
@@ -3019,20 +4495,22 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     else markedPlans.set(key, entry);
   }
   return {
-    events: expandedEvents, sourceEvents: events, closedByNextStart, warnings, latestTimelineMin, intGapAnchors, upPairs: up.pairs, downPairs: down.pairs,
-    claimedMarkedKeys,
+    events: expandedEvents, sourceEvents: events, companionOrigins, closedByNextStart, warnings, intHints, latestTimelineMin, intGapAnchors, upPairs: up.pairs, downPairs: down.pairs,
+    claimedMarkedKeys, varMap, resolvedTitles, resolvedMinuteParts, placeholderHints, skippedTokens,
     carry: {
       dayIndex: doc.dayIndex, date: doc.date, endAbs: producedEndAbs,
       mainEndAbs: producedMainEndAbs,
       open: producedOpen,
       companions: pendingCompanions.map((item) => ({ ...item })),
+      companionWriteSeq,
       markedPlans, night: up.remainingNight(),
     },
   };
 }
 
-function parseMultiDayLogs(dayFiles) {
+function parseMultiDayLogs(dayFiles, options = {}) {
   const normalized = (dayFiles || [])
+    .filter((f) => !isProtectedFreeZonePath(f.path))
     .map((f) => {
       const fm = extractFrontmatter(f.content);
       const dateStr = f.date || fm.props.date || "";
@@ -3050,17 +4528,17 @@ function parseMultiDayLogs(dayFiles) {
     .sort((a, b) => a.dayIndex - b.dayIndex);
 
   const days = [];
-  const companionOrder = new Map();
   let previous;
+  let globalCompanionWriteSeq = 0;
   for (const doc of normalized) {
     const section = findTimelineSection(doc.lines, doc.fmEndLine);
     const hourLines = extractHourLines(doc.lines, section);
-    const prior = previous?.dayIndex === doc.dayIndex - 1 ? previous : undefined;
-    const { events, sourceEvents, warnings, latestTimelineMin, intGapAnchors, carry } =
+    const prior = previous?.dayIndex === doc.dayIndex - 1
+      ? { ...previous, companionWriteSeq: Math.max(previous.companionWriteSeq ?? 0, globalCompanionWriteSeq) }
+      : { companionWriteSeq: globalCompanionWriteSeq };
+    const { events, warnings, intHints, latestTimelineMin, intGapAnchors, carry } =
       parseTimelineRows(doc, hourLines, null, prior);
-    for (const ev of sourceEvents) {
-      if (ev.isCompanion) companionOrder.set(ev, companionOrder.size);
-    }
+    globalCompanionWriteSeq = carry.companionWriteSeq ?? globalCompanionWriteSeq;
     previous = carry;
     if (section.truncatedByStampLine !== -1) {
       const stampRaw = doc.lines[section.truncatedByStampLine].trim();
@@ -3140,9 +4618,17 @@ function parseMultiDayLogs(dayFiles) {
       hasTimeline: section.found,
       events,
       warnings,
+      intHints,
       intGapAnchors,
       openAtDayEnd: carry.open,
     });
+  }
+
+  if (typeof options?.transformDayEvents === "function") {
+    for (const day of days) {
+      const transformed = options.transformDayEvents(day);
+      if (Array.isArray(transformed)) day.events = transformed;
+    }
   }
 
   // A7: enforce main-over-companion priority on the global absolute-minute axis
@@ -3253,11 +4739,10 @@ function parseMultiDayLogs(dayFiles) {
   }
 
   pendingCompanionEntries.sort(
-    // Both halves of a dual companion keep the priority of the original unsplit occurrence.
+    // Stack layer order: later-written companion sits on top and covers earlier-written ones.
+    // Both halves of a dual companion share the owner's writeSeq.
     (a, b) =>
-      a.owner.startAbs - b.owner.startAbs ||
-      a.owner.endAbs - b.owner.endAbs ||
-      (companionOrder.get(a.owner) ?? 0) - (companionOrder.get(b.owner) ?? 0) ||
+      (b.owner.writeSeq ?? 0) - (a.owner.writeSeq ?? 0) ||
       a.ev.startAbs - b.ev.startAbs ||
       a.ev.endAbs - b.ev.endAbs ||
       a.origSeq - b.origSeq
@@ -3404,7 +4889,7 @@ function applyQuickTimeInsert(content, nowDate, mode, optionalTitle, options = {
     cursorCh = block[1 + targetHour].length;
   } else {
     const hourLines = extractHourLines(lines, section);
-    const { downPairs: crossHourPairs, upPairs, claimedMarkedKeys } = resolveTimelinePairs(hourLines, {
+    const { downPairs: crossHourPairs, upPairs, claimedMarkedKeys, resolvedTitles } = resolveTimelinePairs(hourLines, {
       date: formatDateKey(dt),
       prior: options.prior,
       prevDays: options.prevDays,
@@ -3414,7 +4899,7 @@ function applyQuickTimeInsert(content, nowDate, mode, optionalTitle, options = {
     const isLinkedMarkerPlan = (item) =>
       item.kind === "plan-only" &&
       Boolean(item.linkMarker) &&
-      claimedMarkedKeys.has(item.title + "\0" + item.linkMarker);
+      claimedMarkedKeys.has((resolvedTitles?.get(item) || item.title) + "\0" + item.linkMarker);
     const isUnexecutedPlan = (item) =>
       item.kind === "plan-only" && !crossHourPairs.byPlanToken.has(item);
     const isUntimestampedDraft = (item) =>
@@ -3609,15 +5094,22 @@ function applyGapIntInsert(content, dateStr, gap, options = {}) {
   const hourLines = extractHourLines(lines, section);
   const doc = { date: dateStr, dayIndex, lines, fmEndLine: fm.endLine };
   const parsed = parseTimelineRows(doc, hourLines, null, options.prior || {});
-  const anchor = (parsed.intGapAnchors || []).find(
-    (item) => item.startMin === gap.startMin && item.endMin === gap.endMin
-  );
+  const anchor =
+    (parsed.intGapAnchors || []).find(
+      (item) => item.startMin === gap.startMin && item.endMin === gap.endMin
+    ) ||
+    (parsed.intGapAnchors || []).find(
+      (item) => item.startMin <= gap.startMin && item.endMin >= gap.endMin
+    );
   if (!anchor) {
+    const isMiddleGap = gap.startMin > 0 && gap.endMin < 1440;
     return {
       content,
       edits: [],
       blocked: true,
-      reason: "该空白时段缺少前后相邻事项，无法插入 int 时间戳。",
+      reason: isMiddleGap
+        ? "该空白时段位于已闭合花括号或不可直接切分的区间内，无法自动插入 int。"
+        : "该空白时段缺少前后相邻事项，无法插入 int 时间戳。",
     };
   }
   if (anchor.existingBareInt) {
@@ -3631,6 +5123,10 @@ function applyGapIntInsert(content, dateStr, gap, options = {}) {
     };
   }
 
+  const insertToken =
+    anchor.closeMinute != null
+      ? `.${String(anchor.closeMinute).padStart(2, "0")}  int`
+      : "int";
   let cursorLine;
   let cursorCh;
   let before;
@@ -3641,7 +5137,7 @@ function applyGapIntInsert(content, dateStr, gap, options = {}) {
     before = lines[cursorLine];
     const leftTrimmed = before.slice(0, anchor.nextTokenFrom).trimEnd();
     const rightPart = before.slice(anchor.nextTokenFrom);
-    const leftWithInt = leftTrimmed + "  int";
+    const leftWithInt = leftTrimmed + "  " + insertToken;
     after = leftWithInt + "  " + rightPart;
     cursorCh = leftWithInt.length;
   } else if (anchor.prevLine != null) {
@@ -3656,12 +5152,12 @@ function applyGapIntInsert(content, dateStr, gap, options = {}) {
     if (firstTrailingPlan) {
       const leftTrimmed = before.slice(0, firstTrailingPlan.span.from).trimEnd();
       const rightPart = before.slice(firstTrailingPlan.span.from);
-      const leftWithInt = leftTrimmed + "  int";
+      const leftWithInt = leftTrimmed + "  " + insertToken;
       after = leftWithInt + "  " + rightPart;
       cursorCh = leftWithInt.length;
     } else {
       const leftTrimmed = before.trimEnd();
-      after = leftTrimmed + "  int";
+      after = leftTrimmed + "  " + insertToken;
       cursorCh = after.length;
     }
   } else if (anchor.nextLine != null && anchor.nextTokenFrom != null) {
@@ -3671,7 +5167,7 @@ function applyGapIntInsert(content, dateStr, gap, options = {}) {
     const leftTrimmed = before.slice(0, anchor.nextTokenFrom).trimEnd();
     const rightPart = before.slice(anchor.nextTokenFrom);
     const sep = nextHl && leftTrimmed.length <= nextHl.hourSpan.to ? " " : "  ";
-    const leftWithInt = leftTrimmed + sep + "int";
+    const leftWithInt = leftTrimmed + sep + insertToken;
     after = leftWithInt + "  " + rightPart;
     cursorCh = leftWithInt.length;
   } else {
@@ -3774,8 +5270,15 @@ module.exports = {
   logicalEvents,
   resolvePriorContext,
   stripTrailingLinkMarker,
+  stripTrailingVarMarker,
+  parseVarRefPrefix,
+  stripTitleVarAndQuote,
+  stripTrailingReminder,
+  splitTaskPlan,
+  extractTaskVarDefs,
   formatEventDisplayTitle,
   validateProjectShortName,
+  formatTimelineShortName,
   tokenizeHourLineWithSpans,
   parseTimelineRows,
   parseMultiDayLogs,
@@ -3795,228 +5298,749 @@ module.exports = {
 };
 
   },
+  "./core/screentime.js": function(module, exports, __localRequire) {
+"use strict";
+
+const {
+  formatHHmm,
+  dateKeyToDayIndex,
+  dayIndexToDateKey,
+  extractMainTitle,
+} = __localRequire("./core/parser.js");
+const { classifyEventTitle, normalizeHierarchyTitle, splitHierarchySegments } = __localRequire("./core/stats.js");
+
+const MIN_OVERRIDE_DURATION_SEC = 60;
+const RE_LEDGER_PATH = /^屏幕时间\/(\d{4}-\d{2})\/(\d{4}-\d{2}-\d{2})\.(pc|mobile)\.json$/;
+const KNOWN_BROWSER_PROCESSES = new Set([
+  "chrome",
+  "msedge",
+  "edge",
+  "firefox",
+  "brave",
+  "arc",
+  "opera",
+  "vivaldi",
+  "360chrome",
+  "360se",
+  "qqbrowser",
+  "quark",
+  "waterfox",
+  "librewolf",
+  "floorp",
+  "zen",
+]);
+
+function normalizeProcessId(processId) {
+  let s = String(processId || "").trim().toLowerCase();
+  if (!s) return "";
+  const slash = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  if (slash >= 0) s = s.slice(slash + 1);
+  if (s.endsWith(".exe")) s = s.slice(0, -4);
+  return s.trim();
+}
+
+function isKnownBrowserProcess(processId) {
+  return KNOWN_BROWSER_PROCESSES.has(normalizeProcessId(processId));
+}
+
+function extractBindingRules(bindings, device) {
+  if (!bindings || typeof bindings !== "object") return [];
+  if (device !== "pc" && device !== "mobile") return [];
+  const key = device + "Rules";
+  const split = bindings[device];
+  if (Array.isArray(split)) return split;
+  // A present device document is authoritative, even when malformed.
+  if (split != null) {
+    if (Array.isArray(split[key])) return split[key];
+    return Array.isArray(split.rules) ? split.rules : [];
+  }
+  if (Array.isArray(bindings[key])) return bindings[key];
+  return Array.isArray(bindings.legacy?.[key]) ? bindings.legacy[key] : [];
+}
+
+// Only bindings have a depth limit. Leave manual titles and dictionary entries alone.
+function readBindableItem(value) {
+  if (typeof value !== "string" || /^\s*[:：]/.test(value)) return "";
+  const parts = splitHierarchySegments(value);
+  return parts.length <= 2 ? parts.join(":") : "";
+}
+
+// Older ledgers mix private titles with BrowserWindowNormalizer's canonical
+// labels. Match only exact labels, retaining the historical B站 alias.
+const LEGACY_BROWSER_SITES = new Set([
+  "哔哩哔哩", "B站", "YouTube", "知乎", "GitHub", "小红书", "百度", "Google", "Bing",
+  "微博", "豆瓣", "ChatGPT", "Gemini", "Claude", "Notion", "Wikipedia", "X", "Reddit",
+  "淘宝", "京东", "抖音", "Stack Overflow", "CSDN", "掘金", "微信公众平台",
+]);
+
+// Explicit bindings take precedence over recognized sites and app names.
+function resolveLedgerSegmentTitle(item, device, bindings = null, categories = null) {
+  const dev = device || item?.device || "";
+  const id = typeof item?.id === "string" ? item.id.trim() : "";
+  const name = typeof item?.name === "string" ? item.name.trim() : "";
+  const rawTitle = typeof item?.title === "string" ? item.title.trim() : "";
+  const site = typeof item?.site === "string" ? item.site.trim() : "";
+
+  const ledgerBound = readBindableItem(item?.boundItem);
+  const rules = extractBindingRules(bindings, dev);
+  let ruleBound = "";
+  if (dev === "pc") {
+    const proc = normalizeProcessId(id);
+    const isBrowser = isKnownBrowserProcess(proc);
+    const siteOnly = isBrowser && Boolean(site) && (!rawTitle || rawTitle.toLowerCase() === site.toLowerCase());
+    let windowRule = null;
+    let confirmedWindowBound = null;
+    let siteRule = null;
+    let appRule = null;
+    for (const rule of rules) {
+      if (!rule || typeof rule !== "object") continue;
+      if (normalizeProcessId(rule.processName) !== proc) continue;
+      const itemName = readBindableItem(rule.itemName);
+      if (!itemName) continue;
+      const pattern = typeof rule.pattern === "string" ? rule.pattern.trim() : "";
+      if (rule.matchType === "window") {
+        if (!siteOnly && pattern && rawTitle && rawTitle.toLowerCase().includes(pattern.toLowerCase())) {
+          windowRule = itemName;
+          break;
+        }
+        // Browser ledgers strip raw tab titles for privacy; keep a ledger boundItem
+        // when corroborated by an active same-process window rule so site/app rules
+        // do not downgrade it.
+        if (!confirmedWindowBound && isBrowser && pattern && ledgerBound && itemName === ledgerBound) {
+          confirmedWindowBound = itemName;
+        }
+      } else if (rule.matchType === "site") {
+        const siteCandidate = site || rawTitle;
+        if (!siteRule && isBrowser && pattern && siteCandidate && siteCandidate.toLowerCase() === pattern.toLowerCase()) {
+          siteRule = itemName;
+        }
+      } else if (rule.matchType === "app") {
+        if (!appRule) appRule = itemName;
+      }
+    }
+    ruleBound = windowRule || confirmedWindowBound || siteRule || appRule || "";
+  } else if (dev === "mobile") {
+    for (const rule of rules) {
+      if (!rule || typeof rule !== "object") continue;
+      if (rule.matchType && rule.matchType !== "app") continue;
+      const pkg = typeof rule.packageName === "string" ? rule.packageName.trim() : "";
+      if (!pkg || pkg !== id) continue;
+      ruleBound = readBindableItem(rule.itemName);
+      if (ruleBound) break;
+    }
+  }
+
+  const boundTitle = ruleBound || ledgerBound;
+  const attachCategory = (result) => {
+    if (!Array.isArray(categories) || !categories.length) return result;
+    const cat = classifyEventTitle(result.title, null, categories, false);
+    return { ...result, categoryId: cat.id, categoryName: cat.name, classified: cat.classified };
+  };
+
+  if (boundTitle) {
+    return attachCategory({ title: boundTitle, bound: true, isBrowserSite: false });
+  }
+
+  if (dev === "pc" && isKnownBrowserProcess(id)) {
+    const recognized = site || (LEGACY_BROWSER_SITES.has(rawTitle) ? rawTitle : "");
+    if (recognized) return attachCategory({ title: recognized, bound: false, isBrowserSite: true });
+  }
+
+  return attachCategory({ title: name || id, bound: false, isBrowserSite: false });
+}
+
+function isScreenTimeLedgerPath(relPath) {
+  const norm = String(relPath || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  return RE_LEDGER_PATH.test(norm);
+}
+
+function isValidLedgerSecond(value) {
+  return Number.isSafeInteger(value) && value >= 0 && value <= 86400;
+}
+
+/**
+ * Whitelist-only ingestion of a daily `.pc.json` or `.mobile.json` ledger's `timeline`.
+ * Uses shared `resolveLedgerSegmentTitle` so display and reconcile stay 100% aligned
+ * while ensuring private raw PC window titles are NEVER retained in output segments.
+ */
+function parseScreenLedgerTimeline(input, expectedDate = null, expectedDevice = null, options = {}) {
+  let data = input;
+  if (typeof data === "string") {
+    try {
+      data = JSON.parse(data.replace(/^\uFEFF/, ""));
+    } catch {
+      return null;
+    }
+  }
+  if (
+    !data ||
+    data.schemaVersion !== 1 ||
+    (data.device !== "pc" && data.device !== "mobile") ||
+    typeof data.date !== "string" ||
+    data.date.length !== 10 ||
+    dateKeyToDayIndex(data.date) == null ||
+    !Array.isArray(data.timeline)
+  ) {
+    return null;
+  }
+  if (expectedDate && data.date !== expectedDate) return null;
+  if (expectedDevice && data.device !== expectedDevice) return null;
+
+  const bindings = options?.bindings || null;
+
+  const rawSegments = [];
+  for (const item of data.timeline) {
+    if (!item || typeof item !== "object") continue;
+    const startSec = item.startSecOfDay;
+    const endSec = item.endSecOfDay;
+    if (!isValidLedgerSecond(startSec) || !isValidLedgerSecond(endSec) || endSec <= startSec) {
+      continue;
+    }
+    const resolved = resolveLedgerSegmentTitle(item, data.device, bindings);
+    const title = resolved.title;
+    if (!title) continue;
+    rawSegments.push({
+      startSecOfDay: startSec,
+      endSecOfDay: endSec,
+      durationSec: endSec - startSec,
+      device: data.device,
+      title,
+      bound: Boolean(resolved.bound),
+      isBrowserSite: Boolean(resolved.isBrowserSite),
+      appId: typeof item.id === "string" ? item.id.trim() : "",
+      appName: typeof item.name === "string" ? item.name.trim() : "",
+    });
+  }
+
+  rawSegments.sort((a, b) => a.startSecOfDay - b.startSecOfDay || a.endSecOfDay - b.endSecOfDay);
+
+  // Clamp any accidental internal overlap within a single device while preserving
+  // each segment's original start timestamp as its foreground switch time.
+  const sanitized = [];
+  let cursor = 0;
+  for (const seg of rawSegments) {
+    const s = Math.max(cursor, seg.startSecOfDay);
+    const e = seg.endSecOfDay;
+    if (e <= s) continue;
+    sanitized.push({
+      startSecOfDay: s,
+      endSecOfDay: e,
+      switchSec: seg.startSecOfDay,
+      durationSec: e - s,
+      device: seg.device,
+      title: seg.title,
+      bound: seg.bound,
+      isBrowserSite: seg.isBrowserSite,
+      appId: seg.appId,
+      appName: seg.appName,
+    });
+    cursor = e;
+  }
+
+  return {
+    schemaVersion: 1,
+    date: data.date,
+    device: data.device,
+    updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : null,
+    timeline: sanitized,
+  };
+}
+
+/**
+ * Deduplicates overlapping PC and Mobile timelines using attention-switch ownership:
+ * - When both devices are active at the same second, the device with the more recent
+ *   foreground switch (`switchSec`) is the active side (PC wins exact same-second ties).
+ * - Any contiguous overriding insertion shorter than `minOverrideDurationSec` (default 60s)
+ *   reverts back to the underlying device so brief notification checks do not fragment
+ *   the primary activity.
+ * - Adjacent touching segments with the same title are merged cleanly.
+ */
+function deduplicateDualDeviceTimeline(pcTimeline, mobileTimeline, options = {}) {
+  const minOverrideSec =
+    Number.isFinite(options.minOverrideDurationSec) && options.minOverrideDurationSec >= 0
+      ? options.minOverrideDurationSec
+      : MIN_OVERRIDE_DURATION_SEC;
+  const getRank =
+    typeof options.priorityRank === "function"
+      ? (seg) => {
+          const r = options.priorityRank(seg);
+          return Number.isFinite(r) ? r : 0;
+        }
+      : null;
+
+  const pc = Array.isArray(pcTimeline) ? pcTimeline : [];
+  const mob = Array.isArray(mobileTimeline) ? mobileTimeline : [];
+  if (!pc.length && !mob.length) return [];
+
+  const pointSet = new Set();
+  for (const s of pc) {
+    pointSet.add(s.startSecOfDay);
+    pointSet.add(s.endSecOfDay);
+  }
+  for (const s of mob) {
+    pointSet.add(s.startSecOfDay);
+    pointSet.add(s.endSecOfDay);
+  }
+  const points = Array.from(pointSet).sort((a, b) => a - b);
+
+  // Sweep elementary intervals across both sorted non-overlapping device timelines.
+  const elementary = [];
+  let pi = 0;
+  let mi = 0;
+  for (let i = 0; i < points.length - 1; i++) {
+    const t0 = points[i];
+    const t1 = points[i + 1];
+    if (t1 <= t0) continue;
+    while (pi < pc.length && pc[pi].endSecOfDay <= t0) pi++;
+    while (mi < mob.length && mob[mi].endSecOfDay <= t0) mi++;
+    const curPc = pi < pc.length && pc[pi].startSecOfDay <= t0 && pc[pi].endSecOfDay >= t1 ? pc[pi] : null;
+    const curMob = mi < mob.length && mob[mi].startSecOfDay <= t0 && mob[mi].endSecOfDay >= t1 ? mob[mi] : null;
+    if (!curPc && !curMob) continue;
+
+    if (curPc && !curMob) {
+      elementary.push({
+        startSec: t0,
+        endSec: t1,
+        device: "pc",
+        title: curPc.title,
+        fallback: null,
+      });
+    } else if (!curPc && curMob) {
+      elementary.push({
+        startSec: t0,
+        endSec: t1,
+        device: "mobile",
+        title: curMob.title,
+        fallback: null,
+      });
+    } else {
+      const pcRank = getRank ? getRank(curPc) : 0;
+      const mobRank = getRank ? getRank(curMob) : 0;
+      if (mobRank > pcRank) {
+        elementary.push({
+          startSec: t0,
+          endSec: t1,
+          device: "mobile",
+          title: curMob.title,
+          seg: curMob,
+          fallback: { device: "pc", title: curPc.title, seg: curPc },
+        });
+      } else if (pcRank > mobRank) {
+        elementary.push({
+          startSec: t0,
+          endSec: t1,
+          device: "pc",
+          title: curPc.title,
+          seg: curPc,
+          fallback: { device: "mobile", title: curMob.title, seg: curMob },
+        });
+      } else {
+        const pcSwitch = curPc.switchSec ?? curPc.startSecOfDay;
+        const mobSwitch = curMob.switchSec ?? curMob.startSecOfDay;
+        if (mobSwitch > pcSwitch) {
+          elementary.push({
+            startSec: t0,
+            endSec: t1,
+            device: "mobile",
+            title: curMob.title,
+            seg: curMob,
+            fallback: { device: "pc", title: curPc.title, seg: curPc },
+          });
+        } else if (pcSwitch > mobSwitch) {
+          elementary.push({
+            startSec: t0,
+            endSec: t1,
+            device: "pc",
+            title: curPc.title,
+            seg: curPc,
+            fallback: { device: "mobile", title: curMob.title, seg: curMob },
+          });
+        } else {
+          // Exact same-second tie: prefer PC and do NOT mark as an insertion override.
+          elementary.push({
+            startSec: t0,
+            endSec: t1,
+            device: "pc",
+            title: curPc.title,
+            seg: curPc,
+            fallback: null,
+          });
+        }
+      }
+    }
+  }
+
+  // Group contiguous runs of the same (device, title). If a run overrides the other
+  // device and its total duration is strictly below minOverrideSec, revert its
+  // overlapped elementary pieces back to the underlying device — EXCEPT never revert
+  // to an underlying segment that was itself a filtered/sub-threshold insertion.
+  if (minOverrideSec > 0 && elementary.length > 0) {
+    const revertedSegs = new Set();
+    let runStart = 0;
+    while (runStart < elementary.length) {
+      const first = elementary[runStart];
+      let runEnd = runStart + 1;
+      let runSec = first.endSec - first.startSec;
+      let hasOverride = Boolean(first.fallback);
+      while (
+        runEnd < elementary.length &&
+        elementary[runEnd].startSec === elementary[runEnd - 1].endSec &&
+        elementary[runEnd].device === first.device &&
+        elementary[runEnd].title === first.title
+      ) {
+        runSec += elementary[runEnd].endSec - elementary[runEnd].startSec;
+        if (elementary[runEnd].fallback) hasOverride = true;
+        runEnd++;
+      }
+      if (hasOverride && runSec < minOverrideSec) {
+        for (let k = runStart; k < runEnd; k++) {
+          const fb = elementary[k].fallback;
+          if (!fb) continue;
+          const fbSeg = fb.seg;
+          const fbDuration = fbSeg ? fbSeg.endSecOfDay - fbSeg.startSecOfDay : minOverrideSec;
+          if (fbSeg && (revertedSegs.has(fbSeg) || fbDuration < minOverrideSec)) continue;
+          if (elementary[k].seg) revertedSegs.add(elementary[k].seg);
+          elementary[k] = {
+            startSec: elementary[k].startSec,
+            endSec: elementary[k].endSec,
+            device: fb.device,
+            title: fb.title,
+            seg: fbSeg,
+            fallback: null,
+          };
+        }
+      }
+      runStart = runEnd;
+    }
+  }
+
+  // Reconciliation still needs the winning device for device-specific transforms.
+  const merged = [];
+  for (const piece of elementary) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.endSec === piece.startSec && prev.title === piece.title &&
+        (!options.preserveDevice || prev.device === piece.device)) {
+      prev.endSec = piece.endSec;
+      prev.durationSec = prev.endSec - prev.startSec;
+      if (prev.device !== piece.device) prev.device = "both";
+    } else {
+      merged.push({
+        startSec: piece.startSec,
+        endSec: piece.endSec,
+        durationSec: piece.endSec - piece.startSec,
+        device: piece.device,
+        title: piece.title,
+      });
+    }
+  }
+
+  return merged;
+}
+
+function getLedgerPair(screenLedgersByDate, dateStr) {
+  if (!screenLedgersByDate || !dateStr) return null;
+  if (screenLedgersByDate instanceof Map) return screenLedgersByDate.get(dateStr) || null;
+  return Object.prototype.hasOwnProperty.call(screenLedgersByDate, dateStr)
+    ? screenLedgersByDate[dateStr]
+    : null;
+}
+
+function normalizeLedgerInput(ledgerOrParsed, expectedDate, expectedDevice, options = {}) {
+  if (!ledgerOrParsed) return [];
+  if (Array.isArray(ledgerOrParsed.timeline) && ledgerOrParsed.timeline.length > 0) {
+    const first = ledgerOrParsed.timeline[0];
+    if (first && typeof first === "object" && typeof first.switchSec === "number" && typeof first.title === "string" && !("boundItem" in first)) {
+      return ledgerOrParsed.timeline;
+    }
+  }
+  const parsed = parseScreenLedgerTimeline(ledgerOrParsed, expectedDate, expectedDevice, options);
+  return parsed ? parsed.timeline : [];
+}
+
+function buildDeduplicatedAbsSegments(dayIndex, dateStr, screenLedgersByDate, cache, options) {
+  if (cache.has(dateStr)) return cache.get(dateStr);
+  const pair = getLedgerPair(screenLedgersByDate, dateStr);
+  if (!pair) {
+    cache.set(dateStr, []);
+    return [];
+  }
+  const pcTimeline = normalizeLedgerInput(pair.pc, dateStr, "pc", options);
+  const mobileTimeline = normalizeLedgerInput(pair.mobile, dateStr, "mobile", options);
+  const dedup = deduplicateDualDeviceTimeline(pcTimeline, mobileTimeline, options);
+  const baseAbsSec = dayIndex * 86400;
+  const absSegments = dedup.map((seg) => ({
+    startAbsSec: baseAbsSec + seg.startSec,
+    endAbsSec: baseAbsSec + seg.endSec,
+    device: seg.device,
+    title: seg.title,
+  }));
+  cache.set(dateStr, absSegments);
+  return absSegments;
+}
+
+function clipAndRoundSegmentsToMinutes(absSegments, rangeStartAbsMin, rangeEndAbsMin) {
+  const startSecLimit = rangeStartAbsMin * 60;
+  const endSecLimit = rangeEndAbsMin * 60;
+  const clipped = [];
+  for (const seg of absSegments) {
+    if (seg.endAbsSec <= startSecLimit) continue;
+    if (seg.startAbsSec >= endSecLimit) break;
+    const sSec = Math.max(startSecLimit, seg.startAbsSec);
+    const eSec = Math.min(endSecLimit, seg.endAbsSec);
+    if (eSec <= sSec) continue;
+    const sMin = Math.max(rangeStartAbsMin, Math.min(rangeEndAbsMin, Math.round(sSec / 60)));
+    const eMin = Math.max(rangeStartAbsMin, Math.min(rangeEndAbsMin, Math.round(eSec / 60)));
+    if (eMin <= sMin) continue;
+    const prev = clipped[clipped.length - 1];
+    if (prev && prev.endAbs === sMin && prev.title === seg.title) {
+      prev.endAbs = eMin;
+      prev.durationMin = prev.endAbs - prev.startAbs;
+      if (prev.device !== seg.device) prev.device = "both";
+    } else {
+      clipped.push({
+        startAbs: sMin,
+        endAbs: eMin,
+        durationMin: eMin - sMin,
+        device: seg.device,
+        title: seg.title,
+      });
+    }
+  }
+  return clipped;
+}
+
+/**
+ * Replaces brace minute-composition pseudo-allocations (`{A35m/B15m}`) in `day.events`
+ * with exact deduplicated dual-device screen-time segments clipped to each brace's
+ * outer `[startAbs, endAbs]` span.
+ *
+ * Offline manual braces (no matching titles and < 50% ledger coverage) gracefully keep
+ * their original brace-expanded events untouched.
+ */
+function replaceBraceEventsWithScreenLedgers(day, screenLedgersByDate, cache = new Map(), options = {}) {
+  if (!day || !Array.isArray(day.events) || !day.events.length || !screenLedgersByDate) {
+    return day?.events || [];
+  }
+  const hasAnyBrace = day.events.some((ev) => !ev.isCompanion && ev.minuteGroup);
+  if (!hasAnyBrace) return day.events;
+
+  const dayBaseAbs = day.dayIndex * 1440;
+  const prevDate = dayIndexToDateKey(day.dayIndex - 1);
+  const todayAbsSegs = buildDeduplicatedAbsSegments(
+    day.dayIndex,
+    day.date,
+    screenLedgersByDate,
+    cache,
+    options
+  );
+
+  let combinedWithPrev = null;
+  const getSegmentsCovering = (startAbs) => {
+    if (startAbs >= dayBaseAbs || !prevDate) return todayAbsSegs;
+    if (!combinedWithPrev) {
+      const prevAbsSegs = buildDeduplicatedAbsSegments(
+        day.dayIndex - 1,
+        prevDate,
+        screenLedgersByDate,
+        cache,
+        options
+      );
+      combinedWithPrev = [...prevAbsSegs];
+      for (const seg of todayAbsSegs) {
+        const last = combinedWithPrev[combinedWithPrev.length - 1];
+        if (last && last.endAbsSec === seg.startAbsSec && last.title === seg.title) {
+          combinedWithPrev[combinedWithPrev.length - 1] = {
+            ...last,
+            endAbsSec: seg.endAbsSec,
+            device: last.device === seg.device ? last.device : "both",
+          };
+        } else {
+          combinedWithPrev.push(seg);
+        }
+      }
+    }
+    return combinedWithPrev;
+  };
+
+  const result = [];
+  const handledGroups = new Set();
+
+  for (let i = 0; i < day.events.length; i++) {
+    const ev = day.events[i];
+    if (ev.isCompanion || !ev.minuteGroup) {
+      result.push(ev);
+      continue;
+    }
+    const group = ev.minuteGroup;
+    if (handledGroups.has(group)) continue;
+    handledGroups.add(group);
+
+    // Collect all original pieces belonging to this brace group for fallback.
+    const originalPieces = [];
+    for (let j = i; j < day.events.length; j++) {
+      if (!day.events[j].isCompanion && day.events[j].minuteGroup === group) {
+        originalPieces.push(day.events[j]);
+      }
+    }
+
+    const absSegs = getSegmentsCovering(group.startAbs);
+    const minuteSegs = clipAndRoundSegmentsToMinutes(absSegs, group.startAbs, group.endAbs);
+    if (!minuteSegs.length) {
+      result.push(...originalPieces);
+      continue;
+    }
+
+    const coveredMin = minuteSegs.reduce((sum, s) => sum + s.durationMin, 0);
+    const declaredSource = Array.isArray(group.parts) && group.parts.length ? group.parts : originalPieces;
+    // If any brace part specifies an explicit `:sub` under a main title, enforce full
+    // normalized `main:sub` matching for that main title so sibling sub-items never collide.
+    const exactSubKeys = new Set();
+    const subMains = new Set();
+    const plainMainKeys = new Set();
+    const declaredByKey = new Map();
+    for (const part of declaredSource) {
+      const norm = normalizeHierarchyTitle(part.title);
+      if (!norm) continue;
+      const main = extractMainTitle(norm);
+      if (norm.includes(":")) {
+        exactSubKeys.add(norm);
+        if (main) subMains.add(main);
+      } else {
+        plainMainKeys.add(norm);
+      }
+      declaredByKey.set(norm, (declaredByKey.get(norm) || 0) + (part.durationMin || 0));
+    }
+    const ledgerKeyForTitle = (rawTitle) => {
+      const norm = normalizeHierarchyTitle(rawTitle);
+      if (!norm) return "";
+      const main = extractMainTitle(norm);
+      if (exactSubKeys.has(norm)) return norm;
+      if (main && !subMains.has(main) && plainMainKeys.has(main)) return main;
+      if (main && subMains.has(main)) return norm;
+      return main || norm;
+    };
+    const braceCompareKeys = new Set(declaredByKey.keys());
+    const hasTitleOverlap = minuteSegs.some((s) => braceCompareKeys.has(ledgerKeyForTitle(s.title)));
+    const expectedMin = Math.max(1, Math.min(group.declaredTotalMin || group.durationMin, group.durationMin));
+    // Require BOTH reliable title overlap AND >= 50% coverage so offline manual braces
+    // are never wiped by a 1m stray match or unrelated background media/unbound browser.
+    if (!hasTitleOverlap || coveredMin < expectedMin * 0.5) {
+      result.push(...originalPieces);
+      continue;
+    }
+
+    // Per-item minute consistency check (full `main:sub` for sub-items, main title for plain items):
+    // protect explicit user/reconcile overrides and distinct sibling sub-items when ledger diverges or drops a part to 0m.
+    const ledgerByKey = new Map();
+    for (const seg of minuteSegs) {
+      const key = ledgerKeyForTitle(seg.title);
+      if (!key) continue;
+      ledgerByKey.set(key, (ledgerByKey.get(key) || 0) + seg.durationMin);
+    }
+    let droppedDeclared = false;
+    for (const [key, decMin] of declaredByKey) {
+      if (decMin > 0 && (ledgerByKey.get(key) || 0) <= 0) {
+        droppedDeclared = true;
+        break;
+      }
+    }
+    let totalAbsDiff = 0;
+    for (const key of new Set([...declaredByKey.keys(), ...ledgerByKey.keys()])) {
+      totalAbsDiff += Math.abs((ledgerByKey.get(key) || 0) - (declaredByKey.get(key) || 0));
+    }
+    const maxAllowedDiff = Math.max(3, group.titles.length * 2);
+    if (droppedDeclared || totalAbsDiff > maxAllowedDiff) {
+      result.push(...originalPieces);
+      continue;
+    }
+
+    const partCatByExact = new Map();
+    const partCatByMain = new Map();
+    for (const pc of group.partCategories || []) {
+      if (!partCatByExact.has(pc.title)) partCatByExact.set(pc.title, pc.inlineCategory);
+      const main = extractMainTitle(pc.title);
+      if (main && !partCatByMain.has(main)) partCatByMain.set(main, pc.inlineCategory);
+    }
+
+    for (let idx = 0; idx < minuteSegs.length; idx++) {
+      const seg = minuteSegs[idx];
+      const first = idx === 0;
+      const last = idx === minuteSegs.length - 1;
+      const crossDay = seg.startAbs < dayBaseAbs;
+      const segInlineCategory =
+        partCatByExact.get(seg.title) ||
+        partCatByMain.get(extractMainTitle(seg.title)) ||
+        group.inlineCategory;
+      result.push({
+        date: day.date,
+        originDate: crossDay ? prevDate || day.date : day.date,
+        lineNumber: group.lineNumber,
+        ...(group.closeLineNumber != null ? { closeLineNumber: group.closeLineNumber } : {}),
+        title: seg.title,
+        linkMarker: group.linkMarker,
+        inlineCategory: segInlineCategory,
+        startAbs: seg.startAbs,
+        endAbs: seg.endAbs,
+        startMinOfDay: crossDay ? 0 : seg.startAbs - dayBaseAbs,
+        endMinOfDay: Math.max(0, seg.endAbs - dayBaseAbs),
+        durationMin: seg.durationMin,
+        crossDay,
+        hasReliableStart: true,
+        ...(group.isInterpolated ? { isInterpolated: true } : {}),
+        fromScreenLedger: true,
+        sourceDevice: seg.device,
+        startLabel: (crossDay ? "前日 " : "") + formatHHmm(seg.startAbs),
+        endLabel:
+          seg.endAbs === dayBaseAbs + 1440
+            ? "24:00"
+            : (seg.endAbs < dayBaseAbs ? "前日 " : "") + formatHHmm(seg.endAbs),
+        planStartMin: first ? group.planStartMin : null,
+        planStartAbs: first ? group.planStartAbs : null,
+        planStartDelta: first ? group.planStartDelta : null,
+        planEndMin: last ? group.planEndMin : null,
+        planEndAbs: last ? group.planEndAbs : null,
+        planEndDelta: last ? group.planEndDelta : null,
+        isSleepInBed: false,
+        raw: group.raw,
+      });
+    }
+  }
+
+  return result;
+}
+
+function createScreenLedgerTransformer(screenLedgersByDate, options = {}) {
+  if (!screenLedgersByDate) return null;
+  if (screenLedgersByDate instanceof Map && screenLedgersByDate.size === 0) return null;
+  const cache = new Map();
+  return (day) => replaceBraceEventsWithScreenLedgers(day, screenLedgersByDate, cache, options);
+}
+
+module.exports = {
+  MIN_OVERRIDE_DURATION_SEC,
+  isKnownBrowserProcess,
+  resolveLedgerSegmentTitle,
+  isScreenTimeLedgerPath,
+  parseScreenLedgerTimeline,
+  deduplicateDualDeviceTimeline,
+  replaceBraceEventsWithScreenLedgers,
+  createScreenLedgerTransformer,
+};
+
+  },
   "./core/todo.js": function(module, exports, __localRequire) {
 "use strict";
 
 const {
   RE_TASK_LINE, extractFrontmatter, findTimelineSection, extractHourLines,
-  resolveTimelinePairs, stripTrailingLinkMarker,
-  dateKeyToDayIndex, parseClockMinutes, parseEventToken, validateProjectShortName,
+  resolveTimelinePairs, stripTrailingLinkMarker, stripTitleVarAndQuote,
+  stripTrailingReminder, splitTaskPlan,
+  dateKeyToDayIndex, parseEventToken, validateProjectShortName, formatTimelineShortName,
   applyTextEdits, insertLinesEdit, lineEdit, buildTimelineSectionLines,
   parseTimelineRows, parseMultiDayLogs, logicalEvents, resolvePriorContext, formatHHmm,
 } = __localRequire("./core/parser.js");
 
-const RE_CLOCK = "(?:[01]\\d|2[0-3]):?[0-5]\\d";
-const RE_RANGE = new RegExp("(" + RE_CLOCK + ")[ \\t]*[-.][ \\t]*(" + RE_CLOCK + ")$");
-const RE_END_POINT = new RegExp("\\.(" + RE_CLOCK + ")$");
-const RE_POINT = new RegExp("(" + RE_CLOCK + ")$");
-const RE_EXACT_RANGE = new RegExp("^(" + RE_CLOCK + ")[ \\t]*[-.][ \\t]*(" + RE_CLOCK + ")$");
-const RE_EXACT_END_POINT = new RegExp("^\\.(" + RE_CLOCK + ")$");
-const RE_EXACT_POINT = new RegExp("^(" + RE_CLOCK + ")$");
 const RE_TAG = /^(?:\[([^\]]+)\]|【([^】]+)】)[ \t]*/;
-const RE_TRAILING_REMINDER = /([ \t]*)([(（][Tt](?:[=＝](\d+))?)$/;
-const MAX_REMINDER_LEAD_MINUTES = 720;
-
-function stripTrailingReminder(text) {
-  const input = String(text || "").trimEnd();
-  const match = RE_TRAILING_REMINDER.exec(input);
-  if (!match) {
-    return { cleanBody: input, reminder: null, reminderSpan: null, rawReminderSuffix: "" };
-  }
-  const cleanBody = input.slice(0, match.index);
-  if (!cleanBody.trim()) {
-    return { cleanBody: input, reminder: null, reminderSpan: null, rawReminderSuffix: "" };
-  }
-  const leadMinutes = match[3] != null ? Number(match[3]) : 1;
-  if (!Number.isSafeInteger(leadMinutes) || leadMinutes < 0 || leadMinutes > MAX_REMINDER_LEAD_MINUTES) {
-    return { cleanBody: input, reminder: null, reminderSpan: null, rawReminderSuffix: "" };
-  }
-  const leadingWs = match[1] || "";
-  const tokenText = match[2];
-  const tokenStart = match.index + leadingWs.length;
-  return {
-    cleanBody,
-    reminder: { leadMinutes, raw: tokenText },
-    reminderSpan: { from: tokenStart, to: tokenStart + tokenText.length },
-    rawReminderSuffix: input.slice(match.index),
-  };
-}
-
-function parseClockPlanSpec(spec) {
-  const s = String(spec || "").trim();
-  if (!s) return null;
-  let m = RE_EXACT_RANGE.exec(s);
-  if (m) {
-    const start = parseClockMinutes(m[1]);
-    const end = parseClockMinutes(m[2]);
-    if (end <= start) return null;
-    return { start, end, raw: s };
-  }
-  m = RE_EXACT_END_POINT.exec(s);
-  if (m) {
-    return { start: null, end: parseClockMinutes(m[1]), raw: s };
-  }
-  m = RE_EXACT_POINT.exec(s);
-  if (m) {
-    return { start: parseClockMinutes(m[1]), end: null, raw: s };
-  }
-  return null;
-}
-
-function splitMultiBoundPlan(input) {
-  const eqMatch = /[=＝]([^=＝]*)$/.exec(input);
-  if (!eqMatch) return null;
-  const left = input.slice(0, eqMatch.index).trimEnd();
-  let cur = left;
-  const markers = [];
-  while (true) {
-    const stripped = stripTrailingLinkMarker(cur);
-    if (!stripped.marker) break;
-    markers.push({ marker: stripped.marker, rawMarker: stripped.rawMarker });
-    cur = stripped.cleanPrefix;
-  }
-  if (!markers.length) return null;
-  const baseTitle = cur.trimEnd();
-  if (!baseTitle.trim()) return null;
-
-  markers.reverse();
-  const suffixOffset = baseTitle.length;
-  const rawSuffix = input.slice(suffixOffset);
-  const right = eqMatch[1].trim();
-  const uniqueMarkers = new Set(markers.map((item) => item.marker));
-  const hasDuplicates = uniqueMarkers.size !== markers.length;
-
-  if (hasDuplicates || !right || !/[)）]$/.test(right)) {
-    return {
-      title: baseTitle,
-      plan: null,
-      plans: [],
-      planSpan: null,
-      rawSuffix,
-    };
-  }
-
-  const parts = right.slice(0, -1).split(/[)）]/);
-  if (parts.length !== markers.length) {
-    return {
-      title: baseTitle,
-      plan: null,
-      plans: [],
-      planSpan: null,
-      rawSuffix,
-    };
-  }
-
-  const plans = [];
-  for (let i = 0; i < parts.length; i++) {
-    const parsed = parseClockPlanSpec(parts[i]);
-    if (!parsed) {
-      return {
-        title: baseTitle,
-        plan: null,
-        plans: [],
-        planSpan: null,
-        rawSuffix,
-      };
-    }
-    plans.push({
-      linkMarker: markers[i].marker,
-      start: parsed.start,
-      end: parsed.end,
-      raw: parsed.raw,
-    });
-  }
-
-  return {
-    title: baseTitle,
-    plan: {
-      start: plans[0].start,
-      end: plans[0].end,
-      linkMarker: plans[0].linkMarker,
-      raw: rawSuffix,
-      offset: suffixOffset,
-    },
-    plans,
-    planSpan: { offset: suffixOffset, length: rawSuffix.length },
-    rawSuffix,
-  };
-}
-
-function splitTaskPlan(text) {
-  const input = text.trimEnd();
-  const multi = splitMultiBoundPlan(input);
-  if (multi) return multi;
-
-  const trySingleClock = (regex, extractTimes) => {
-    const match = regex.exec(input);
-    if (!match) return null;
-    const beforeClock = input.slice(0, match.index).trimEnd();
-    if (!beforeClock) return null;
-    const stripped = stripTrailingLinkMarker(beforeClock);
-    const titleCandidate = stripped.marker ? stripped.cleanPrefix.trimEnd() : beforeClock;
-    if (!titleCandidate || (!stripped.marker && /[\dVv.:：/\\-]$/.test(titleCandidate))) return null;
-    const times = extractTimes(match);
-    if (!times) return { title: input, plan: null, plans: [], planSpan: null, rawSuffix: "" };
-    const spanOffset = stripped.marker ? stripped.cleanPrefix.length : match.index;
-    const rawSuffix = input.slice(spanOffset);
-    const singlePlan = {
-      start: times.start,
-      end: times.end,
-      raw: match[0],
-      offset: spanOffset,
-    };
-    const planItem = {
-      linkMarker: stripped.marker || null,
-      start: times.start,
-      end: times.end,
-      raw: match[0],
-    };
-    return {
-      title: titleCandidate,
-      plan: singlePlan,
-      plans: [planItem],
-      planSpan: { offset: spanOffset, length: rawSuffix.length },
-      rawSuffix,
-    };
-  };
-
-  const rangeRes = trySingleClock(RE_RANGE, (m) => {
-    const start = parseClockMinutes(m[1]);
-    const end = parseClockMinutes(m[2]);
-    return end > start ? { start, end } : null;
-  });
-  if (rangeRes) return rangeRes;
-
-  const endRes = trySingleClock(RE_END_POINT, (m) => ({
-    start: null,
-    end: parseClockMinutes(m[1]),
-  }));
-  if (endRes) return endRes;
-
-  const pointRes = trySingleClock(RE_POINT, (m) => ({
-    start: parseClockMinutes(m[1]),
-    end: null,
-  }));
-  if (pointRes) return pointRes;
-
-  const bareMarker = stripTrailingLinkMarker(input);
-  if (bareMarker.marker) {
-    const titleCandidate = bareMarker.cleanPrefix.trimEnd();
-    if (titleCandidate) {
-      const spanOffset = bareMarker.cleanPrefix.length;
-      const rawSuffix = input.slice(spanOffset);
-      return {
-        title: titleCandidate,
-        plan: null,
-        plans: [],
-        planSpan: { offset: spanOffset, length: rawSuffix.length },
-        rawSuffix,
-      };
-    }
-  }
-
-  return { title: input, plan: null, plans: [], planSpan: null, rawSuffix: "" };
-}
 
 function lockTargetDate(tag, diaryDate) {
   if (dateKeyToDayIndex(tag) != null) return tag;
@@ -4035,7 +6059,7 @@ function normalizeTaskTitle(title) {
   return title.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-function parseTaskLine(line, date, lineNumber = -1) {
+function parseTaskLine(line, date, lineNumber = -1, varMap = null) {
   const match = RE_TASK_LINE.exec(line);
   if (!match || !match[3].trim()) return null;
   const [, indent, status, text] = match;
@@ -4062,9 +6086,28 @@ function parseTaskLine(line, date, lineNumber = -1) {
   const prefixLength = kind === "once" ? 0 : tagMatch[0].length;
   const rawBody = text.slice(prefixLength);
   const { cleanBody, reminder, reminderSpan: relReminderSpan, rawReminderSuffix } = stripTrailingReminder(rawBody);
-  const { title, plan, plans, planSpan: relPlanSpan, rawSuffix } = splitTaskPlan(cleanBody);
-  if (!title.trim()) return null;
+  const { title: rawTitle, plan, plans, planSpan: relPlanSpan, rawSuffix } = splitTaskPlan(cleanBody);
+  if (!rawTitle.trim()) return null;
   const textOffset = line.length - text.length;
+  const titleLeadWs = rawTitle.length - rawTitle.trimStart().length;
+  const rawTitleTrimmed = rawTitle.trim();
+  const rawTitleStart = textOffset + prefixLength + titleLeadWs;
+  const rawTitleEnd = rawTitleStart + rawTitleTrimmed.length;
+  const vq = stripTitleVarAndQuote(rawTitleTrimmed);
+  if (!vq.title) return null;
+  let resolvedTitle = vq.title;
+  if (vq.varRef && varMap instanceof Map && varMap.has(vq.varRef)) {
+    resolvedTitle = varMap.get(vq.varRef) + (vq.varRefSep ? vq.varRefSep + vq.varRefSub : "");
+  }
+  if (vq.varDef && varMap instanceof Map && !varMap.has(vq.varDef) && resolvedTitle) {
+    varMap.set(vq.varDef, resolvedTitle);
+  }
+  const varDefSpan = vq.varDefRaw
+    ? { from: rawTitleEnd - vq.varDefRaw.length, to: rawTitleEnd }
+    : null;
+  const varRefSpan = vq.varRefRaw
+    ? { from: rawTitleStart, to: rawTitleStart + vq.varRefRaw.length }
+    : null;
   const period = kind === "interval" ? fractionPeriod : null;
   const remaining = kind === "interval" ? fractionRemaining : null;
   const countdown = kind === "countdown" ? countdownNum : null;
@@ -4072,7 +6115,11 @@ function parseTaskLine(line, date, lineNumber = -1) {
   return {
     lineNumber, status: status.toLowerCase(), statusOffset: indent.length + 3,
     kind, tag: kind === "once" ? "" : tag, period, remaining, countdown, inactive, targetDate,
-    title: title.trim(), name: normalizeTaskTitle(title), plan, plans, rawSuffix,
+    title: resolvedTitle, name: normalizeTaskTitle(resolvedTitle),
+    varDef: vq.varDef, rawVarSuffix: vq.varDefRaw, disambigQuoteRaw: vq.disambigQuoteRaw,
+    varRef: vq.varRef, varRefRaw: vq.varRefRaw,
+    varDefSpan, varRefSpan, varSpan: varDefSpan || varRefSpan,
+    plan, plans, rawSuffix,
     reminder, rawReminderSuffix,
     tagSpan: prefixLength ? { from: textOffset, to: textOffset + tagMatch[0].trimEnd().length } : null,
     planSpan: relPlanSpan ? { from: textOffset + prefixLength + relPlanSpan.offset,
@@ -4085,16 +6132,29 @@ function parseTaskLine(line, date, lineNumber = -1) {
 function readDiaryTodos(content, date) {
   const fm = extractFrontmatter(content);
   const section = findTimelineSection(fm.lines, fm.unclosed ? fm.lines.length - 1 : fm.endLine);
-  const tasks = section.taskLines.map((line) => parseTaskLine(fm.lines[line], date, line)).filter(Boolean);
+  const varMap = new Map();
+  const tasks = section.taskLines.map((line) => parseTaskLine(fm.lines[line], date, line, varMap)).filter(Boolean);
   return { fm, section, tasks };
 }
 
 function makeTaskLine(task, { keepPlan = true, title = task.title, tag } = {}) {
   const resolvedTag = tag !== undefined ? tag : (task.targetDate || task.tag);
+  let quote = task.disambigQuoteRaw || "";
+  const varSuffix = task.rawVarSuffix || "";
   const plan = keepPlan
     ? (task.rawSuffix || (task.plan ? task.plan.raw : "")) + (task.rawReminderSuffix || "")
     : "";
-  return "- [ ] " + (resolvedTag ? "[" + resolvedTag + "] " : "") + title + plan;
+  if (
+    keepPlan &&
+    plan &&
+    !quote &&
+    !varSuffix &&
+    /\d$/.test(title) &&
+    /^\s*(?:[1-9]\d?[)）]|[\d.])/.test(plan)
+  ) {
+    quote = "'";
+  }
+  return "- [ ] " + (resolvedTag ? "[" + resolvedTag + "] " : "") + title + quote + varSuffix + plan;
 }
 
 function taskKey(task) {
@@ -4262,14 +6322,15 @@ function plannedTokens(tasks, date) {
   for (const task of tasks) {
     const plans = task.plans || (task.plan ? [task.plan] : []);
     if (!plans.length || task.inactive || (task.status !== " " && task.status !== "x") || (task.targetDate && task.targetDate !== date)) continue;
-    if (!validateProjectShortName(task.title).valid) {
+    const formattedTitle = formatTimelineShortName(task.title);
+    if (!validateProjectShortName(formattedTitle).valid) {
       if (task.status === " ") invalid.add(task.title);
       continue;
     }
     const add = task.status === " " ? addDesired : addCompleted;
     for (const seg of plans) {
       const marker = seg.linkMarker || "";
-      const prefix = task.title + marker;
+      const prefix = formattedTitle + marker;
       const meta = { title: task.title, linkMarker: marker || null };
       const { start, end } = seg;
       if (start != null && end != null && Math.floor(start / 60) === Math.floor(end / 60)) {
@@ -4307,16 +6368,23 @@ function normalizeSlotMeta(meta) {
   return { title: String(meta || ""), linkMarker: null };
 }
 
+function normalizePlanTitle(title) {
+  return String(title || "").replace(/：/g, ":");
+}
+
 function planSlotSuffix(raw, meta) {
-  const prefix = meta.title + (meta.linkMarker || "");
-  return raw.startsWith(prefix) ? raw.slice(prefix.length) : raw.slice(meta.title.length);
+  const formattedPrefix = formatTimelineShortName(meta.title) + (meta.linkMarker || "");
+  if (raw.startsWith(formattedPrefix)) return raw.slice(formattedPrefix.length);
+  const plainPrefix = meta.title + (meta.linkMarker || "");
+  if (raw.startsWith(plainPrefix)) return raw.slice(plainPrefix.length);
+  return raw.slice(meta.title.length);
 }
 
 function planSnapshot(content, date, options = {}) {
   const { fm, section, tasks } = readDiaryTodos(content, date);
   const { hours } = plannedTokens(tasks, date);
   const hourLines = extractHourLines(fm.lines, section);
-  const { downPairs: crossHourPairs, upPairs } = resolveTimelinePairs(hourLines, {
+  const { downPairs: crossHourPairs, upPairs, resolvedTitles } = resolveTimelinePairs(hourLines, {
     date,
     prior: options.prior,
     prevContent: options.prevContent,
@@ -4331,12 +6399,15 @@ function planSnapshot(content, date, options = {}) {
     const existing = new Map();
     for (const token of row.tokens) {
       if (token.kind !== "plan-only" || pairedPlanTokens.has(token) || upPlans.has(token)) continue;
+      const tokTitle = normalizePlanTitle(resolvedTitles?.get(token) || token.title);
       for (const [raw, rawMeta] of expected) {
         const meta = normalizeSlotMeta(rawMeta);
         const slot = planSlotSuffix(raw, meta);
         if (
           token.raw === raw ||
-          (token.title === meta.title && (token.linkMarker || "") === (meta.linkMarker || "") && token.planRaw === slot)
+          (tokTitle === normalizePlanTitle(meta.title) &&
+            (token.linkMarker || "") === (meta.linkMarker || "") &&
+            token.planRaw === slot)
         ) {
           existing.set(raw, meta);
           break;
@@ -4367,6 +6438,11 @@ function getActualTokenTiming(token) {
     return null;
   }
   if (token.kind === "warning") {
+    if (token.isReconcilePlaceholder) {
+      if (token.actualStartMin != null) return { minute: token.actualStartMin, isClose: false };
+      if (token.actualEndMin != null) return { minute: token.actualEndMin, isClose: true };
+      return null;
+    }
     let m = RE_BARE_RANGE_SORT.exec(token.raw);
     if (m) return { minute: Number(m[1]), isClose: false };
     m = RE_BARE_START_SORT.exec(token.raw);
@@ -4380,7 +6456,8 @@ function isInterpolatedActualToken(token) {
   return (
     token.kind === "interpolated" ||
     (token.kind === "companion-event" && Boolean(token.isInterpolated)) ||
-    (token.kind === "warning" && token.raw === "int")
+    Boolean(token.isBareInt) ||
+    (Boolean(token.isReconcilePlaceholder) && token.placeholderKind === "end")
   );
 }
 
@@ -4521,6 +6598,10 @@ function keepsReferenceTargets(before, after) {
   return true;
 }
 
+function intHintMeaning(h) {
+  return [h.date, h.lineNumber, h.hour, h.raw, h.placeholderKind || "bare-int", h.startAbs ?? null, h.endAbs ?? null];
+}
+
 function timelineMeaning(parsed) {
   const { endAbs, mainEndAbs, open, companions } = parsed.carry;
   // Omit source positions and parser back-references on unfinished items.
@@ -4528,7 +6609,19 @@ function timelineMeaning(parsed) {
     item.title, item.startAbs, item.linkMarker, item.inlineCategory, item.planStartMin,
     item.planEndMin, item.linkedPlanStartAbs, item.linkedPlanEndAbs, item.raw,
   ];
-  return JSON.stringify([parsed.events, endAbs, mainEndAbs, pending(open), companions.map(pending)]);
+  // Include writeSeq-ordered companion stack so auto-sort never flips overlapping companion layers.
+  const companionStack = [...parsed.sourceEvents]
+    .filter((ev) => ev.isCompanion)
+    .sort((a, b) => (a.writeSeq ?? 0) - (b.writeSeq ?? 0))
+    .map((ev) => [ev.originDate, ev.lineNumber, ev.title, ev.startAbs, ev.endAbs, ev.linkMarker, ev.raw]);
+  const pendingCompanionStack = [...companions]
+    .sort((a, b) => (a.writeSeq ?? 0) - (b.writeSeq ?? 0))
+    .map(pending);
+  // The last minute item may end before its enclosing interval. Preserve
+  // that original boundary even when every visible item is unchanged.
+  const groups = parsed.sourceEvents.filter((ev) => ev.title.startsWith("{"));
+  const hints = (parsed.intHints || []).map(intHintMeaning);
+  return JSON.stringify([parsed.events, groups, companionStack, endAbs, mainEndAbs, pending(open), pendingCompanionStack, hints]);
 }
 
 function containsAll(items, subset, key) {
@@ -4559,6 +6652,9 @@ function keepsHourMeaning(before, after, original, row) {
   const recovered = before.sourceEvents.filter((ev) => before.closedByNextStart.has(ev) &&
     ev.closeLineNumber === row.lineNumber && fixedStart(ev));
   if (after.warnings.length === before.warnings.length && !recovered.length) return false;
+
+  // Repairs can recover a rejected hint, but must preserve every existing window.
+  if (!containsAll(after.intHints || [], before.intHints || [], (h) => JSON.stringify(intHintMeaning(h)))) return false;
 
   const required = before.sourceEvents.filter((ev) => {
     // Inserting a previously rejected start can move a provisional end.
@@ -4591,6 +6687,14 @@ function keepsHourMeaning(before, after, original, row) {
 function planHourLayout(rows, options, busy = new Set()) {
   const { date, dayIndex, prior } = resolvePriorContext(options);
   const draft = rows.slice();
+  if (rows?.taskVarDefs) {
+    Object.defineProperty(draft, "taskVarDefs", {
+      value: rows.taskVarDefs,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+  }
   const parse = () => parseTimelineRows({ date, dayIndex }, draft, null, prior);
   const counts = new Map();
   for (const row of rows) counts.set(row.hour, (counts.get(row.hour) || 0) + 1);
@@ -4605,9 +6709,11 @@ function planHourLayout(rows, options, busy = new Set()) {
       if (row.tokens.length < 2 || counts.get(row.hour) > 1) continue;
       let tokens, next;
       const hasCompanion = row.tokens.some((token) => token.kind.startsWith("companion-"));
-      for (const keepCompanions of hasCompanion ? [false, true] : [false]) {
+      const preferLocal = hasCompanion && parsed.intHints.some((h) => h.lineNumber === row.lineNumber) &&
+        parsed.warnings.some((w) => w.lineNumber === row.lineNumber);
+      for (const keepCompanions of preferLocal ? [true, false] : hasCompanion ? [false, true] : [false]) {
         const candidate = orderHourTokens(row, parsed, keepCompanions);
-        if (candidate.every((t, idx) => t === row.tokens[idx])) break;
+        if (candidate.every((t, idx) => t === row.tokens[idx])) continue;
         draft[i] = { ...row, tokens: candidate };
         next = parse();
         if (keepsHourMeaning(parsed, next, original, row)) {
@@ -4656,7 +6762,17 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     const { original, sorted } = cleanupOnly
       ? { original: resolveTimelinePairs(rows, pairOptions), sorted: new Map() }
       : planHourLayout(rows, pairOptions, busyLines);
-    const { downPairs, upPairs, claimedMarkedKeys } = original;
+    const { downPairs, upPairs, claimedMarkedKeys, resolvedTitles } = original;
+    // Reuse one-to-one completion matching. A checked occurrence cannot
+    // also absorb a later same-name plan, nor can a clipped-away tail.
+    let minuteSlots;
+    if (original.events?.some((ev) => ev.isMinutePart)) {
+      const { records } = buildActiveTaskCompletionRecords(content, date, options, original.events);
+      const matchedTasks = records.filter((rec) => rec.task.status === " ").map(({ task, segments }) => ({
+        ...task, plan: null, plans: segments.filter((seg) => seg.hasPlan && seg.matchedMinutePart),
+      }));
+      minuteSlots = plannedTokens(matchedTasks, date).hours;
+    }
     const pairedPlanTokens = downPairs.byPlanToken;
     const upPlans = upPairs.byPlanToken;
     const pairedHours = [
@@ -4669,15 +6785,16 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     const isLinkedMarkerPlan = (token) =>
       token.kind === "plan-only" &&
       Boolean(token.linkMarker) &&
-      claimedMarkedKeys.has(token.title + "\0" + token.linkMarker);
+      claimedMarkedKeys.has((resolvedTitles?.get(token) || token.title) + "\0" + token.linkMarker);
     const isUnexecutedPlan = (token) => token.kind === "plan-only" && !pairedPlanTokens.has(token);
     const matchesPlanSlot = (token, raw, rawMeta) => {
       if (!isUnexecutedPlan(token) || upPlans.has(token)) return false;
       const meta = normalizeSlotMeta(rawMeta);
       const slot = planSlotSuffix(raw, meta);
+      const tokTitle = normalizePlanTitle(resolvedTitles?.get(token) || token.title);
       return (
         token.raw === raw ||
-        (token.title === meta.title &&
+        (tokTitle === normalizePlanTitle(meta.title) &&
           (token.linkMarker || "") === (meta.linkMarker || "") &&
           token.planRaw === slot)
       );
@@ -4685,9 +6802,11 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     return {
       downPairs,
       upPairs,
+      resolvedTitles,
       pairedPlanTokens,
       upPlans,
       pairedHours,
+      minuteSlots,
       sorted,
       isLinkedMarkerPlan,
       matchesPlanSlot,
@@ -4701,6 +6820,7 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     const {
       downPairs,
       upPairs,
+      resolvedTitles,
       pairedPlanTokens,
       upPlans,
       isLinkedMarkerPlan,
@@ -4716,9 +6836,10 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
         const compTitle =
           upPairs.byRefToken.get(comp)?.title ||
           downPairs.byRefToken?.get(comp)?.title ||
+          resolvedTitles?.get(comp) ||
           comp.title;
         if ((comp.upRef || comp.downRef) && !compTitle) continue;
-        actualEvents.push(compTitle === comp.title ? comp : { ...comp, title: compTitle });
+        if (!comp.minuteParts) actualEvents.push(compTitle === comp.title ? comp : { ...comp, title: compTitle });
       }
     };
     for (const token of row?.tokens ?? []) {
@@ -4727,15 +6848,17 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
         const title =
           upPairs.byRefToken.get(token)?.title ||
           downPairs.byRefToken?.get(token)?.title ||
+          resolvedTitles?.get(token) ||
           token.title;
         if ((token.upRef || token.downRef) && !title) continue;
-        actualEvents.push(title === token.title ? token : { ...token, title });
+        if (!token.minuteParts) actualEvents.push(title === token.title ? token : { ...token, title });
         if (token.companions?.length) pushCompanionActuals(token.companions);
       } else if (token.kind === "companion-event") {
         if (isReversed(token)) continue;
         pushCompanionActuals(token.companions);
       } else if (pairedPlanTokens.has(token) || upPlans.has(token) || isLinkedMarkerPlan(token)) {
-        actualEvents.push(token);
+        const tokTitle = resolvedTitles?.get(token) || token.title;
+        actualEvents.push(tokTitle === token.title ? token : { ...token, title: tokTitle });
       }
     }
     const desiredMarkerKeys = new Set(
@@ -4754,15 +6877,17 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
       );
     };
     const consumedActuals = new Set();
-    const matchedDesired = new Set();
+    const matchedDesired = new Set(ctx.minuteSlots?.get(hour)?.keys());
 
     // Pass 1: exact (title + linkMarker + planRaw) match against actual events on this hour row
     for (const [raw, rawMeta] of desired) {
+      if (matchedDesired.has(raw)) continue;
       const meta = normalizeSlotMeta(rawMeta);
+      const metaNormTitle = normalizePlanTitle(meta.title);
       const slot = planSlotSuffix(raw, meta);
       const idx = actualEvents.findIndex((token, i) =>
         !consumedActuals.has(i) &&
-        token.title === meta.title &&
+        normalizePlanTitle(token.title) === metaNormTitle &&
         matchesActualMarker(token, meta, true) &&
         token.planRaw === slot
       );
@@ -4776,10 +6901,11 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     // never steals a completed task's actual record for another edited open task (A5)
     for (const [raw, rawMeta] of completedSlots) {
       const meta = normalizeSlotMeta(rawMeta);
+      const metaNormTitle = normalizePlanTitle(meta.title);
       const slot = planSlotSuffix(raw, meta);
       const idx = actualEvents.findIndex((token, i) =>
         !consumedActuals.has(i) &&
-        token.title === meta.title &&
+        normalizePlanTitle(token.title) === metaNormTitle &&
         matchesActualMarker(token, meta, true) &&
         token.planRaw === slot
       );
@@ -4791,10 +6917,11 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     for (const [raw, rawMeta] of desired) {
       if (matchedDesired.has(raw)) continue;
       const meta = normalizeSlotMeta(rawMeta);
+      const metaNormTitle = normalizePlanTitle(meta.title);
       if (row?.tokens.some((token) => matchesPlanSlot(token, raw, meta))) continue;
       const idx = actualEvents.findIndex((token, i) =>
         !consumedActuals.has(i) &&
-        token.title === meta.title &&
+        normalizePlanTitle(token.title) === metaNormTitle &&
         (!(token.upRef || token.downRef) || token.planRaw) &&
         matchesActualMarker(token, meta, false) &&
         (!token.planRaw || !desired.has(token.title + (token.linkMarker || "") + token.planRaw))
@@ -5026,7 +7153,7 @@ function eventBelongsToPrevDayPlan(ev, date, todayBaseAbs) {
     // Closing an open event carried over from yesterday belongs to the previous day.
     // Single-point or interpolated events that only inherited yesterday's closed end
     // (and claimed no prev-day plan above) belong to today.
-    return ev.closeLineNumber != null;
+    return ev.closeLineNumber != null && !ev.isInterpolated;
   }
   return false;
 }
@@ -5075,6 +7202,12 @@ function taskCompletionBaseKey(task) {
 function taskEventPool(events, date, todayBaseAbs) {
   return logicalEvents(events)
     .filter((ev) => !eventBelongsToPrevDayPlan(ev, date, todayBaseAbs))
+    .sort(
+      (a, b) =>
+        a.startAbs - b.startAbs ||
+        Number(Boolean(a.isCompanion)) - Number(Boolean(b.isCompanion)) ||
+        a.endAbs - b.endAbs
+    )
     .map((ev) => ({ ev, ...eventClaimedPlanAbs(ev), consumed: false }));
 }
 
@@ -5085,7 +7218,7 @@ function consumeUnplannedEvent(usableEvents, title, linkMarker) {
   return hit;
 }
 
-function buildActiveTaskCompletionRecords(content, date, options = {}) {
+function buildActiveTaskCompletionRecords(content, date, options = {}, resolvedEvents) {
   const todayIndex = dateKeyToDayIndex(date);
   const { fm, section, tasks } = readDiaryTodos(content, date);
   if (todayIndex == null || !section.found) {
@@ -5093,7 +7226,7 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
   }
 
   const todayBaseAbs = todayIndex * 1440;
-  const events = resolveDayClosedEvents(content, date, fm, section, options);
+  const events = resolvedEvents ?? resolveDayClosedEvents(content, date, fm, section, options);
   const usableEvents = taskEventPool(events, date, todayBaseAbs);
 
   const records = [];
@@ -5177,6 +7310,7 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     if (hit) {
       hit.consumed = true;
       seg.matched = true;
+      seg.matchedMinutePart = Boolean(hit.ev.isMinutePart);
       seg.matchedSig = eventSignature(hit.ev);
       return true;
     }
@@ -5192,6 +7326,9 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     const hasConflictingExplicitPlan = (entry) => {
       if (startTarget != null && entry.startPlanAbs != null && entry.startPlanAbs !== startTarget) return true;
       if (endTarget != null && entry.endPlanAbs != null && entry.endPlanAbs !== endTarget) return true;
+      // A plan edge on a minute group describes only that edge. It
+      // cannot conflict with a task that specifies just the opposite edge.
+      if (entry.ev.isMinutePart) return false;
       if (startTarget == null && entry.startPlanAbs != null && entry.endPlanAbs == null) return true;
       if (endTarget == null && entry.endPlanAbs != null && entry.startPlanAbs == null) return true;
       return false;
@@ -5228,6 +7365,7 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     if (hit) {
       hit.consumed = true;
       seg.matched = true;
+      seg.matchedMinutePart = Boolean(hit.ev.isMinutePart);
       seg.matchedSig = eventSignature(hit.ev);
       return true;
     }
@@ -5238,6 +7376,7 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     const hit = consumeUnplannedEvent(usableEvents, seg.title, seg.linkMarker);
     if (hit) {
       seg.matched = true;
+      seg.matchedMinutePart = Boolean(hit.ev.isMinutePart);
       seg.matchedSig = eventSignature(hit.ev);
       return true;
     }
@@ -5255,6 +7394,14 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     }
   }
 
+  // Explicit plans win. Reserve checked, unplanned occurrences before
+  // letting any same-hour or cross-hour fallback use the remaining pool.
+  for (const rec of checkedRecords) {
+    for (const seg of rec.segments) {
+      if (!seg.hasPlan) matchUnplannedSegment(seg);
+    }
+  }
+
   // Pass 2: Same-hour or marker-linked fallback for planned segments
   for (const rec of orderedRecords) {
     for (const seg of rec.segments) {
@@ -5262,13 +7409,12 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     }
   }
 
-  // Pass 3: Cross-hour fallback symmetrically for checked & open tasks,
-  // only when the remaining unmatched unmarked candidates (planned + unplanned,
-  // checked + open) for this title total exactly 1.
+  // Pass 3: An unmarked, unplanned task still makes a cross-hour
+  // guess ambiguous after reservation, just as it does for reminders.
   const unmatchedUnmarkedCounts = new Map();
   for (const rec of orderedRecords) {
     for (const seg of rec.segments) {
-      if (seg.matched || seg.linkMarker) continue;
+      if ((seg.hasPlan && seg.matched) || seg.linkMarker) continue;
       unmatchedUnmarkedCounts.set(seg.title, (unmatchedUnmarkedCounts.get(seg.title) || 0) + 1);
     }
   }
@@ -5281,8 +7427,8 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     }
   }
 
-  // Pass 4: Unplanned active tasks (exact title + optional bare marker, 1-to-1)
-  for (const rec of orderedRecords) {
+  // Pass 4: Remaining unplanned open tasks (title + optional bare marker, 1-to-1)
+  for (const rec of openRecords) {
     for (const seg of rec.segments) {
       if (!seg.hasPlan && !seg.matched) matchUnplannedSegment(seg);
     }
@@ -5571,6 +7717,8 @@ function reconcilePendingWithDocument(content, date, pendingMap = null, options 
   const completion = new Map();
   const nextPending = new Map();
   const prevPending = pendingMap instanceof Map ? pendingMap : new Map();
+  const delayMs = Number(options.delayMs) > 0 ? Number(options.delayMs) : 0;
+  const nowMs = Number.isFinite(options.nowMs) ? Number(options.nowMs) : Date.now();
 
   for (const rec of records) {
     const entry = prevPending.get(rec.key);
@@ -5578,11 +7726,17 @@ function reconcilePendingWithDocument(content, date, pendingMap = null, options 
       entry &&
       Number.isFinite(entry.dueAt) &&
       rec.task.status === " " &&
-      rec.completed &&
-      entry.signature === rec.signature
+      rec.completed
     ) {
-      nextPending.set(rec.key, { dueAt: entry.dueAt, signature: entry.signature });
-      completion.set(rec.key, false);
+      if (entry.signature === rec.signature) {
+        nextPending.set(rec.key, { dueAt: entry.dueAt, signature: entry.signature });
+        completion.set(rec.key, false);
+      } else if (delayMs > 0) {
+        nextPending.set(rec.key, { dueAt: nowMs + delayMs, signature: rec.signature });
+        completion.set(rec.key, false);
+      } else {
+        completion.set(rec.key, rec.completed);
+      }
     } else {
       completion.set(rec.key, rec.completed);
     }
@@ -5850,6 +8004,8 @@ function collectTodayTodoReminders(content, date, options = {}) {
           linkMarker: seg.linkMarker || null,
           mode: hasStart ? "start" : "end",
           targetMin: hasStart ? seg.start : seg.end,
+          startMin: seg.start,
+          endMin: seg.end,
         });
       }
       continue;
@@ -5861,14 +8017,8 @@ function collectTodayTodoReminders(content, date, options = {}) {
       const hasStart = seg.start != null;
       const hasEnd = seg.end != null;
       if (!hasStart && !hasEnd) continue;
-      if (!seg.linkMarker) {
-        unmarkedTitleCounts.set(task.title, (unmarkedTitleCounts.get(task.title) || 0) + 1);
-      }
-      if (!task.reminder) continue;
       const mode = hasStart ? "start" : "end";
       const targetMin = hasStart ? seg.start : seg.end;
-      const leadMinutes = task.reminder.leadMinutes;
-      const triggerMin = Math.max(0, targetMin - leadMinutes);
       candidates.push({
         taskLineNumber: task.lineNumber,
         segIndex,
@@ -5877,15 +8027,14 @@ function collectTodayTodoReminders(content, date, options = {}) {
         displayTitle: seg.linkMarker ? task.title + seg.linkMarker : task.title,
         mode,
         targetMin,
-        targetTime: formatHHmm(targetMin),
-        leadMinutes,
-        triggerMin,
-        triggerTime: formatHHmm(triggerMin),
+        startMin: seg.start,
+        endMin: seg.end,
+        leadMinutes: task.reminder?.leadMinutes ?? null,
         completed: false,
       });
     }
   }
-  if (!candidates.length) return { date, items: [] };
+  if (!candidates.some((c) => c.leadMinutes != null)) return { date, items: [] };
 
   const dayFiles = [];
   if (
@@ -5915,21 +8064,52 @@ function collectTodayTodoReminders(content, date, options = {}) {
           ? todayBaseAbs + openAtDayEnd.hour * 60 + openAtDayEnd.planStartMin
           : null)
       : null;
+  const openPlanEndAbs =
+    openAtDayEnd && openAtDayEnd.date === date
+      ? (openAtDayEnd.linkedPlanEndAbs != null
+          ? openAtDayEnd.linkedPlanEndAbs
+          : openAtDayEnd.planStartMin != null && openAtDayEnd.planEndMin != null
+          ? todayBaseAbs + openAtDayEnd.hour * 60 + openAtDayEnd.planEndMin
+          : null)
+      : null;
   const openIsUsableToday = Boolean(
     openAtDayEnd &&
     openAtDayEnd.date === date &&
-    (openPlanStartAbs == null || openPlanStartAbs >= todayBaseAbs)
+    (openPlanStartAbs == null || openPlanStartAbs >= todayBaseAbs) &&
+    (openPlanEndAbs == null || openPlanEndAbs >= todayBaseAbs)
   );
 
   const matchExactPlanSlot = (slot) => {
     const targetAbs = todayBaseAbs + slot.targetMin;
-    const exactEv = usableEvents.find((entry) => {
+    const startTarget = slot.startMin != null ? todayBaseAbs + slot.startMin : null;
+    const endTarget = slot.endMin != null ? todayBaseAbs + slot.endMin : null;
+    const isExactMatch = (entry, requireBoth) => {
       if (entry.consumed) return false;
       const ev = entry.ev;
       if (ev.title !== slot.title) return false;
       if (slot.linkMarker ? ev.linkMarker !== slot.linkMarker : Boolean(ev.linkMarker)) return false;
-      return slot.mode === "start" ? entry.startPlanAbs === targetAbs : entry.endPlanAbs === targetAbs;
-    });
+      if (startTarget != null && endTarget != null) {
+        if (requireBoth) {
+          return entry.startPlanAbs === startTarget && entry.endPlanAbs === endTarget;
+        }
+        const startHit =
+          entry.startPlanAbs === startTarget &&
+          (entry.endPlanAbs == null || entry.endPlanAbs === endTarget);
+        const endHit =
+          entry.endPlanAbs === endTarget &&
+          (entry.startPlanAbs == null || entry.startPlanAbs === startTarget);
+        return startHit || endHit;
+      }
+      if (startTarget != null) return entry.startPlanAbs === startTarget;
+      if (endTarget != null) return entry.endPlanAbs === endTarget;
+      return false;
+    };
+
+    const exactEv =
+      (startTarget != null && endTarget != null
+        ? usableEvents.find((entry) => isExactMatch(entry, true))
+        : null) ||
+      usableEvents.find((entry) => isExactMatch(entry, false));
     if (exactEv) {
       exactEv.consumed = true;
       return true;
@@ -5938,7 +8118,11 @@ function collectTodayTodoReminders(content, date, options = {}) {
       const markerMatch = slot.linkMarker
         ? openAtDayEnd.linkMarker === slot.linkMarker
         : !openAtDayEnd.linkMarker;
-      if (markerMatch && openPlanStartAbs === targetAbs) {
+      if (
+        markerMatch &&
+        openPlanStartAbs === targetAbs &&
+        (endTarget == null || openPlanEndAbs == null || openPlanEndAbs === endTarget)
+      ) {
         openConsumed = true;
         return true;
       }
@@ -5949,12 +8133,30 @@ function collectTodayTodoReminders(content, date, options = {}) {
   const matchFallbackSlot = (slot, allowCrossHour) => {
     const targetAbs = todayBaseAbs + slot.targetMin;
     const targetHour = Math.floor(slot.targetMin / 60);
+    const startTarget = slot.startMin != null ? todayBaseAbs + slot.startMin : null;
+    const endTarget = slot.endMin != null ? todayBaseAbs + slot.endMin : null;
+    const startHour = slot.startMin != null ? Math.floor(slot.startMin / 60) : null;
+    const endHour = slot.endMin != null ? Math.floor(slot.endMin / 60) : null;
 
     const hasConflictingExplicitPlan = (entry) => {
-      if (slot.mode === "start") {
-        return entry.startPlanAbs != null && entry.startPlanAbs !== targetAbs;
-      }
-      return entry.endPlanAbs != null && entry.endPlanAbs !== targetAbs;
+      if (startTarget != null && entry.startPlanAbs != null && entry.startPlanAbs !== startTarget) return true;
+      if (endTarget != null && entry.endPlanAbs != null && entry.endPlanAbs !== endTarget) return true;
+      // A plan edge on a minute group describes only that edge. It
+      // cannot conflict with a task that specifies just the opposite edge.
+      if (entry.ev.isMinutePart) return false;
+      if (startTarget == null && entry.startPlanAbs != null && entry.endPlanAbs == null) return true;
+      if (endTarget == null && entry.endPlanAbs != null && entry.startPlanAbs == null) return true;
+      return false;
+    };
+
+    const matchesSameHour = (ev, entry) => {
+      const startOk =
+        startHour != null &&
+        (ev.hasReliableStart || entry.startPlanAbs != null
+          ? Math.floor(ev.startMinOfDay / 60) === startHour
+          : Math.floor(ev.endMinOfDay / 60) === startHour);
+      const endOk = endHour != null && Math.floor(ev.endMinOfDay / 60) === endHour;
+      return startOk || endOk;
     };
 
     const pickEvent = (requireSameHour) =>
@@ -5964,14 +8166,12 @@ function collectTodayTodoReminders(content, date, options = {}) {
         if (ev.title !== slot.title) return false;
         if (hasConflictingExplicitPlan(entry)) return false;
         if (!ev.hasReliableStart && entry.startPlanAbs == null && entry.endPlanAbs == null) {
-          if (Math.floor(ev.endMinOfDay / 60) !== targetHour) return false;
+          if (!matchesSameHour(ev, entry)) return false;
         }
         if (slot.linkMarker) return ev.linkMarker === slot.linkMarker;
         if (ev.linkMarker) return false;
         if (!requireSameHour) return true;
-        return slot.mode === "start"
-          ? Math.floor(ev.startMinOfDay / 60) === targetHour
-          : Math.floor(ev.endMinOfDay / 60) === targetHour;
+        return matchesSameHour(ev, entry);
       });
 
     const matchedEv = slot.linkMarker
@@ -5984,6 +8184,8 @@ function collectTodayTodoReminders(content, date, options = {}) {
 
     if (slot.mode === "start" && openIsUsableToday && !openConsumed && openAtDayEnd.title === slot.title) {
       if (openPlanStartAbs != null && openPlanStartAbs !== targetAbs) return false;
+      if (endTarget != null && openPlanEndAbs != null && openPlanEndAbs !== endTarget) return false;
+      if (endTarget == null && openPlanEndAbs != null && openPlanStartAbs == null) return false;
       const markerMatch = slot.linkMarker
         ? openAtDayEnd.linkMarker === slot.linkMarker
         : !openAtDayEnd.linkMarker;
@@ -6006,29 +8208,41 @@ function collectTodayTodoReminders(content, date, options = {}) {
     if (matchExactPlanSlot(cand)) cand.completed = true;
   }
 
-  // Pass 2: Reserve fallback records belonging to checked [x] tasks so they never cancel later open reminders
-  for (const slot of remainingChecked) {
-    matchFallbackSlot(slot, false);
-  }
-
   // A checked task without a plan still owns one closed occurrence.
   // Pending unplanned tasks also make a cross-hour guess ambiguous.
   for (const slot of checkedUnplanned) {
     consumeUnplannedEvent(usableEvents, slot.title, slot.linkMarker);
   }
 
-  // Pass 3: Fallback match remaining open reminder candidates (cross-hour allowed only for unique unmarked title)
+  // Pass 2: Only unmatched plans add ambiguity, even when manually checked.
+  const countUnmatched = (slot) => {
+    if (!slot.linkMarker) {
+      unmarkedTitleCounts.set(slot.title, (unmarkedTitleCounts.get(slot.title) || 0) + 1);
+    }
+  };
+  for (const slot of remainingChecked) {
+    if (!matchFallbackSlot(slot, false)) countUnmatched(slot);
+  }
   for (const cand of candidates) {
     if (cand.completed) continue;
-    const isUniqueUnmarked = !cand.linkMarker && (unmarkedTitleCounts.get(cand.title) || 0) === 1;
-    if (matchFallbackSlot(cand, isUniqueUnmarked)) cand.completed = true;
+    cand.completed = matchFallbackSlot(cand, false);
+    if (!cand.completed) countUnmatched(cand);
+  }
+
+  // Pass 3: Cross hours only for the sole remaining unmarked task.
+  for (const cand of candidates) {
+    if (cand.completed || cand.linkMarker || unmarkedTitleCounts.get(cand.title) !== 1) continue;
+    cand.completed = matchFallbackSlot(cand, true);
   }
 
   const active = [];
   const dupCounts = new Map();
   for (const cand of candidates) {
-    if (cand.completed) continue;
-    const baseKey = `${date}|${cand.mode}|${cand.targetTime}|${cand.triggerTime}|${cand.displayTitle}`;
+    if (cand.completed || cand.leadMinutes == null) continue;
+    const triggerMin = Math.max(0, cand.targetMin - cand.leadMinutes);
+    const targetTime = formatHHmm(cand.targetMin);
+    const triggerTime = formatHHmm(triggerMin);
+    const baseKey = `${date}|${cand.mode}|${targetTime}|${triggerTime}|${cand.displayTitle}`;
     const seq = (dupCounts.get(baseKey) || 0) + 1;
     dupCounts.set(baseKey, seq);
     active.push({
@@ -6039,10 +8253,10 @@ function collectTodayTodoReminders(content, date, options = {}) {
       linkMarker: cand.linkMarker,
       mode: cand.mode,
       targetMin: cand.targetMin,
-      targetTime: cand.targetTime,
+      targetTime,
       leadMinutes: cand.leadMinutes,
-      triggerMin: cand.triggerMin,
-      triggerTime: cand.triggerTime,
+      triggerMin,
+      triggerTime,
     });
   }
 
@@ -6087,7 +8301,7 @@ function sortTimelineHourLines(content, date, options = {}) {
 
 module.exports = {
   stripTrailingReminder, splitTaskPlan, parseTaskLine, readDiaryTodos, targetCountdown, parseMonthIndex,
-  closePendingTasks, buildTodayTaskLines, addMonthTasks, planSnapshot, reconcilePlans,
+  closePendingTasks, buildTodayTaskLines, addMonthTasks, planSnapshot, mergePlanSnapshots, reconcilePlans,
   sortActualTokens, sortTimelineHourLines,
   todoCompletionSnapshot, reconcilePendingWithDocument, reconcileTodoAutoComplete, reconcileAutoCompleteAfterEdits,
   reconcilePlansWithAutoComplete,
@@ -6111,31 +8325,125 @@ const DEFAULT_CATEGORIES = [
     id: "core",
     name: "工作学习",
     color: "#3B82B8",
-    keywords: [],
+    keywords: [
+      "Agent",
+      "电脑",
+      "写论文",
+      "外置知识库",
+      "科研",
+      "编程",
+      "写作",
+      "深度阅读",
+      "复盘",
+      "插件原型",
+      "待办整理",
+    ],
+  },
+  {
+    id: "play",
+    name: "专注娱乐",
+    color: "#C4639A",
+    keywords: ["游戏机", "玩游戏机", "游戏"],
+  },
+  {
+    id: "diet",
+    name: "饮食吃喝",
+    color: "#C8A03C",
+    keywords: [
+      "吃早餐",
+      "早饭",
+      "午饭",
+      "晚饭",
+      "吃饭",
+      "做饭",
+      "加餐",
+      "咖啡",
+      "泡茶",
+      "吃",
+      "蛋白粉",
+    ],
   },
   {
     id: "life",
     name: "生活起居",
     color: "#86BC60",
-    keywords: [],
+    keywords: ["洗澡", "洗漱", "起床", "喝药", "早上喝药", "剪指甲"],
   },
   {
     id: "sleep",
     name: "睡眠",
     color: "#5C6B9E",
-    keywords: [],
+    keywords: ["睡觉", "上床", "入睡", "就寝", "睡眠", "小睡", "午休", "午睡"],
   },
   {
     id: "browse",
-    name: "休闲娱乐",
-    color: "#C4639A",
-    keywords: [],
+    name: "碎片消遣",
+    color: "#DC7A82",
+    keywords: [
+      "玩手机",
+      "刷手机",
+      "看视频",
+      "聊QQ",
+      "聊qq",
+      "逛SNS",
+      "逛sns",
+      "听歌",
+      "看剧",
+      "发呆",
+    ],
+  },
+  {
+    id: "outdoor",
+    name: "运动户外",
+    color: "#46B5A4",
+    keywords: [
+      "户外",
+      "散步",
+      "晒太阳",
+      "公园",
+      "踏青",
+      "旅行",
+      "逛街",
+      "运动",
+      "锻炼",
+      "拉伸",
+      "跑步",
+      "健身",
+      "骑行",
+      "游泳",
+      "冥想",
+    ],
+  },
+  {
+    id: "social",
+    name: "社交互动",
+    color: "#E09145",
+    keywords: [
+      "社交",
+      "聊天",
+      "通话",
+      "打电话",
+      "语音",
+      "视频通话",
+      "见朋友",
+      "约饭",
+      "聚餐",
+      "面基",
+      "拜访",
+      "陪伴",
+    ],
+  },
+  {
+    id: "faith",
+    name: "宗教信仰",
+    color: "#8E65B0",
+    keywords: ["宗教", "信仰", "祷告", "读经", "灵修", "礼拜", "聚会", "念经", "禅修"],
   },
   {
     id: "chores",
     name: "日常杂务",
     color: "#786E65",
-    keywords: [],
+    keywords: ["到家", "出门", "通勤", "家务", "收拾", "打扫", "买菜", "拿快递"],
   },
 ];
 
@@ -6178,11 +8486,39 @@ const DEFAULT_SOCIAL_KEYWORDS = [
   "陪伴",
 ];
 
-const LEGACY_INLINE_CATEGORY_ALIASES = {
-  户外活动: "outdoor",
-  运动锻炼: "outdoor",
-  workout: "outdoor",
-};
+function splitHierarchySegments(title) {
+  const text = String(title || "").trim();
+  if (!text) return [];
+  const rawParts = text.split(/[:：]/);
+  const first = rawParts[0].trim();
+  if (!first) return [text];
+  const segments = [first];
+  for (let i = 1; i < rawParts.length; i++) {
+    const part = rawParts[i].trim();
+    if (part) segments.push(part);
+  }
+  return segments;
+}
+
+function normalizeHierarchyTitle(title) {
+  const segments = splitHierarchySegments(title);
+  if (!segments.length) return "";
+  return segments.join(":");
+}
+
+function getHierarchyDepth(title) {
+  return splitHierarchySegments(title).length;
+}
+
+function isSecondLevelSubItem(title) {
+  return getHierarchyDepth(title) >= 3;
+}
+
+function extractParentHierarchyTitle(title) {
+  const segments = splitHierarchySegments(title);
+  if (segments.length <= 1) return "";
+  return segments.slice(0, -1).join(":");
+}
 
 function mergeUniqueKeywords(listA, listB) {
   const seen = new Set();
@@ -6303,6 +8639,149 @@ function migrateLegacyCategories(categories) {
   return result;
 }
 
+const CATEGORY_DICT_PATH = "屏幕时间/categories-dict.json";
+const RE_HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+
+function categoryTimestamp(value) {
+  return Number.isSafeInteger(value) && value >= 0 && value <= 8640000000000000 ? value : 0;
+}
+
+// Local settings tolerate old, partially populated rows. Never import a partial shared dictionary.
+function normalizeCategories(rows, strict = false) {
+  if (!Array.isArray(rows)) return [];
+  const categories = [];
+  for (const item of rows) {
+    const id = typeof item?.id === "string" ? item.id.trim() : "";
+    const name = typeof item?.name === "string" ? item.name.trim() : "";
+    const rawColor = typeof item?.color === "string" ? item.color.trim() : "";
+    const words = item?.keywords;
+    if (strict && (!id || !name || !RE_HEX_COLOR.test(rawColor) ||
+        !Array.isArray(words) || words.some((kw) => typeof kw !== "string") ||
+        categories.some((cat) => cat.id === id))) return [];
+    if (!id || !name) continue;
+    const color = RE_HEX_COLOR.test(rawColor)
+      ? (id === "chores" && /^#b8b1a6$/i.test(rawColor) ? "#786E65" : rawColor)
+      : DEFAULT_CATEGORIES.find((cat) => cat.id === id)?.color || "#8F8A82";
+    const keywords = Array.isArray(words)
+      ? words.filter((kw) => typeof kw === "string").map((kw) => kw.trim()).filter(Boolean)
+      : [];
+    categories.push({ id, name, color, keywords });
+  }
+  return migrateLegacyCategories(categories);
+}
+
+// null means absent. An unreadable, invalid or unsupported file must never be mistaken for absence.
+function categoriesMatch(left, right) {
+  if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+  return left.every((cat, index) => {
+    const expected = right[index];
+    return cat?.id === expected?.id &&
+      cat?.name === expected?.name &&
+      cat?.color === expected?.color &&
+      Array.isArray(cat?.keywords) &&
+      Array.isArray(expected?.keywords) &&
+      cat.keywords.length === expected.keywords.length &&
+      cat.keywords.every((keyword, keywordIndex) => keyword === expected.keywords[keywordIndex]);
+  });
+}
+
+function planCategorySync(settings, text, now) {
+  const local = categoryTimestamp(settings.categoriesUpdatedAtMs);
+  const categories = settings.categories;
+  const isUneditedDefault = local === 0 && categoriesMatch(categories, DEFAULT_CATEGORIES);
+  if (text !== null) {
+    let remote;
+    try { remote = JSON.parse(String(text).replace(/^\uFEFF/, "")); } catch { return null; }
+    if (remote?.schemaVersion !== 1 || categoryTimestamp(remote.updatedAtMs) !== remote.updatedAtMs) return null;
+    const normalized = normalizeCategories(remote.categories, true);
+    if (!normalized.length) return null;
+    if (remote.updatedAtMs > local || (isUneditedDefault && !categoriesMatch(normalized, categories))) {
+      return {
+        action: "pull",
+        categories: normalized,
+        updatedAtMs: remote.updatedAtMs,
+        text: JSON.stringify({
+          schemaVersion: 1,
+          updatedAt: new Date(remote.updatedAtMs).toISOString(),
+          updatedAtMs: remote.updatedAtMs,
+          categories: normalized,
+        }),
+      };
+    }
+    if (local === remote.updatedAtMs && (local > 0 || isUneditedDefault)) return null;
+  }
+  if (!categories.length) return null;
+  // An untouched built-in dictionary is a seed. Keep its version at zero so a
+  // late custom dictionary always wins, even when its edit timestamp is small.
+  const updatedAtMs = local || (isUneditedDefault ? 0 : now);
+  const payload = { schemaVersion: 1, updatedAt: new Date(updatedAtMs).toISOString(), updatedAtMs, categories };
+  return { action: "push", updatedAtMs, text: JSON.stringify(payload, null, 2) + "\n" };
+}
+
+class CategoryDictionarySync {
+  constructor(settings, io) {
+    this.settings = settings;
+    this.io = io;
+    this.signature = JSON.stringify(settings.categories);
+    this.editRevision = 0;
+    this.pending = Promise.resolve();
+  }
+
+  // All data.json writes run in order. An edit during a read supersedes that read.
+  save() {
+    const signature = JSON.stringify(this.settings.categories);
+    const changed = signature !== this.signature;
+    if (changed) {
+      this.signature = signature;
+      this.editRevision++;
+      // Two edits in the same millisecond still need distinct versions.
+      this.settings.categoriesUpdatedAtMs = Math.max(Date.now(), categoryTimestamp(this.settings.categoriesUpdatedAtMs) + 1);
+    }
+    return this.enqueue(true, changed);
+  }
+
+  sync() {
+    return this.enqueue(false, true);
+  }
+
+  enqueue(save, sync) {
+    const revision = this.editRevision;
+    const job = this.pending.then(async () => {
+      if (save) await this.io.persist(this.settings);
+      if (!sync || revision !== this.editRevision) return;
+      try {
+        await this.reconcile(this.settings.categoriesUpdatedAtMs);
+      } catch (error) {
+        console.warn("日记分类词典同步失败", error);
+      }
+    });
+    this.pending = job.catch(() => {});
+    return job;
+  }
+
+  async reconcile(version) {
+    const { settings, io } = this;
+    const text = await io.read();
+    if (version !== settings.categoriesUpdatedAtMs) return;
+    // Echoes from create/modify are queued behind the write and see an equal timestamp.
+    const plan = planCategorySync(settings, text, Date.now());
+    if (!plan) return;
+    if (plan.action === "push") {
+      const written = await io.write(plan.text, text);
+      if (!written || version || version !== settings.categoriesUpdatedAtMs) return;
+      // Only stamp a legacy dictionary after winning exclusive creation of the shared file.
+      settings.categoriesUpdatedAtMs = plan.updatedAtMs;
+      await io.persist(settings);
+      return;
+    }
+    settings.categories = plan.categories;
+    settings.categoriesUpdatedAtMs = plan.updatedAtMs;
+    this.signature = JSON.stringify(settings.categories);
+    await io.persist(settings);
+    io.refresh();
+  }
+}
+
 const UNCLASSIFIED_META = {
   id: "unclassified",
   name: "待归类",
@@ -6311,46 +8790,70 @@ const UNCLASSIFIED_META = {
 
 /**
  * Single source of truth for event classification (used by both stats & CM6 bold decoration).
- * Policy: one-click classification permanently adds the title into the category dictionary.
+ * Policy: inline `#category` tags are abolished; classification relies strictly on the
+ * category dictionary (`main:sub1:sub2` exact -> `main:sub1` -> `main`) and nocturnal sleep rule.
+ * Second-level sub-items (`depth >= 3`) require exact dictionary registration so they always
+ * surface in the unclassified reminder card as a replacement for `#inline` categories.
  */
-function classifyEventTitle(title, inlineCategory, categories, isSleepInBed) {
+function classifyEventTitle(title, _inlineCategory, categories, isSleepInBed) {
   const cats = Array.isArray(categories) && categories.length ? categories : DEFAULT_CATEGORIES;
-  const cleanTitle = extractMainTitle(title);
+  const segments = splitHierarchySegments(title);
+  const normTitle = segments.join(":");
+  const depth = segments.length;
+  const mainTitle = segments[0] || "";
 
-  // 1. Explicit inline tag `#分类`
-  if (inlineCategory) {
-    const byName = cats.find(
-      (c) => c.name === inlineCategory || c.id === inlineCategory
-    );
-    if (byName) return { ...byName, classified: true, source: "inline" };
-    if (Object.hasOwn(LEGACY_INLINE_CATEGORY_ALIASES, inlineCategory)) {
-      const aliasId = LEGACY_INLINE_CATEGORY_ALIASES[inlineCategory];
-      const byAlias = cats.find((c) => c.id === aliasId || c.name === "运动户外");
-      if (byAlias) return { ...byAlias, classified: true, source: "inline" };
+  if (normTitle) {
+    // 1. Exact full hierarchy match (supports 1/2/3-level dictionary entries)
+    for (const c of cats) {
+      if ((c.keywords || []).some((kw) => normalizeHierarchyTitle(kw) === normTitle)) {
+        return {
+          ...c,
+          classified: true,
+          source: "dictionary",
+          matchScope: depth >= 3 ? "exact-sub2" : depth === 2 ? "exact-sub" : "exact",
+        };
+      }
+    }
+
+    // 2. Second-level sub-items (`A:B:C`) must be explicitly classified instead of silently inheriting.
+    if (depth >= 3) {
+      return {
+        ...UNCLASSIFIED_META,
+        classified: false,
+        source: "unclassified",
+        matchScope: "unclassified-sub2",
+      };
+    }
+
+    // 3. Fallback to main title when 1st-level `主事项:子事项` is not independently classified
+    if (depth === 2 && mainTitle) {
+      for (const c of cats) {
+        if ((c.keywords || []).some((kw) => normalizeHierarchyTitle(kw) === mainTitle)) {
+          return {
+            ...c,
+            classified: true,
+            source: "dictionary",
+            matchScope: "main-fallback",
+          };
+        }
+      }
     }
   }
 
-  // 2. Fixed dictionary exact match (no substring matching so compound titles like `起床喝药` stay unclassified)
-  for (const c of cats) {
-    if ((c.keywords || []).some((kw) => kw === cleanTitle)) {
-      return { ...c, classified: true, source: "dictionary" };
-    }
-  }
-
-  // 3. Nocturnal in-bed sleep fallback
+  // 4. Nocturnal in-bed sleep fallback
   if (isSleepInBed) {
     const sleepCat = cats.find((c) => c.id === "sleep");
-    if (sleepCat) return { ...sleepCat, classified: true, source: "sleep-rule" };
+    if (sleepCat) return { ...sleepCat, classified: true, source: "sleep-rule", matchScope: "sleep" };
   }
 
-  return { ...UNCLASSIFIED_META, classified: false, source: "unclassified" };
+  return { ...UNCLASSIFIED_META, classified: false, source: "unclassified", matchScope: "none" };
 }
 
 function findExactKeywordCategoryId(categories, title) {
-  const cleanTitle = String(title || "").trim();
+  const cleanTitle = normalizeHierarchyTitle(title);
   if (!cleanTitle) return null;
   for (const c of categories || DEFAULT_CATEGORIES) {
-    if ((c.keywords || []).some((kw) => kw === cleanTitle)) {
+    if ((c.keywords || []).some((kw) => normalizeHierarchyTitle(kw) === cleanTitle)) {
       return c.id;
     }
   }
@@ -6358,10 +8861,10 @@ function findExactKeywordCategoryId(categories, title) {
 }
 
 function addKeywordPermanently(categories, categoryId, title) {
-  const cleanTitle = String(title || "").trim();
+  const cleanTitle = normalizeHierarchyTitle(title);
   if (!cleanTitle) return categories;
   return (categories || DEFAULT_CATEGORIES).map((c) => {
-    const filtered = (c.keywords || []).filter((kw) => kw !== cleanTitle);
+    const filtered = (c.keywords || []).filter((kw) => normalizeHierarchyTitle(kw) !== cleanTitle);
     if (c.id === categoryId) {
       return { ...c, keywords: [...filtered, cleanTitle] };
     }
@@ -6370,11 +8873,11 @@ function addKeywordPermanently(categories, categoryId, title) {
 }
 
 function removeKeywordPermanently(categories, title) {
-  const cleanTitle = String(title || "").trim();
+  const cleanTitle = normalizeHierarchyTitle(title);
   if (!cleanTitle) return categories;
   return (categories || DEFAULT_CATEGORIES).map((c) => ({
     ...c,
-    keywords: (c.keywords || []).filter((kw) => kw !== cleanTitle),
+    keywords: (c.keywords || []).filter((kw) => normalizeHierarchyTitle(kw) !== cleanTitle),
   }));
 }
 
@@ -6439,6 +8942,14 @@ function finalizeSubEvents(subMap) {
     );
 }
 
+// A minute item or normal companion can have several visible pieces after coverage splitting.
+function countOccurrence(event, seen) {
+  if (!(event.isMinutePart || (event.fromCompanion && !event.sourceTitle)) || !event.sourceEvent) return 1;
+  if (seen.has(event.sourceEvent)) return 0;
+  seen.add(event.sourceEvent);
+  return 1;
+}
+
 function aggregateRange(enrichedDays, categories) {
   const cats = Array.isArray(categories) && categories.length ? categories : DEFAULT_CATEGORIES;
   const catMap = new Map();
@@ -6474,12 +8985,15 @@ function aggregateRange(enrichedDays, categories) {
   for (const day of enrichedDays) {
     const dayCatMins = {};
     let dayTotal = 0;
+    const countedParts = new Set();
+    const effectiveParts = new Set();
     for (const ev of day.events) {
+      const occurrence = countOccurrence(ev, countedParts);
       const effectiveMin = ev.effectiveDurationMin ?? ev.durationMin;
       const bucket = catMap.get(ev.categoryId) || catMap.get(UNCLASSIFIED_META.id);
       bucket.minutes += effectiveMin;
       if (effectiveMin > 0 || !ev.isCompanion) {
-        bucket.count += 1;
+        bucket.count += countOccurrence(ev, effectiveParts);
       }
 
       if (effectiveMin > 0) {
@@ -6491,8 +9005,9 @@ function aggregateRange(enrichedDays, categories) {
         }
       }
 
-      const mainTitle = extractMainTitle(ev.title);
-      const subTitle = extractSubTitle(ev.title);
+      const normEvTitle = normalizeHierarchyTitle(ev.title);
+      const mainTitle = extractMainTitle(normEvTitle);
+      const subTitle = extractSubTitle(normEvTitle);
       const evKey = mainTitle + "::" + ev.categoryId;
       const prevEv = byEventCat.get(evKey) || {
         title: mainTitle,
@@ -6504,24 +9019,25 @@ function aggregateRange(enrichedDays, categories) {
         subMap: new Map(),
       };
       prevEv.minutes += ev.durationMin;
-      prevEv.count += 1;
+      prevEv.count += occurrence;
       const prevSub = prevEv.subMap.get(subTitle) || { minutes: 0, count: 0 };
       prevSub.minutes += ev.durationMin;
-      prevSub.count += 1;
+      prevSub.count += occurrence;
       prevEv.subMap.set(subTitle, prevSub);
       byEventCat.set(evKey, prevEv);
 
       if (!ev.classified) {
-        const curU = unclassifiedByTitle.get(mainTitle) || {
-          title: mainTitle,
+        const unclassifiedKey = isSecondLevelSubItem(normEvTitle) ? normEvTitle : mainTitle;
+        const curU = unclassifiedByTitle.get(unclassifiedKey) || {
+          title: unclassifiedKey,
           totalMinutes: 0,
           count: 0,
           latestDate: day.date,
         };
         curU.totalMinutes += ev.durationMin;
-        curU.count += 1;
+        curU.count += occurrence;
         curU.latestDate = day.date;
-        unclassifiedByTitle.set(mainTitle, curU);
+        unclassifiedByTitle.set(unclassifiedKey, curU);
       }
 
       if (ev.planStartDelta != null || ev.planEndDelta != null) {
@@ -7024,6 +9540,7 @@ function buildCategoryBreakdown(days) {
     const segments = [...(day.dayBarSegments ?? day.events ?? [])]
       .sort((a, b) => a.startMinOfDay - b.startMinOfDay);
     let recordedUntil = 0;
+    const countedParts = new Set();
     for (const segment of segments) {
       const start = Math.max(recordedUntil, segment.startMinOfDay);
       const end = Math.min(1440, segment.endMinOfDay);
@@ -7035,18 +9552,20 @@ function buildCategoryBreakdown(days) {
         mainMap = new Map();
         byCategory.set(segment.categoryId, mainMap);
       }
-      const mainTitle = extractMainTitle(segment.title);
-      const subTitle = extractSubTitle(segment.title);
+      const normSegTitle = normalizeHierarchyTitle(segment.title);
+      const mainTitle = extractMainTitle(normSegTitle);
+      const subTitle = extractSubTitle(normSegTitle);
       let mainEntry = mainMap.get(mainTitle);
       if (!mainEntry) {
         mainEntry = { title: mainTitle, minutes: 0, count: 0, subMap: new Map() };
         mainMap.set(mainTitle, mainEntry);
       }
       mainEntry.minutes += dur;
-      mainEntry.count += 1;
+      const occurrence = countOccurrence(segment, countedParts);
+      mainEntry.count += occurrence;
       const prevSub = mainEntry.subMap.get(subTitle) || { minutes: 0, count: 0 };
       prevSub.minutes += dur;
-      prevSub.count += 1;
+      prevSub.count += occurrence;
       mainEntry.subMap.set(subTitle, prevSub);
     }
   }
@@ -7067,6 +9586,16 @@ module.exports = {
   DEFAULT_CATEGORIES,
   UNCLASSIFIED_META,
   migrateLegacyCategories,
+  CATEGORY_DICT_PATH,
+  categoryTimestamp,
+  normalizeCategories,
+  planCategorySync,
+  CategoryDictionarySync,
+  splitHierarchySegments,
+  normalizeHierarchyTitle,
+  getHierarchyDepth,
+  isSecondLevelSubItem,
+  extractParentHierarchyTitle,
   classifyEventTitle,
   findExactKeywordCategoryId,
   addKeywordPermanently,
@@ -7084,6 +9613,3723 @@ module.exports = {
   buildMonthTracking,
   buildCoverageDonut,
   buildCategoryBreakdown,
+};
+
+  },
+  "./core/reconcile.js": function(module, exports, __localRequire) {
+"use strict";
+
+const {
+  extractFrontmatter,
+  findTimelineSection,
+  extractHourLines,
+  extractPrevDayCarry,
+  parseTimelineRows,
+  parseEventToken,
+  extractMainTitle,
+  validateProjectShortName,
+  formatTimelineShortName,
+  parseVarRefPrefix,
+  dateKeyToDayIndex,
+  dayIndexToDateKey,
+  formatHHmm,
+  lineEdit,
+  insertLinesEdit,
+  applyTextEdits,
+} = __localRequire("./core/parser.js");
+const {
+  DEFAULT_CATEGORIES,
+  normalizeHierarchyTitle,
+} = __localRequire("./core/stats.js");
+const {
+  parseScreenLedgerTimeline,
+  deduplicateDualDeviceTimeline,
+} = __localRequire("./core/screentime.js");
+const {
+  readDiaryTodos,
+  todoCompletionSnapshot,
+  collectTodayTodoReminders,
+  formatTodoReminderDigest,
+} = __localRequire("./core/todo.js");
+
+const DEFAULT_REWRITABLE_ITEMS = ["电脑", "手机"];
+const OFFLINE_GAP_SEC = 300; // >= 5m breaks into blank gap; < 5m bridges naturally
+const MIN_SEGMENT_DISPLAY_SEC = 60;
+const CHUNK_TARGET_MIN = 18;
+const CHUNK_MIN_SPAN = 12;
+const CHUNK_MAX_SPAN = 22;
+
+function parseJsonOrObject(input) {
+  if (!input) return null;
+  if (typeof input === "string") {
+    try {
+      const parsed = JSON.parse(input.replace(/^\uFEFF/, ""));
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof input === "object" ? input : null;
+}
+
+function normalizeBindingDoc(input) {
+  const doc = parseJsonOrObject(input);
+  if (!doc) return null;
+  if (doc.schemaVersion !== undefined && doc.schemaVersion !== 1) return null;
+  return doc;
+}
+
+function buildCombinedBindings(options = {}) {
+  if (options.bindings && typeof options.bindings === "object") {
+    return {
+      pc: normalizeBindingDoc(options.bindings.pc),
+      mobile: normalizeBindingDoc(options.bindings.mobile),
+      legacy: normalizeBindingDoc(options.bindings.legacy),
+    };
+  }
+  return {
+    pc: normalizeBindingDoc(options.pcBindings),
+    mobile: normalizeBindingDoc(options.mobileBindings),
+    legacy: normalizeBindingDoc(options.legacyBindings),
+  };
+}
+
+function parseRewritableItems(input) {
+  if (input === undefined || input === null) {
+    return [...DEFAULT_REWRITABLE_ITEMS];
+  }
+  const rawList = Array.isArray(input)
+    ? input
+    : typeof input === "string"
+      ? input.split(/[,，]/)
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    const norm = normalizeHierarchyTitle(String(item || "").trim());
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
+  }
+  return out;
+}
+
+function buildDictionaryKeywordMap(categories) {
+  const cats = Array.isArray(categories) && categories.length ? categories : DEFAULT_CATEGORIES;
+  const map = new Map();
+  for (const c of cats) {
+    for (const kw of c?.keywords || []) {
+      const norm = normalizeHierarchyTitle(kw);
+      if (norm && !map.has(norm)) map.set(norm, norm);
+    }
+  }
+  return map;
+}
+
+function stripForbiddenTitleChars(raw) {
+  return String(raw || "")
+    .replace(/[\s+#↑↓{}/()（）'"`,，;；\\]+/g, "")
+    .replace(/[:：]+/g, "");
+}
+
+function trimEdgePunct(s) {
+  return String(s || "").replace(/^[.\-]+|[.\-]+$/g, "");
+}
+
+function roundTripCheckTimelineToken(tokenTitle, expectedTitle) {
+  if (!tokenTitle || !expectedTitle) return false;
+  if (!validateProjectShortName(tokenTitle).valid) return false;
+  const plain = parseEventToken("00.20" + tokenTitle, 9);
+  if (
+    !plain ||
+    plain.kind !== "event" ||
+    plain.title !== expectedTitle ||
+    plain.planStartMin != null ||
+    plain.planEndMin != null ||
+    plain.linkMarker != null ||
+    plain.inlineCategory != null ||
+    plain.varDef != null ||
+    plain.varRef != null ||
+    plain.upRef ||
+    plain.downRef ||
+    (plain.companions && plain.companions.length)
+  ) {
+    return false;
+  }
+  const brace = parseEventToken("00.20{" + tokenTitle + "10m/测试10m}", 9);
+  if (
+    !brace ||
+    brace.kind !== "event" ||
+    !Array.isArray(brace.minuteParts) ||
+    brace.minuteParts.length !== 2 ||
+    brace.minuteParts[0].title !== expectedTitle ||
+    brace.minuteParts[0].durationMin !== 10
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function sanitizeTimelineName(rawTitle, device) {
+  const deviceFallback = device === "mobile" ? "手机" : "电脑";
+  const text = String(rawTitle || "").trim();
+  if (!text) {
+    return { canonicalTitle: deviceFallback, tokenTitle: deviceFallback };
+  }
+
+  const normalized = text.replace(/：/g, ":");
+  const originalToken = formatTimelineShortName(normalized);
+  if (roundTripCheckTimelineToken(originalToken, normalized)) {
+    return { canonicalTitle: normalized, tokenTitle: originalToken };
+  }
+  const rawParts = normalized.split(":");
+  const mainRaw = rawParts[0] || "";
+  const sub1Raw = rawParts[1] || "";
+  const sub2Raw = rawParts.length > 2 ? rawParts.slice(2).join("") : "";
+
+  let main = trimEdgePunct(stripForbiddenTitleChars(mainRaw));
+  const sub1 = trimEdgePunct(stripForbiddenTitleChars(sub1Raw));
+  const sub2 = trimEdgePunct(stripForbiddenTitleChars(sub2Raw));
+
+  // Strip leading dots/digits and leading `int` from main title so tokens never collide with timestamps/int.
+  let prev = null;
+  while (main && main !== prev) {
+    prev = main;
+    main = main.replace(/^[.\d-]+/, "");
+    if (main.startsWith("int")) main = main.slice(3);
+  }
+  main = trimEdgePunct(main);
+
+  let canonicalTitle = "";
+  if (main) {
+    const subs = [sub1, sub2].filter(Boolean);
+    canonicalTitle = subs.length ? `${main}:${subs.join(":")}` : main;
+  } else {
+    const recoveredSub = trimEdgePunct(stripForbiddenTitleChars(normalized));
+    canonicalTitle = recoveredSub ? `${deviceFallback}:${recoveredSub}` : deviceFallback;
+  }
+
+  let tokenTitle = formatTimelineShortName(canonicalTitle);
+  if (roundTripCheckTimelineToken(tokenTitle, canonicalTitle)) {
+    return { canonicalTitle, tokenTitle };
+  }
+
+  // Fallback with explicit device prefix if bare title still triggers syntax ambiguity.
+  const altSub = trimEdgePunct(stripForbiddenTitleChars(normalized));
+  if (altSub && !canonicalTitle.startsWith(deviceFallback + ":")) {
+    const altCanonical = `${deviceFallback}:${altSub}`;
+    const altToken = formatTimelineShortName(altCanonical);
+    if (roundTripCheckTimelineToken(altToken, altCanonical)) {
+      return { canonicalTitle: altCanonical, tokenTitle: altToken };
+    }
+  }
+
+  return { canonicalTitle: deviceFallback, tokenTitle: deviceFallback };
+}
+
+function resolveSegmentCanonicalNaming(seg, dictKeywordMap) {
+  const device = seg.device;
+  const devicePrefix = device === "mobile" ? "手机" : "电脑";
+  const rawLabel = String(seg.title || "").trim();
+
+  if (seg.bound) {
+    const sanitized = sanitizeTimelineName(rawLabel, device);
+    return {
+      ...sanitized,
+      isUnboundFallback: false,
+      rawLabel,
+      appId: seg.appId || "",
+    };
+  }
+
+  // Unbound: check exact match against category dictionary keywords first.
+  const normRaw = normalizeHierarchyTitle(rawLabel);
+  if (normRaw && dictKeywordMap.has(normRaw)) {
+    const sanitized = sanitizeTimelineName(dictKeywordMap.get(normRaw), device);
+    return {
+      ...sanitized,
+      isUnboundFallback: false,
+      rawLabel,
+      appId: seg.appId || "",
+    };
+  }
+  const strippedRaw = trimEdgePunct(stripForbiddenTitleChars(rawLabel));
+  if (strippedRaw && dictKeywordMap.has(strippedRaw)) {
+    const sanitized = sanitizeTimelineName(dictKeywordMap.get(strippedRaw), device);
+    return {
+      ...sanitized,
+      isUnboundFallback: false,
+      rawLabel,
+      appId: seg.appId || "",
+    };
+  }
+
+  // Fallback to `电脑:<cleaned>` / `手机:<cleaned>` and track in unboundItems.
+  const fallbackCandidate = strippedRaw ? `${devicePrefix}:${strippedRaw}` : devicePrefix;
+  const sanitized = sanitizeTimelineName(fallbackCandidate, device);
+  return {
+    ...sanitized,
+    isUnboundFallback: true,
+    rawLabel: rawLabel || seg.appName || seg.appId || devicePrefix,
+    appId: seg.appId || "",
+  };
+}
+
+// Keep every foreground switch until the two devices have competed, even
+// when successive applications share a binding or touch at midnight.
+function combineDeviceTimeline(prevTimeline, todayTimeline) {
+  return [
+    ...(prevTimeline || []),
+    ...(todayTimeline || []).map((seg) => ({
+      ...seg,
+      startSecOfDay: 86400 + seg.startSecOfDay,
+      endSecOfDay: 86400 + seg.endSecOfDay,
+      switchSec: 86400 + (seg.switchSec ?? seg.startSecOfDay),
+    })),
+  ];
+}
+
+function prepareLedgerTimeline(rawLedger, expectedDate, expectedDevice, bindings, categories, dictKeywordMap) {
+  const parsed = parseScreenLedgerTimeline(rawLedger, expectedDate, expectedDevice, { bindings, categories });
+  if (!parsed) return null;
+  const namedTimeline = [];
+  const tokenTitleByCanonical = new Map();
+  const unboundMetaByCanonical = new Map();
+
+  for (const seg of parsed.timeline) {
+    const naming = resolveSegmentCanonicalNaming(seg, dictKeywordMap);
+    tokenTitleByCanonical.set(naming.canonicalTitle, naming.tokenTitle);
+    if (naming.isUnboundFallback && !unboundMetaByCanonical.has(naming.canonicalTitle)) {
+      unboundMetaByCanonical.set(naming.canonicalTitle, {
+        device: seg.device,
+        appId: naming.appId,
+        rawLabel: naming.rawLabel,
+        fallbackTitle: naming.canonicalTitle,
+      });
+    }
+    namedTimeline.push({
+      ...seg,
+      title: naming.canonicalTitle,
+      tokenTitle: naming.tokenTitle,
+    });
+  }
+
+  let activeSec = 0;
+  let lastActiveSec = null;
+  for (const seg of parsed.timeline) {
+    activeSec += seg.durationSec;
+    if (lastActiveSec == null || seg.endSecOfDay > lastActiveSec) {
+      lastActiveSec = seg.endSecOfDay;
+    }
+  }
+
+  return {
+    ...parsed,
+    timeline: namedTimeline,
+    activeSec,
+    lastActiveSec,
+    tokenTitleByCanonical,
+    unboundMetaByCanonical,
+  };
+}
+
+function formatClockSec(sec) {
+  if (sec == null || !Number.isFinite(sec)) return "--";
+  if (sec >= 86400) return "24:00";
+  return formatHHmm(Math.floor(sec / 60));
+}
+
+function formatAbsLabel(absMin, dayBaseAbs) {
+  if (absMin < dayBaseAbs) return "前日 " + formatHHmm(absMin);
+  if (absMin === dayBaseAbs + 1440) return "24:00";
+  return formatHHmm(absMin - dayBaseAbs);
+}
+
+function mmStr(absMin) {
+  return String(((absMin % 60) + 60) % 60).padStart(2, "0");
+}
+
+function hourOfAbs(absMin, dayBaseAbs) {
+  return Math.floor((absMin - dayBaseAbs) / 60);
+}
+
+function hasAnyBindingOnToken(tok, parsed, ev = null) {
+  if (!tok) return false;
+  if (
+    parsed.upPairs.byRefToken.has(tok) ||
+    parsed.upPairs.byPlanToken.has(tok) ||
+    parsed.downPairs.byRefToken.has(tok) ||
+    parsed.downPairs.byBareToken.has(tok) ||
+    parsed.downPairs.byDownToken.has(tok) ||
+    parsed.downPairs.byPlanToken.has(tok)
+  ) {
+    return true;
+  }
+  if (
+    tok.upRef ||
+    tok.downRef ||
+    tok.linkMarker ||
+    tok.planStartMin != null ||
+    tok.planEndMin != null ||
+    Boolean(tok.planRaw) ||
+    tok.varDef ||
+    tok.varRef
+  ) {
+    return true;
+  }
+  if (ev) {
+    if (ev.planStartAbs != null || ev.planEndAbs != null || ev.linkMarker != null) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesWhitelist(title, whitelistSet) {
+  if (!whitelistSet || whitelistSet.size === 0) return false;
+  const normFull = normalizeHierarchyTitle(title);
+  if (!normFull) return false;
+  // Specific sub-items (`主事项:子事项`, e.g. `手机:新闻客户端`, `电脑:GitHub`) only match
+  // when explicitly listed in full; never fall back to coarse main-item placeholders.
+  return whitelistSet.has(normFull);
+}
+
+function isSleepTitleLocal(title) {
+  const main = extractMainTitle(title);
+  return main === "睡觉" || main === "上床" || main === "入睡" || main === "就寝" || main === "睡眠";
+}
+
+function extractCompanionSuffix(rawTokenText) {
+  const idx = String(rawTokenText || "").indexOf("+");
+  return idx >= 0 ? rawTokenText.slice(idx) : "";
+}
+
+function buildStandaloneCompanionTokens(
+  compSuffix,
+  startAbs,
+  endAbs,
+  dayBaseAbs,
+  isOpenEnd = false,
+  closedEarlierOpen = false,
+  ownerOpenToken = null,
+  ownerCloseToken = null
+) {
+  if (!compSuffix) return [];
+  if (closedEarlierOpen && endAbs != null) {
+    return [{
+      hour: hourOfAbs(endAbs, dayBaseAbs),
+      sortMin: ((endAbs % 60) + 60) % 60,
+      isClose: true,
+      isCompanion: true,
+      ownerToken: ownerCloseToken || ownerOpenToken || null,
+      raw: "." + mmStr(endAbs) + compSuffix,
+    }];
+  }
+  const sHour = hourOfAbs(startAbs, dayBaseAbs);
+  const sMinNum = ((startAbs % 60) + 60) % 60;
+  if (isOpenEnd || endAbs == null) {
+    return [{
+      hour: sHour,
+      sortMin: sMinNum,
+      isClose: false,
+      isCompanion: true,
+      ownerToken: ownerOpenToken || null,
+      raw: mmStr(startAbs) + compSuffix,
+    }];
+  }
+  const eHour = hourOfAbs(endAbs, dayBaseAbs);
+  const eMinNum = ((endAbs % 60) + 60) % 60;
+  if (sHour === eHour && startAbs >= dayBaseAbs) {
+    return [{
+      hour: sHour,
+      sortMin: sMinNum,
+      isClose: false,
+      isCompanion: true,
+      ownerToken: ownerOpenToken || ownerCloseToken || null,
+      raw: mmStr(startAbs) + "." + mmStr(endAbs) + compSuffix,
+    }];
+  }
+  const tokens = [];
+  if (startAbs >= dayBaseAbs) {
+    tokens.push({
+      hour: sHour,
+      sortMin: sMinNum,
+      isClose: false,
+      isCompanion: true,
+      ownerToken: ownerOpenToken || null,
+      raw: mmStr(startAbs) + compSuffix,
+    });
+  }
+  tokens.push({
+    hour: eHour,
+    sortMin: eMinNum,
+    isClose: true,
+    isCompanion: true,
+    ownerToken: ownerCloseToken || null,
+    raw: "." + mmStr(endAbs) + compSuffix,
+  });
+  return tokens;
+}
+
+function parseNextDayWithCarry(nextContent, nextDate, carry) {
+  if (typeof nextContent !== "string" || !nextDate) return null;
+  const nextIdx = dateKeyToDayIndex(nextDate);
+  if (nextIdx == null) return null;
+  const fm = extractFrontmatter(nextContent);
+  if (fm.unclosed) return null;
+  const section = findTimelineSection(fm.lines, fm.endLine);
+  if (!section.found) return null;
+  const hourLines = extractHourLines(fm.lines, section);
+  return parseTimelineRows({ date: nextDate, dayIndex: nextIdx }, hourLines, null, carry || {});
+}
+
+function checkNextDayConsumesOpen(nextContent, nextDate, todayCarry, todayDate) {
+  if (!todayCarry?.open) return false;
+  const nextParsed = parseNextDayWithCarry(nextContent, nextDate, todayCarry);
+  if (!nextParsed) return false;
+  return nextParsed.sourceEvents.some(
+    (ev) => !ev.isCompanion && ev.originDate === todayDate && ev.startAbs === todayCarry.open.startAbs
+  );
+}
+
+function isPlaceholderSlotKind(kind) {
+  return typeof kind === "string" && (kind.startsWith("bare-int") || kind.startsWith("placeholder-"));
+}
+
+/**
+ * Analyzes `hourLines` in lockstep with `parseTimelineRows` to identify all eligible
+ * rewritable target slots (whitelist main events & bare `int`/`int{...}`/`mm.mm{...}`/`mm{...}`/`.mm{...}` placeholders)
+ * along with exact boundary metadata (pre-locked opens, post-locked inherited starts,
+ * compound companions, and trailing open cross-midnight status).
+ */
+function analyzeTimelineSlots({ content, date, dayIndex, prior, nextContent, nextDate, whitelistSet, latestLedgerActiveAbsMin }) {
+  const fm = extractFrontmatter(content);
+  const section = findTimelineSection(fm.lines, fm.unclosed ? fm.lines.length - 1 : fm.endLine);
+  const hourLines = extractHourLines(fm.lines, section);
+  const dayBaseAbs = dayIndex * 1440;
+  const doc = { date, dayIndex, lines: fm.lines, fmEndLine: fm.endLine };
+  const parsed = parseTimelineRows(doc, hourLines, null, prior || {});
+
+  // Index main source events by matching criteria so we can bind each token to its exact parsed event.
+  const mainSourceEvents = parsed.sourceEvents.filter((ev) => !ev.isCompanion);
+  const usedMainEvents = new Set();
+  const findSourceEvent = (predicate) => {
+    for (const ev of mainSourceEvents) {
+      if (usedMainEvents.has(ev)) continue;
+      if (predicate(ev)) {
+        usedMainEvents.add(ev);
+        return ev;
+      }
+    }
+    return null;
+  };
+
+  const getResolvedTitle = (tok) => parsed.resolvedTitles?.get(tok) ?? tok?.title ?? "";
+
+  const slots = [];
+  let lastMainEndAbs = prior?.mainEndAbs ?? prior?.endAbs ?? null;
+  let openEntry = prior?.open
+    ? {
+        fromPrevDay: true,
+        startAbs: prior.open.startAbs,
+        title: prior.open.title,
+        linkMarker: prior.open.linkMarker || null,
+        isTarget: false,
+        hl: null,
+        token: null,
+      }
+    : null;
+  let pendingIntEntry = null;
+  let pendingBareInt = null;
+  let lastTargetSlot = null;
+
+  // Track which main tokens immediately follow a target slot so we can check post-boundary rules.
+  const notifyNextMainToken = (hl, token, startAbsOrNull, isExplicitStart) => {
+    if (!lastTargetSlot || lastTargetSlot.nextMainRecorded) return;
+    lastTargetSlot.nextMainRecorded = true;
+    lastTargetSlot.nextLockedToken = { hl, token };
+    if (isExplicitStart && startAbsOrNull === lastTargetSlot.endAbs) {
+      lastTargetSlot.nextLockedHasExplicitStartAtEnd = true;
+    } else if (
+      (token.kind === "event" && token.actualStartMin == null && token.actualEndMin != null) ||
+      token.kind === "interpolated" || token.placeholderKind === "end" || token.isBareInt
+    ) {
+      lastTargetSlot.nextLockedInherited = { hl, token };
+    }
+  };
+
+  for (let rowIdx = 0; rowIdx < hourLines.length; rowIdx++) {
+    const hl = hourLines[rowIdx];
+    const lineBaseAbs = dayBaseAbs + hl.hour * 60;
+
+    for (let tokIdx = 0; tokIdx < hl.tokens.length; tokIdx++) {
+      const token = hl.tokens[tokIdx];
+      if (token.kind === "plan-only" || token.kind === "companion-event" || token.kind === "companion-close" ||
+          (parsed.skippedTokens.has(token) && !parsed.placeholderHints.has(token))) {
+        continue;
+      }
+
+      // 1) Reconcile placeholders: `int`, `int{...}`, `mm.mm{...}`, `mm{...}`, `.mm{...}`
+      if (token.isReconcilePlaceholder || token.isBareInt) {
+        const hint = parsed.placeholderHints.get(token);
+        if (!hint) continue;
+        const pKind = token.placeholderKind || "bare-int";
+        const pHints = Array.isArray(token.priorityHints) ? [...token.priorityHints] : [];
+        const hEntries = Array.isArray(token.hintEntries) ? token.hintEntries : [];
+        const tEntries = Array.isArray(token.transformEntries) ? token.transformEntries : [];
+
+        if (pKind === "range") {
+          const sAbs = lineBaseAbs + token.actualStartMin;
+          const eAbs = lineBaseAbs + token.actualEndMin;
+          if (pendingBareInt) {
+            if (sAbs > pendingBareInt.startAbs) {
+              slots.push({
+                id: `${pendingBareInt.slotKind}@${pendingBareInt.hl.hour}:${pendingBareInt.token.raw}:${pendingBareInt.startAbs}-${sAbs}`,
+                kind: pendingBareInt.slotKind,
+                startAbs: pendingBareInt.startAbs,
+                endAbs: sAbs,
+                inheritsPriorEnd: pendingBareInt.inheritsPriorEnd,
+                prevClosedEndAbs: pendingBareInt.prevClosedEndAbs,
+                priorityHints: pendingBareInt.priorityHints,
+                hintEntries: pendingBareInt.hintEntries,
+                transformEntries: pendingBareInt.transformEntries,
+                ownedTokens: [{ hl: pendingBareInt.hl, token: pendingBareInt.token }],
+                originalRaw: pendingBareInt.token.raw,
+                openLineNumber: pendingBareInt.hl.lineNumber,
+                originalTitle: null,
+                prevLockedOpenClosedAt: pendingBareInt.prevLockedOpenClosedAt || null,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              });
+            }
+            pendingBareInt = null;
+          }
+          if (pendingIntEntry) {
+            const evInt = findSourceEvent((e) => e.isInterpolated && e.lineNumber === pendingIntEntry.hl.lineNumber && e.endAbs === sAbs);
+            if (evInt && pendingIntEntry.isTarget && !hasAnyBindingOnToken(pendingIntEntry.token, parsed, evInt) && evInt.durationMin > 0) {
+              slots.push({
+                id: `int-wl@${pendingIntEntry.hl.hour}:${pendingIntEntry.token.raw}:${evInt.startAbs}-${evInt.endAbs}`,
+                kind: "whitelist-int",
+                startAbs: evInt.startAbs,
+                endAbs: evInt.endAbs,
+                inheritsPriorEnd: evInt.startAbs < dayBaseAbs,
+                prevClosedEndAbs: evInt.startAbs,
+                priorityHints: [],
+                hintEntries: [],
+                transformEntries: [],
+                ownedTokens: [{ hl: pendingIntEntry.hl, token: pendingIntEntry.token }],
+                originalRaw: pendingIntEntry.token.raw,
+                openLineNumber: pendingIntEntry.hl.lineNumber,
+                originalTitle: evInt.title,
+                prevLockedOpenClosedAt: null,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: pendingIntEntry.token.companions?.length
+                  ? [{ suffix: extractCompanionSuffix(pendingIntEntry.token.raw), startAbs: evInt.startAbs, endAbs: evInt.endAbs, isOpenEnd: false, closedEarlierOpen: false, ownerOpenToken: pendingIntEntry.token, ownerCloseToken: null }]
+                  : [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              });
+            }
+            pendingIntEntry = null;
+          }
+          let prevLockedOpenClosedAt = null;
+          if (openEntry) {
+            const evOpen = findSourceEvent((e) => e.startAbs === openEntry.startAbs && e.endAbs === sAbs);
+            if (openEntry.isTarget && evOpen && !hasAnyBindingOnToken(openEntry.token, parsed, evOpen) && evOpen.durationMin > 0) {
+              slots.push({
+                id: `wl-open@${openEntry.hl.hour}:${openEntry.token.raw}:${evOpen.startAbs}-${evOpen.endAbs}`,
+                kind: "whitelist-open",
+                startAbs: evOpen.startAbs,
+                endAbs: evOpen.endAbs,
+                inheritsPriorEnd: false,
+                prevClosedEndAbs: openEntry.prevClosedEndAbs ?? null,
+                priorityHints: [],
+                hintEntries: [],
+                transformEntries: [],
+                ownedTokens: [{ hl: openEntry.hl, token: openEntry.token }],
+                originalRaw: openEntry.token.raw,
+                openLineNumber: openEntry.hl.lineNumber,
+                originalTitle: evOpen.title,
+                prevLockedOpenClosedAt: openEntry.prevLockedOpenClosedAt,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: openEntry.token.companions?.length
+                  ? [{ suffix: extractCompanionSuffix(openEntry.token.raw), startAbs: evOpen.startAbs, endAbs: evOpen.endAbs, isOpenEnd: false, closedEarlierOpen: false, ownerOpenToken: openEntry.token, ownerCloseToken: null }]
+                  : [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              });
+            } else if (!openEntry.isTarget && evOpen) {
+              prevLockedOpenClosedAt = { abs: sAbs, openLineNumber: openEntry.hl?.lineNumber ?? null, openToken: openEntry.token };
+            }
+            openEntry = null;
+          }
+          notifyNextMainToken(hl, token, sAbs, true);
+          const slot = {
+            id: `placeholder-range@${hl.hour}:${token.raw}:${sAbs}-${eAbs}`,
+            kind: "placeholder-range",
+            startAbs: sAbs,
+            endAbs: eAbs,
+            inheritsPriorEnd: false,
+            prevClosedEndAbs: prevLockedOpenClosedAt ? null : lastMainEndAbs,
+            priorityHints: pHints,
+            hintEntries: hEntries,
+            transformEntries: tEntries,
+            ownedTokens: [{ hl, token }],
+            originalRaw: token.raw,
+            openLineNumber: hl.lineNumber,
+            originalTitle: null,
+            prevLockedOpenClosedAt,
+            nextLockedHasExplicitStartAtEnd: false,
+            nextLockedInherited: null,
+            nextMainRecorded: false,
+            companionsToExtract: [],
+            isTrailing: false,
+            keepTrailingOpen: false,
+          };
+          slots.push(slot);
+          lastTargetSlot = slot;
+          lastMainEndAbs = eAbs;
+          continue;
+        }
+
+        if (pKind === "open") {
+          const sAbs = lineBaseAbs + token.actualStartMin;
+          if (pendingBareInt) {
+            if (sAbs > pendingBareInt.startAbs) {
+              slots.push({
+                id: `${pendingBareInt.slotKind}@${pendingBareInt.hl.hour}:${pendingBareInt.token.raw}:${pendingBareInt.startAbs}-${sAbs}`,
+                kind: pendingBareInt.slotKind,
+                startAbs: pendingBareInt.startAbs,
+                endAbs: sAbs,
+                inheritsPriorEnd: pendingBareInt.inheritsPriorEnd,
+                prevClosedEndAbs: pendingBareInt.prevClosedEndAbs,
+                priorityHints: pendingBareInt.priorityHints,
+                hintEntries: pendingBareInt.hintEntries,
+                transformEntries: pendingBareInt.transformEntries,
+                ownedTokens: [{ hl: pendingBareInt.hl, token: pendingBareInt.token }],
+                originalRaw: pendingBareInt.token.raw,
+                openLineNumber: pendingBareInt.hl.lineNumber,
+                originalTitle: null,
+                prevLockedOpenClosedAt: pendingBareInt.prevLockedOpenClosedAt || null,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              });
+            }
+            pendingBareInt = null;
+          }
+          if (pendingIntEntry) {
+            const evInt = findSourceEvent((e) => e.isInterpolated && e.lineNumber === pendingIntEntry.hl.lineNumber && e.endAbs === sAbs);
+            if (evInt && pendingIntEntry.isTarget && !hasAnyBindingOnToken(pendingIntEntry.token, parsed, evInt) && evInt.durationMin > 0) {
+              slots.push({
+                id: `int-wl@${pendingIntEntry.hl.hour}:${pendingIntEntry.token.raw}:${evInt.startAbs}-${evInt.endAbs}`,
+                kind: "whitelist-int",
+                startAbs: evInt.startAbs,
+                endAbs: evInt.endAbs,
+                inheritsPriorEnd: evInt.startAbs < dayBaseAbs,
+                prevClosedEndAbs: evInt.startAbs,
+                priorityHints: [],
+                hintEntries: [],
+                transformEntries: [],
+                ownedTokens: [{ hl: pendingIntEntry.hl, token: pendingIntEntry.token }],
+                originalRaw: pendingIntEntry.token.raw,
+                openLineNumber: pendingIntEntry.hl.lineNumber,
+                originalTitle: evInt.title,
+                prevLockedOpenClosedAt: null,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: pendingIntEntry.token.companions?.length
+                  ? [{ suffix: extractCompanionSuffix(pendingIntEntry.token.raw), startAbs: evInt.startAbs, endAbs: evInt.endAbs, isOpenEnd: false, closedEarlierOpen: false, ownerOpenToken: pendingIntEntry.token, ownerCloseToken: null }]
+                  : [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              });
+            }
+            pendingIntEntry = null;
+          }
+          let prevLockedOpenClosedAt = null;
+          if (openEntry) {
+            const evOpen = findSourceEvent((e) => e.startAbs === openEntry.startAbs && e.endAbs === sAbs);
+            if (openEntry.isTarget && evOpen && !hasAnyBindingOnToken(openEntry.token, parsed, evOpen) && evOpen.durationMin > 0) {
+              slots.push({
+                id: `wl-open@${openEntry.hl.hour}:${openEntry.token.raw}:${evOpen.startAbs}-${evOpen.endAbs}`,
+                kind: "whitelist-open",
+                startAbs: evOpen.startAbs,
+                endAbs: evOpen.endAbs,
+                inheritsPriorEnd: false,
+                prevClosedEndAbs: openEntry.prevClosedEndAbs ?? null,
+                priorityHints: [],
+                hintEntries: [],
+                transformEntries: [],
+                ownedTokens: [{ hl: openEntry.hl, token: openEntry.token }],
+                originalRaw: openEntry.token.raw,
+                openLineNumber: openEntry.hl.lineNumber,
+                originalTitle: evOpen.title,
+                prevLockedOpenClosedAt: openEntry.prevLockedOpenClosedAt,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: openEntry.token.companions?.length
+                  ? [{ suffix: extractCompanionSuffix(openEntry.token.raw), startAbs: evOpen.startAbs, endAbs: evOpen.endAbs, isOpenEnd: false, closedEarlierOpen: false, ownerOpenToken: openEntry.token, ownerCloseToken: null }]
+                  : [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              });
+            } else if (!openEntry.isTarget && evOpen) {
+              prevLockedOpenClosedAt = { abs: sAbs, openLineNumber: openEntry.hl?.lineNumber ?? null, openToken: openEntry.token };
+            }
+            openEntry = null;
+          }
+          notifyNextMainToken(hl, token, sAbs, true);
+          lastTargetSlot = null;
+          pendingBareInt = {
+            hl,
+            token,
+            placeholderKind: "open",
+            slotKind: "placeholder-open",
+            startAbs: sAbs,
+            inheritsPriorEnd: false,
+            prevClosedEndAbs: prevLockedOpenClosedAt ? null : lastMainEndAbs,
+            prevLockedOpenClosedAt,
+            priorityHints: pHints,
+            hintEntries: hEntries,
+            transformEntries: tEntries,
+          };
+          continue;
+        }
+
+        if (pKind === "end") {
+          notifyNextMainToken(hl, token, null, false);
+          if (!openEntry && !pendingIntEntry && !pendingBareInt) {
+            const startAbs = hint.startAbs;
+            const inheritsPriorEnd = startAbs < dayBaseAbs;
+            const prevClosedEndAbs = lastMainEndAbs === startAbs ? startAbs : null;
+            const eAbs = lineBaseAbs + token.actualEndMin;
+            if (eAbs > startAbs) {
+              const slot = {
+                id: `placeholder-end@${hl.hour}:${token.raw}:${startAbs}-${eAbs}`,
+                kind: "placeholder-end",
+                startAbs,
+                endAbs: eAbs,
+                inheritsPriorEnd,
+                prevClosedEndAbs,
+                priorityHints: pHints,
+                hintEntries: hEntries,
+                transformEntries: tEntries,
+                ownedTokens: [{ hl, token }],
+                originalRaw: token.raw,
+                openLineNumber: hl.lineNumber,
+                originalTitle: null,
+                prevLockedOpenClosedAt: null,
+                nextLockedHasExplicitStartAtEnd: false,
+                nextLockedInherited: null,
+                nextMainRecorded: false,
+                companionsToExtract: [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              };
+              slots.push(slot);
+              lastTargetSlot = slot;
+              lastMainEndAbs = eAbs;
+            }
+          }
+          continue;
+        }
+
+        // Bare int or int{...}
+        notifyNextMainToken(hl, token, null, false);
+        if (!openEntry && !pendingIntEntry && !pendingBareInt) {
+          const startAbs = hint.startAbs;
+          const inheritsPriorEnd = startAbs < dayBaseAbs;
+          const prevClosedEndAbs = lastMainEndAbs === startAbs ? startAbs : null;
+          pendingBareInt = {
+            hl,
+            token,
+            placeholderKind: "bare-int",
+            slotKind: "bare-int",
+            startAbs,
+            inheritsPriorEnd,
+            prevClosedEndAbs,
+            prevLockedOpenClosedAt: null,
+            priorityHints: pHints,
+            hintEntries: hEntries,
+            transformEntries: tEntries,
+          };
+        }
+        continue;
+      }
+
+      // 2) Bare range / bare start paired downward
+      if (token.kind === "warning") {
+        const downPair = parsed.downPairs.byBareToken.get(token);
+        if (!downPair) continue;
+        const mRange = /^([0-5]\d)\.([0-5]\d)$/.exec(token.raw);
+        const mStart = !mRange ? /^([0-5]\d)$/.exec(token.raw) : null;
+        if (mRange) {
+          const sAbs = lineBaseAbs + Number(mRange[1]);
+          const eAbs = lineBaseAbs + Number(mRange[2]);
+          if (pendingBareInt) {
+            if (sAbs > pendingBareInt.startAbs) {
+              const sk = pendingBareInt.slotKind || "bare-int";
+              const slot = {
+                id: `${sk}@${pendingBareInt.hl.hour}:${pendingBareInt.token.raw}:${pendingBareInt.startAbs}-${sAbs}`,
+                kind: sk,
+                startAbs: pendingBareInt.startAbs,
+                endAbs: sAbs,
+                inheritsPriorEnd: pendingBareInt.inheritsPriorEnd,
+                prevClosedEndAbs: pendingBareInt.prevClosedEndAbs,
+                priorityHints: pendingBareInt.priorityHints,
+                hintEntries: pendingBareInt.hintEntries,
+                transformEntries: pendingBareInt.transformEntries || [],
+                ownedTokens: [{ hl: pendingBareInt.hl, token: pendingBareInt.token }],
+                originalRaw: pendingBareInt.token.raw,
+                openLineNumber: pendingBareInt.hl.lineNumber,
+                originalTitle: null,
+                prevLockedOpenClosedAt: pendingBareInt.prevLockedOpenClosedAt || null,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              };
+              slots.push(slot);
+            }
+            pendingBareInt = null;
+          }
+          if (pendingIntEntry) {
+            const evInt = findSourceEvent((e) => e.isInterpolated && e.lineNumber === pendingIntEntry.hl.lineNumber && e.endAbs === sAbs);
+            if (evInt && pendingIntEntry.isTarget && !hasAnyBindingOnToken(pendingIntEntry.token, parsed, evInt) && evInt.durationMin > 0) {
+              const slot = {
+                id: `int-wl@${pendingIntEntry.hl.hour}:${pendingIntEntry.token.raw}:${evInt.startAbs}-${evInt.endAbs}`,
+                kind: "whitelist-int",
+                startAbs: evInt.startAbs,
+                endAbs: evInt.endAbs,
+                inheritsPriorEnd: evInt.startAbs < dayBaseAbs,
+                prevClosedEndAbs: evInt.startAbs,
+                priorityHints: [],
+                hintEntries: [],
+                ownedTokens: [{ hl: pendingIntEntry.hl, token: pendingIntEntry.token }],
+                originalRaw: pendingIntEntry.token.raw,
+                openLineNumber: pendingIntEntry.hl.lineNumber,
+                originalTitle: evInt.title,
+                prevLockedOpenClosedAt: null,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: pendingIntEntry.token.companions?.length
+                  ? [{ suffix: extractCompanionSuffix(pendingIntEntry.token.raw), startAbs: evInt.startAbs, endAbs: evInt.endAbs, isOpenEnd: false, closedEarlierOpen: false, ownerOpenToken: pendingIntEntry.token, ownerCloseToken: null }]
+                  : [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              };
+              slots.push(slot);
+            }
+            pendingIntEntry = null;
+          }
+          if (openEntry) {
+            const evOpen = findSourceEvent((e) => e.startAbs === openEntry.startAbs && e.endAbs === sAbs);
+            if (openEntry.isTarget && evOpen && !hasAnyBindingOnToken(openEntry.token, parsed, evOpen) && evOpen.durationMin > 0) {
+              const slot = {
+                id: `wl-open@${openEntry.hl.hour}:${openEntry.token.raw}:${evOpen.startAbs}-${evOpen.endAbs}`,
+                kind: "whitelist-open",
+                startAbs: evOpen.startAbs,
+                endAbs: evOpen.endAbs,
+                inheritsPriorEnd: false,
+                prevClosedEndAbs: openEntry.prevClosedEndAbs ?? null,
+                priorityHints: [],
+                hintEntries: [],
+                ownedTokens: [{ hl: openEntry.hl, token: openEntry.token }],
+                originalRaw: openEntry.token.raw,
+                openLineNumber: openEntry.hl.lineNumber,
+                originalTitle: evOpen.title,
+                prevLockedOpenClosedAt: openEntry.prevLockedOpenClosedAt,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: openEntry.token.companions?.length
+                  ? [{ suffix: extractCompanionSuffix(openEntry.token.raw), startAbs: evOpen.startAbs, endAbs: evOpen.endAbs, isOpenEnd: false, closedEarlierOpen: false, ownerOpenToken: openEntry.token, ownerCloseToken: null }]
+                  : [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              };
+              slots.push(slot);
+            }
+            openEntry = null;
+          }
+          notifyNextMainToken(hl, token, sAbs, true);
+          findSourceEvent((e) => e.lineNumber === hl.lineNumber && e.startAbs === sAbs && e.endAbs === eAbs);
+          lastMainEndAbs = eAbs;
+        } else if (mStart) {
+          const sAbs = lineBaseAbs + Number(mStart[1]);
+          if (pendingBareInt) {
+            if (sAbs > pendingBareInt.startAbs) {
+              const sk = pendingBareInt.slotKind || "bare-int";
+              slots.push({
+                id: `${sk}@${pendingBareInt.hl.hour}:${pendingBareInt.token.raw}:${pendingBareInt.startAbs}-${sAbs}`,
+                kind: sk,
+                startAbs: pendingBareInt.startAbs,
+                endAbs: sAbs,
+                inheritsPriorEnd: pendingBareInt.inheritsPriorEnd,
+                prevClosedEndAbs: pendingBareInt.prevClosedEndAbs,
+                priorityHints: pendingBareInt.priorityHints,
+                hintEntries: pendingBareInt.hintEntries,
+                transformEntries: pendingBareInt.transformEntries || [],
+                ownedTokens: [{ hl: pendingBareInt.hl, token: pendingBareInt.token }],
+                originalRaw: pendingBareInt.token.raw,
+                openLineNumber: pendingBareInt.hl.lineNumber,
+                originalTitle: null,
+                prevLockedOpenClosedAt: pendingBareInt.prevLockedOpenClosedAt || null,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              });
+            }
+            pendingBareInt = null;
+          }
+          if (pendingIntEntry) {
+            const evInt = findSourceEvent((e) => e.isInterpolated && e.lineNumber === pendingIntEntry.hl.lineNumber && e.endAbs === sAbs);
+            if (evInt && pendingIntEntry.isTarget && !hasAnyBindingOnToken(pendingIntEntry.token, parsed, evInt) && evInt.durationMin > 0) {
+              slots.push({
+                id: `int-wl@${pendingIntEntry.hl.hour}:${pendingIntEntry.token.raw}:${evInt.startAbs}-${evInt.endAbs}`,
+                kind: "whitelist-int",
+                startAbs: evInt.startAbs,
+                endAbs: evInt.endAbs,
+                inheritsPriorEnd: evInt.startAbs < dayBaseAbs,
+                prevClosedEndAbs: evInt.startAbs,
+                priorityHints: [],
+                hintEntries: [],
+                ownedTokens: [{ hl: pendingIntEntry.hl, token: pendingIntEntry.token }],
+                originalRaw: pendingIntEntry.token.raw,
+                openLineNumber: pendingIntEntry.hl.lineNumber,
+                originalTitle: evInt.title,
+                prevLockedOpenClosedAt: null,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: pendingIntEntry.token.companions?.length
+                  ? [{ suffix: extractCompanionSuffix(pendingIntEntry.token.raw), startAbs: evInt.startAbs, endAbs: evInt.endAbs, isOpenEnd: false, closedEarlierOpen: false, ownerOpenToken: pendingIntEntry.token, ownerCloseToken: null }]
+                  : [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              });
+            }
+            pendingIntEntry = null;
+          }
+          let prevLockedOpenClosedAt = null;
+          if (openEntry) {
+            const evOpen = findSourceEvent((e) => e.startAbs === openEntry.startAbs && e.endAbs === sAbs);
+            if (openEntry.isTarget && evOpen && !hasAnyBindingOnToken(openEntry.token, parsed, evOpen) && evOpen.durationMin > 0) {
+              slots.push({
+                id: `wl-open@${openEntry.hl.hour}:${openEntry.token.raw}:${evOpen.startAbs}-${evOpen.endAbs}`,
+                kind: "whitelist-open",
+                startAbs: evOpen.startAbs,
+                endAbs: evOpen.endAbs,
+                inheritsPriorEnd: false,
+                prevClosedEndAbs: openEntry.prevClosedEndAbs ?? null,
+                priorityHints: [],
+                hintEntries: [],
+                ownedTokens: [{ hl: openEntry.hl, token: openEntry.token }],
+                originalRaw: openEntry.token.raw,
+                openLineNumber: openEntry.hl.lineNumber,
+                originalTitle: evOpen.title,
+                prevLockedOpenClosedAt: openEntry.prevLockedOpenClosedAt,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: openEntry.token.companions?.length
+                  ? [{ suffix: extractCompanionSuffix(openEntry.token.raw), startAbs: evOpen.startAbs, endAbs: evOpen.endAbs, isOpenEnd: false, closedEarlierOpen: false, ownerOpenToken: openEntry.token, ownerCloseToken: null }]
+                  : [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              });
+            } else if (!openEntry.isTarget && evOpen) {
+              prevLockedOpenClosedAt = { abs: sAbs, openLineNumber: openEntry.hl?.lineNumber ?? null, openToken: openEntry.token };
+            }
+            openEntry = null;
+          }
+          notifyNextMainToken(hl, token, sAbs, true);
+          openEntry = {
+            fromPrevDay: false,
+            isBareStart: true,
+            bareClosedByNamedEvent: downPair.planToken?.kind === "event",
+            startAbs: sAbs,
+            title: downPair.title || "",
+            linkMarker: null,
+            isTarget: false,
+            hl,
+            token,
+            prevLockedOpenClosedAt,
+            prevClosedEndAbs: prevLockedOpenClosedAt ? null : lastMainEndAbs,
+          };
+        }
+        continue;
+      }
+
+      // 3) Interpolated named event `intTitle` or omitted-start minute group `{A10m/B5m}`
+      if (token.kind === "interpolated") {
+        pendingBareInt = null;
+        notifyNextMainToken(hl, token, null, false);
+        if (pendingIntEntry || openEntry || lastMainEndAbs == null) {
+          pendingIntEntry = null;
+          continue;
+        }
+        const resolvedTitle = getResolvedTitle(token);
+        if (token.implicitBrace) {
+          openEntry = {
+            fromPrevDay: lastMainEndAbs < dayBaseAbs,
+            startAbs: lastMainEndAbs,
+            title: resolvedTitle,
+            linkMarker: token.linkMarker || null,
+            isTarget: false,
+            hl,
+            token,
+            prevLockedOpenClosedAt: null,
+            prevClosedEndAbs: lastMainEndAbs,
+          };
+          continue;
+        }
+        const isTarget =
+          !token.minuteParts &&
+          matchesWhitelist(resolvedTitle, whitelistSet) &&
+          !hasAnyBindingOnToken(token, parsed, null);
+        pendingIntEntry = { hl, token, startAbs: lastMainEndAbs, isTarget, title: resolvedTitle };
+        continue;
+      }
+
+      // 4) Close-only `.mm`
+      if (token.kind === "close-only") {
+        const endAbs = lineBaseAbs + token.endMin;
+        if (!openEntry && pendingBareInt?.placeholderKind === "open") {
+          if (endAbs > pendingBareInt.startAbs) {
+            const slot = {
+              id: `placeholder-open-close@${pendingBareInt.hl.hour}:${pendingBareInt.token.raw}:${pendingBareInt.startAbs}-${endAbs}`,
+              kind: "placeholder-open-close",
+              startAbs: pendingBareInt.startAbs,
+              endAbs,
+              inheritsPriorEnd: false,
+              prevClosedEndAbs: pendingBareInt.prevClosedEndAbs,
+              priorityHints: pendingBareInt.priorityHints,
+              hintEntries: pendingBareInt.hintEntries,
+              transformEntries: pendingBareInt.transformEntries || [],
+              ownedTokens: [
+                { hl: pendingBareInt.hl, token: pendingBareInt.token },
+                { hl, token },
+              ],
+              originalRaw: pendingBareInt.token.raw + " -> " + token.raw,
+              openLineNumber: pendingBareInt.hl.lineNumber,
+              originalTitle: null,
+              prevLockedOpenClosedAt: pendingBareInt.prevLockedOpenClosedAt || null,
+              nextLockedHasExplicitStartAtEnd: false,
+              nextLockedInherited: null,
+              nextMainRecorded: false,
+              companionsToExtract: [],
+              isTrailing: false,
+              keepTrailingOpen: false,
+            };
+            slots.push(slot);
+            lastTargetSlot = slot;
+            lastMainEndAbs = endAbs;
+          }
+          pendingBareInt = null;
+          continue;
+        }
+        pendingBareInt = null;
+        if (openEntry) {
+          const evOpen = findSourceEvent((e) => e.startAbs === openEntry.startAbs && e.endAbs === endAbs && e.closeLineNumber === hl.lineNumber);
+          if (evOpen) {
+            if (openEntry.isTarget && !hasAnyBindingOnToken(openEntry.token, parsed, evOpen) && !hasAnyBindingOnToken(token, parsed, null) && evOpen.durationMin > 0) {
+              const slot = {
+                id: `wl-open-close@${openEntry.hl.hour}:${openEntry.token.raw}:${evOpen.startAbs}-${evOpen.endAbs}`,
+                kind: "whitelist-open-close",
+                startAbs: evOpen.startAbs,
+                endAbs: evOpen.endAbs,
+                inheritsPriorEnd: false,
+                prevClosedEndAbs: openEntry.prevClosedEndAbs ?? null,
+                priorityHints: [],
+                hintEntries: [],
+                ownedTokens: [
+                  { hl: openEntry.hl, token: openEntry.token },
+                  { hl, token },
+                ],
+                originalRaw: openEntry.token.raw + " -> " + token.raw,
+                openLineNumber: openEntry.hl.lineNumber,
+                originalTitle: evOpen.title,
+                prevLockedOpenClosedAt: openEntry.prevLockedOpenClosedAt,
+                nextLockedHasExplicitStartAtEnd: false,
+                nextLockedInherited: null,
+                nextMainRecorded: false,
+                companionsToExtract: openEntry.token.companions?.length
+                  ? [{ suffix: extractCompanionSuffix(openEntry.token.raw), startAbs: evOpen.startAbs, endAbs: evOpen.endAbs, isOpenEnd: false, closedEarlierOpen: false, ownerOpenToken: openEntry.token, ownerCloseToken: token }]
+                  : [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              };
+              slots.push(slot);
+              lastTargetSlot = slot;
+            }
+            openEntry = null;
+            lastMainEndAbs = endAbs;
+          }
+        } else if (parsed.downPairs.byBareToken.has(token)) {
+          notifyNextMainToken(hl, token, null, false);
+          const evBareClose = findSourceEvent((e) => e.lineNumber === hl.lineNumber && e.endAbs === endAbs);
+          if (evBareClose) {
+            lastMainEndAbs = endAbs;
+          }
+        }
+        continue;
+      }
+
+      // 5) Event token (`mm.mmTitle`, `mmTitle`, `.mmTitle`)
+      if (token.kind === "event") {
+        // 5a) Explicit range `mm.mmTitle`
+        if (token.actualStartMin != null && token.actualEndMin != null) {
+          const sAbs = lineBaseAbs + token.actualStartMin;
+          const eAbs = lineBaseAbs + token.actualEndMin;
+          const evSelf = findSourceEvent((e) => e.lineNumber === hl.lineNumber && e.startAbs === sAbs && e.endAbs === eAbs);
+          if (!evSelf) continue; // invalid/skipped by parser
+
+          if (pendingBareInt) {
+            if (sAbs > pendingBareInt.startAbs) {
+              const sk = pendingBareInt.slotKind || "bare-int";
+              slots.push({
+                id: `${sk}@${pendingBareInt.hl.hour}:${pendingBareInt.token.raw}:${pendingBareInt.startAbs}-${sAbs}`,
+                kind: sk,
+                startAbs: pendingBareInt.startAbs,
+                endAbs: sAbs,
+                inheritsPriorEnd: pendingBareInt.inheritsPriorEnd,
+                prevClosedEndAbs: pendingBareInt.prevClosedEndAbs,
+                priorityHints: pendingBareInt.priorityHints,
+                hintEntries: pendingBareInt.hintEntries,
+                transformEntries: pendingBareInt.transformEntries || [],
+                ownedTokens: [{ hl: pendingBareInt.hl, token: pendingBareInt.token }],
+                originalRaw: pendingBareInt.token.raw,
+                openLineNumber: pendingBareInt.hl.lineNumber,
+                originalTitle: null,
+                prevLockedOpenClosedAt: pendingBareInt.prevLockedOpenClosedAt || null,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              });
+            }
+            pendingBareInt = null;
+          }
+          if (pendingIntEntry) {
+            const evInt = findSourceEvent((e) => e.isInterpolated && e.lineNumber === pendingIntEntry.hl.lineNumber && e.endAbs === sAbs);
+            if (evInt && pendingIntEntry.isTarget && !hasAnyBindingOnToken(pendingIntEntry.token, parsed, evInt) && evInt.durationMin > 0) {
+              slots.push({
+                id: `int-wl@${pendingIntEntry.hl.hour}:${pendingIntEntry.token.raw}:${evInt.startAbs}-${evInt.endAbs}`,
+                kind: "whitelist-int",
+                startAbs: evInt.startAbs,
+                endAbs: evInt.endAbs,
+                inheritsPriorEnd: evInt.startAbs < dayBaseAbs,
+                prevClosedEndAbs: evInt.startAbs,
+                priorityHints: [],
+                hintEntries: [],
+                ownedTokens: [{ hl: pendingIntEntry.hl, token: pendingIntEntry.token }],
+                originalRaw: pendingIntEntry.token.raw,
+                openLineNumber: pendingIntEntry.hl.lineNumber,
+                originalTitle: evInt.title,
+                prevLockedOpenClosedAt: null,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: pendingIntEntry.token.companions?.length
+                  ? [{ suffix: extractCompanionSuffix(pendingIntEntry.token.raw), startAbs: evInt.startAbs, endAbs: evInt.endAbs, isOpenEnd: false, closedEarlierOpen: false, ownerOpenToken: pendingIntEntry.token, ownerCloseToken: null }]
+                  : [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              });
+            }
+            pendingIntEntry = null;
+          }
+
+          let prevLockedOpenClosedAt = null;
+          if (openEntry) {
+            const evOpen = findSourceEvent((e) => e.startAbs === openEntry.startAbs && e.endAbs === sAbs);
+            if (openEntry.isTarget && evOpen && !hasAnyBindingOnToken(openEntry.token, parsed, evOpen) && evOpen.durationMin > 0) {
+              slots.push({
+                id: `wl-open@${openEntry.hl.hour}:${openEntry.token.raw}:${evOpen.startAbs}-${evOpen.endAbs}`,
+                kind: "whitelist-open",
+                startAbs: evOpen.startAbs,
+                endAbs: evOpen.endAbs,
+                inheritsPriorEnd: false,
+                prevClosedEndAbs: openEntry.prevClosedEndAbs ?? null,
+                priorityHints: [],
+                hintEntries: [],
+                ownedTokens: [{ hl: openEntry.hl, token: openEntry.token }],
+                originalRaw: openEntry.token.raw,
+                openLineNumber: openEntry.hl.lineNumber,
+                originalTitle: evOpen.title,
+                prevLockedOpenClosedAt: openEntry.prevLockedOpenClosedAt,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: openEntry.token.companions?.length
+                  ? [{ suffix: extractCompanionSuffix(openEntry.token.raw), startAbs: evOpen.startAbs, endAbs: evOpen.endAbs, isOpenEnd: false, closedEarlierOpen: false, ownerOpenToken: openEntry.token, ownerCloseToken: null }]
+                  : [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              });
+            } else if (!openEntry.isTarget && evOpen) {
+              prevLockedOpenClosedAt = { abs: sAbs, openLineNumber: openEntry.hl?.lineNumber ?? null, openToken: openEntry.token };
+            }
+            openEntry = null;
+          }
+
+          notifyNextMainToken(hl, token, sAbs, true);
+
+          const isTarget =
+            !token.minuteParts &&
+            evSelf.durationMin > 0 &&
+            matchesWhitelist(evSelf.title, whitelistSet) &&
+            !hasAnyBindingOnToken(token, parsed, evSelf);
+
+          if (isTarget) {
+            const slot = {
+              id: `wl-range@${hl.hour}:${token.raw}:${evSelf.startAbs}-${evSelf.endAbs}`,
+              kind: "whitelist-range",
+              startAbs: evSelf.startAbs,
+              endAbs: evSelf.endAbs,
+              inheritsPriorEnd: false,
+              prevClosedEndAbs: prevLockedOpenClosedAt ? null : lastMainEndAbs,
+              priorityHints: [],
+              hintEntries: [],
+              ownedTokens: [{ hl, token }],
+              originalRaw: token.raw,
+              openLineNumber: hl.lineNumber,
+              originalTitle: evSelf.title,
+              prevLockedOpenClosedAt,
+              nextLockedHasExplicitStartAtEnd: false,
+              nextLockedInherited: null,
+              nextMainRecorded: false,
+              companionsToExtract: token.companions?.length
+                ? [{ suffix: extractCompanionSuffix(token.raw), startAbs: evSelf.startAbs, endAbs: evSelf.endAbs, isOpenEnd: false, closedEarlierOpen: false, ownerOpenToken: token, ownerCloseToken: null }]
+                : [],
+              isTrailing: false,
+              keepTrailingOpen: false,
+            };
+            slots.push(slot);
+            lastTargetSlot = slot;
+          } else {
+            lastTargetSlot = null;
+          }
+
+          lastMainEndAbs = eAbs;
+          continue;
+        }
+
+        // 5b) Open start `mmTitle`
+        if (token.actualStartMin != null && token.actualEndMin == null) {
+          const sAbs = lineBaseAbs + token.actualStartMin;
+          // Verify token wasn't rejected by parser overlap warning
+          const rejected = parsed.warnings.some(
+            (w) => w.lineNumber === hl.lineNumber && w.raw === token.raw && w.reason.includes("已跳过")
+          );
+          if (rejected) continue;
+
+          if (pendingBareInt) {
+            if (sAbs > pendingBareInt.startAbs) {
+              const sk = pendingBareInt.slotKind || "bare-int";
+              slots.push({
+                id: `${sk}@${pendingBareInt.hl.hour}:${pendingBareInt.token.raw}:${pendingBareInt.startAbs}-${sAbs}`,
+                kind: sk,
+                startAbs: pendingBareInt.startAbs,
+                endAbs: sAbs,
+                inheritsPriorEnd: pendingBareInt.inheritsPriorEnd,
+                prevClosedEndAbs: pendingBareInt.prevClosedEndAbs,
+                priorityHints: pendingBareInt.priorityHints,
+                hintEntries: pendingBareInt.hintEntries,
+                transformEntries: pendingBareInt.transformEntries || [],
+                ownedTokens: [{ hl: pendingBareInt.hl, token: pendingBareInt.token }],
+                originalRaw: pendingBareInt.token.raw,
+                openLineNumber: pendingBareInt.hl.lineNumber,
+                originalTitle: null,
+                prevLockedOpenClosedAt: pendingBareInt.prevLockedOpenClosedAt || null,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              });
+            }
+            pendingBareInt = null;
+          }
+          if (pendingIntEntry) {
+            const evInt = findSourceEvent((e) => e.isInterpolated && e.lineNumber === pendingIntEntry.hl.lineNumber && e.endAbs === sAbs);
+            if (evInt && pendingIntEntry.isTarget && !hasAnyBindingOnToken(pendingIntEntry.token, parsed, evInt) && evInt.durationMin > 0) {
+              slots.push({
+                id: `int-wl@${pendingIntEntry.hl.hour}:${pendingIntEntry.token.raw}:${evInt.startAbs}-${evInt.endAbs}`,
+                kind: "whitelist-int",
+                startAbs: evInt.startAbs,
+                endAbs: evInt.endAbs,
+                inheritsPriorEnd: evInt.startAbs < dayBaseAbs,
+                prevClosedEndAbs: evInt.startAbs,
+                priorityHints: [],
+                hintEntries: [],
+                ownedTokens: [{ hl: pendingIntEntry.hl, token: pendingIntEntry.token }],
+                originalRaw: pendingIntEntry.token.raw,
+                openLineNumber: pendingIntEntry.hl.lineNumber,
+                originalTitle: evInt.title,
+                prevLockedOpenClosedAt: null,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: pendingIntEntry.token.companions?.length
+                  ? [{ suffix: extractCompanionSuffix(pendingIntEntry.token.raw), startAbs: evInt.startAbs, endAbs: evInt.endAbs, isOpenEnd: false, closedEarlierOpen: false, ownerOpenToken: pendingIntEntry.token, ownerCloseToken: null }]
+                  : [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              });
+            }
+            pendingIntEntry = null;
+          }
+
+          let prevLockedOpenClosedAt = null;
+          if (openEntry) {
+            const evOpen = findSourceEvent((e) => e.startAbs === openEntry.startAbs && e.endAbs === sAbs);
+            if (openEntry.isTarget && evOpen && !hasAnyBindingOnToken(openEntry.token, parsed, evOpen) && evOpen.durationMin > 0) {
+              slots.push({
+                id: `wl-open@${openEntry.hl.hour}:${openEntry.token.raw}:${evOpen.startAbs}-${evOpen.endAbs}`,
+                kind: "whitelist-open",
+                startAbs: evOpen.startAbs,
+                endAbs: evOpen.endAbs,
+                inheritsPriorEnd: false,
+                prevClosedEndAbs: openEntry.prevClosedEndAbs ?? null,
+                priorityHints: [],
+                hintEntries: [],
+                ownedTokens: [{ hl: openEntry.hl, token: openEntry.token }],
+                originalRaw: openEntry.token.raw,
+                openLineNumber: openEntry.hl.lineNumber,
+                originalTitle: evOpen.title,
+                prevLockedOpenClosedAt: openEntry.prevLockedOpenClosedAt,
+                nextLockedToken: { hl, token },
+                nextLockedHasExplicitStartAtEnd: true,
+                nextLockedInherited: null,
+                nextMainRecorded: true,
+                companionsToExtract: openEntry.token.companions?.length
+                  ? [{ suffix: extractCompanionSuffix(openEntry.token.raw), startAbs: evOpen.startAbs, endAbs: evOpen.endAbs, isOpenEnd: false, closedEarlierOpen: false, ownerOpenToken: openEntry.token, ownerCloseToken: null }]
+                  : [],
+                isTrailing: false,
+                keepTrailingOpen: false,
+              });
+            } else if (!openEntry.isTarget && evOpen) {
+              prevLockedOpenClosedAt = { abs: sAbs, openLineNumber: openEntry.hl?.lineNumber ?? null, openToken: openEntry.token };
+            }
+            openEntry = null;
+          }
+
+          notifyNextMainToken(hl, token, sAbs, true);
+          lastTargetSlot = null;
+
+          const resolvedTitle = getResolvedTitle(token);
+          const isTarget =
+            !token.minuteParts &&
+            matchesWhitelist(resolvedTitle, whitelistSet) &&
+            !hasAnyBindingOnToken(token, parsed, null);
+
+          openEntry = {
+            fromPrevDay: false,
+            startAbs: sAbs,
+            title: resolvedTitle,
+            linkMarker: token.linkMarker || null,
+            isTarget,
+            hl,
+            token,
+            prevLockedOpenClosedAt,
+            prevClosedEndAbs: prevLockedOpenClosedAt ? null : lastMainEndAbs,
+          };
+          continue;
+        }
+
+        // 5c) Single-point end `.mmTitle`
+        if (token.actualStartMin == null && token.actualEndMin != null) {
+          pendingBareInt = null;
+          const endAbs = lineBaseAbs + token.actualEndMin;
+          const resolvedTitle = getResolvedTitle(token);
+          const markerCompatible =
+            !openEntry?.linkMarker || !token.linkMarker || openEntry.linkMarker === token.linkMarker;
+          const bothSleep = Boolean(openEntry && isSleepTitleLocal(openEntry.title) && isSleepTitleLocal(resolvedTitle));
+          const closesNamedPending = Boolean(
+            openEntry && (openEntry.isBareStart || bothSleep || (markerCompatible && openEntry.title === resolvedTitle))
+          );
+
+          if (closesNamedPending) {
+            const evClosed = findSourceEvent((e) => e.startAbs === openEntry.startAbs && e.endAbs === endAbs && e.closeLineNumber === hl.lineNumber);
+            if (evClosed) {
+              const isRegularNamedTarget = Boolean(
+                openEntry.isTarget &&
+                !hasAnyBindingOnToken(openEntry.token, parsed, evClosed) &&
+                !hasAnyBindingOnToken(token, parsed, null)
+              );
+              const isUnplannedBareNamedTarget = Boolean(
+                openEntry.isBareStart &&
+                openEntry.bareClosedByNamedEvent &&
+                !token.minuteParts &&
+                matchesWhitelist(evClosed.title, whitelistSet) &&
+                !hasAnyBindingOnToken(token, parsed, evClosed)
+              );
+              if (
+                !openEntry.fromPrevDay &&
+                (isRegularNamedTarget || isUnplannedBareNamedTarget) &&
+                evClosed.durationMin > 0
+              ) {
+                const comps = [];
+                if (openEntry.token?.companions?.length) {
+                  comps.push({
+                    suffix: extractCompanionSuffix(openEntry.token.raw),
+                    startAbs: evClosed.startAbs,
+                    endAbs: evClosed.endAbs,
+                    isOpenEnd: false,
+                    closedEarlierOpen: false,
+                    ownerOpenToken: openEntry.token,
+                    ownerCloseToken: token,
+                  });
+                }
+                if (token.companions?.length) {
+                  const compCloseEv = parsed.sourceEvents.find(
+                    (e) => e.isCompanion && e.closeLineNumber === hl.lineNumber && e.endAbs === endAbs
+                  );
+                  comps.push({
+                    suffix: extractCompanionSuffix(token.raw),
+                    startAbs: evClosed.startAbs,
+                    endAbs: evClosed.endAbs,
+                    isOpenEnd: false,
+                    closedEarlierOpen: Boolean(compCloseEv && compCloseEv.startAbs !== evClosed.startAbs),
+                    ownerOpenToken: openEntry.token,
+                    ownerCloseToken: token,
+                  });
+                }
+                const slot = {
+                  id: `wl-named-close@${openEntry.hl.hour}:${openEntry.token.raw}:${evClosed.startAbs}-${evClosed.endAbs}`,
+                  kind: "whitelist-open-close",
+                  startAbs: evClosed.startAbs,
+                  endAbs: evClosed.endAbs,
+                  inheritsPriorEnd: false,
+                  prevClosedEndAbs: openEntry.prevClosedEndAbs ?? null,
+                  priorityHints: [],
+                  hintEntries: [],
+                  ownedTokens: [
+                    { hl: openEntry.hl, token: openEntry.token },
+                    { hl, token },
+                  ],
+                  originalRaw: openEntry.token.raw + " -> " + token.raw,
+                  openLineNumber: openEntry.hl.lineNumber,
+                  originalTitle: evClosed.title,
+                  prevLockedOpenClosedAt: openEntry.prevLockedOpenClosedAt,
+                  nextLockedHasExplicitStartAtEnd: false,
+                  nextLockedInherited: null,
+                  nextMainRecorded: false,
+                  companionsToExtract: comps,
+                  isTrailing: false,
+                  keepTrailingOpen: false,
+                };
+                slots.push(slot);
+                lastTargetSlot = slot;
+              } else {
+                lastTargetSlot = null;
+              }
+              openEntry = null;
+              lastMainEndAbs = endAbs;
+            }
+            continue;
+          }
+
+          // Inherited end `.mmTitle`
+          const evPoint = findSourceEvent((e) => e.lineNumber === hl.lineNumber && e.endAbs === endAbs && e.title === resolvedTitle);
+          if (!evPoint) continue;
+
+          notifyNextMainToken(hl, token, null, false);
+          openEntry = null;
+          pendingIntEntry = null;
+
+          const isTarget =
+            !token.minuteParts &&
+            evPoint.hasReliableStart &&
+            evPoint.durationMin > 0 &&
+            matchesWhitelist(evPoint.title, whitelistSet) &&
+            !hasAnyBindingOnToken(token, parsed, evPoint);
+
+          if (isTarget) {
+            const comps = [];
+            if (token.companions?.length) {
+              const compCloseEv = parsed.sourceEvents.find(
+                (e) => e.isCompanion && e.closeLineNumber === hl.lineNumber && e.endAbs === endAbs
+              );
+              comps.push({
+                suffix: extractCompanionSuffix(token.raw),
+                startAbs: evPoint.startAbs,
+                endAbs: evPoint.endAbs,
+                isOpenEnd: false,
+                closedEarlierOpen: Boolean(compCloseEv && compCloseEv.startAbs !== evPoint.startAbs),
+                ownerOpenToken: token,
+                ownerCloseToken: token,
+              });
+            }
+            const slot = {
+              id: `wl-dot@${hl.hour}:${token.raw}:${evPoint.startAbs}-${evPoint.endAbs}`,
+              kind: "whitelist-dot",
+              startAbs: evPoint.startAbs,
+              endAbs: evPoint.endAbs,
+              inheritsPriorEnd: evPoint.startAbs < dayBaseAbs,
+              prevClosedEndAbs: evPoint.startAbs,
+              priorityHints: [],
+              hintEntries: [],
+              ownedTokens: [{ hl, token }],
+              originalRaw: token.raw,
+              openLineNumber: hl.lineNumber,
+              originalTitle: evPoint.title,
+              prevLockedOpenClosedAt: null,
+              nextLockedHasExplicitStartAtEnd: false,
+              nextLockedInherited: null,
+              nextMainRecorded: false,
+              companionsToExtract: comps,
+              isTrailing: false,
+              keepTrailingOpen: false,
+            };
+            slots.push(slot);
+            lastTargetSlot = slot;
+          } else {
+            lastTargetSlot = null;
+          }
+
+          lastMainEndAbs = endAbs;
+        }
+      }
+    }
+  }
+
+  // End-of-day trailing bare int / trailing open placeholder / trailing unclosed whitelist single-point (1c + Hardship #5)
+  if (pendingBareInt && latestLedgerActiveAbsMin != null) {
+    const endAbs = Math.min(latestLedgerActiveAbsMin, dayBaseAbs + 1439);
+    if (endAbs > pendingBareInt.startAbs) {
+      const tailKind = pendingBareInt.placeholderKind === "open" ? "placeholder-open-trailing" : "bare-int-trailing";
+      slots.push({
+        id: `${tailKind}@${pendingBareInt.hl.hour}:${pendingBareInt.token.raw}:${pendingBareInt.startAbs}`,
+        kind: tailKind,
+        startAbs: pendingBareInt.startAbs,
+        endAbs,
+        inheritsPriorEnd: pendingBareInt.inheritsPriorEnd,
+        prevClosedEndAbs: pendingBareInt.prevClosedEndAbs,
+        priorityHints: pendingBareInt.priorityHints,
+        hintEntries: pendingBareInt.hintEntries,
+        transformEntries: pendingBareInt.transformEntries || [],
+        ownedTokens: [{ hl: pendingBareInt.hl, token: pendingBareInt.token }],
+        originalRaw: pendingBareInt.token.raw,
+        openLineNumber: pendingBareInt.hl.lineNumber,
+        originalTitle: null,
+        prevLockedOpenClosedAt: pendingBareInt.prevLockedOpenClosedAt || null,
+        nextLockedHasExplicitStartAtEnd: false,
+        nextLockedInherited: null,
+        nextMainRecorded: true,
+        companionsToExtract: [],
+        isTrailing: true,
+        keepTrailingOpen: false,
+      });
+    }
+  } else if (
+    openEntry &&
+    !openEntry.fromPrevDay &&
+    openEntry.isTarget &&
+    parsed.carry?.open &&
+    !hasAnyBindingOnToken(openEntry.token, parsed, null) &&
+    parsed.carry.open.planStartMin == null &&
+    parsed.carry.open.planEndMin == null &&
+    parsed.carry.open.linkedPlanStartAbs == null &&
+    parsed.carry.open.linkedPlanEndAbs == null &&
+    !parsed.carry.open.linkMarker
+  ) {
+    const nextConsumesOpen = checkNextDayConsumesOpen(nextContent, nextDate, parsed.carry, date);
+    const maxEndAbs = nextConsumesOpen
+      ? dayBaseAbs + 1440
+      : latestLedgerActiveAbsMin != null
+        ? Math.min(latestLedgerActiveAbsMin, dayBaseAbs + 1439)
+        : openEntry.startAbs;
+    if (maxEndAbs > openEntry.startAbs) {
+      slots.push({
+        id: `wl-tail-open@${openEntry.hl.hour}:${openEntry.token.raw}:${openEntry.startAbs}`,
+        kind: "whitelist-trailing-open",
+        startAbs: openEntry.startAbs,
+        endAbs: maxEndAbs,
+        inheritsPriorEnd: false,
+        prevClosedEndAbs: openEntry.prevClosedEndAbs ?? null,
+        priorityHints: [],
+        hintEntries: [],
+        ownedTokens: [{ hl: openEntry.hl, token: openEntry.token }],
+        originalRaw: openEntry.token.raw,
+        openLineNumber: openEntry.hl.lineNumber,
+        originalTitle: openEntry.title,
+        prevLockedOpenClosedAt: openEntry.prevLockedOpenClosedAt,
+        nextLockedHasExplicitStartAtEnd: false,
+        nextLockedInherited: null,
+        nextMainRecorded: true,
+        companionsToExtract: openEntry.token.companions?.length
+          ? [{ suffix: extractCompanionSuffix(openEntry.token.raw), startAbs: openEntry.startAbs, endAbs: null, isOpenEnd: true, closedEarlierOpen: false, ownerOpenToken: openEntry.token, ownerCloseToken: null }]
+          : [],
+        isTrailing: true,
+        keepTrailingOpen: nextConsumesOpen,
+      });
+    }
+  }
+
+  // A malformed open may delimit the preceding slot and consume a close,
+  // but it must never become a reconciliation target.
+  const eligible = slots.filter((slot) => !slot.ownedTokens.some(({ token }) => parsed.skippedTokens.has(token)));
+  return { fm, section, hourLines, parsed, slots: eligible };
+}
+
+/**
+ * Resolves `int{A,B,C}` priority hints with variable expansion and 4-tier matching:
+ * - Index i (0..K-1, duplicates use last position) gets rank = i + 1 (bottom -> top)
+ * - Unmentioned activities get rank = K + 1 (strictly highest!)
+ * - Named match (1. exact full -> 2. main title) strictly outranks 3. device generic ("电脑"/"手机")
+ * - Emits explicit zero-hit warnings when a hint has 0s in raw dual-device ledgers for the slot.
+ */
+function buildPriorityEvaluator(slot, parsed, combinedPc, combinedMob, baseShiftAbsSec, slotStartAbsSec, slotEndAbsSec, dayBaseAbs) {
+  const rawEntries = slot.hintEntries?.length
+    ? slot.hintEntries.map((entry) => ({
+        raw: entry.varRefRaw ? entry.varRefRaw + (entry.varRefSep || "") + (entry.varRefSub || "") : entry.title,
+        resolved: parsed.resolvedTitles?.get(entry) || entry.title,
+      }))
+    : (slot.priorityHints || []).map((rawHint) => {
+        const ref = parseVarRefPrefix(rawHint);
+        const resolved =
+          ref && parsed.varMap?.has(ref.varRef)
+            ? parsed.varMap.get(ref.varRef) + (ref.varRefSep ? ref.varRefSep + ref.varRefSub : "")
+            : rawHint;
+        return { raw: rawHint, resolved };
+      });
+
+  if (!rawEntries.length) {
+    return { priorityRank: null, warnings: [] };
+  }
+
+  const hints = rawEntries.map((item, idx) => {
+    const norm = normalizeHierarchyTitle(item.resolved);
+    return {
+      index: idx,
+      raw: item.raw,
+      norm,
+      hasColon: norm.includes(":"),
+      isDeviceGeneric: norm === "电脑" ? "pc" : norm === "手机" ? "mobile" : null,
+    };
+  });
+  const K = hints.length;
+
+  const hintMatchesSeg = (hint, seg) => {
+    const segNorm = normalizeHierarchyTitle(seg.title);
+    const segMain = extractMainTitle(segNorm);
+    if (segNorm === hint.norm) return true;
+    if (!hint.hasColon && !hint.isDeviceGeneric && segMain === hint.norm) return true;
+    if (hint.isDeviceGeneric && (seg.device === hint.isDeviceGeneric || segMain === hint.norm)) return true;
+    return false;
+  };
+
+  // Explicit zero-hit check on raw (pre-dedupe) ledgers inside the slot window.
+  const warnings = [];
+  const checkedRaw = new Set();
+  const slotLabel = `${formatAbsLabel(slot.startAbs, dayBaseAbs)}–${formatAbsLabel(slot.endAbs, dayBaseAbs)}`;
+  const allRawSegs = [...combinedPc, ...combinedMob];
+  for (const hint of hints) {
+    const dedupeKey = `${hint.raw}\0${hint.norm}`;
+    if (checkedRaw.has(dedupeKey)) continue;
+    checkedRaw.add(dedupeKey);
+    let hitSec = 0;
+    for (const seg of allRawSegs) {
+      const sAbs = baseShiftAbsSec + seg.startSecOfDay;
+      const eAbs = baseShiftAbsSec + seg.endSecOfDay;
+      if (eAbs <= slotStartAbsSec || sAbs >= slotEndAbsSec) continue;
+      if (!hintMatchesSeg(hint, seg)) continue;
+      hitSec += Math.min(eAbs, slotEndAbsSec) - Math.max(sAbs, slotStartAbsSec);
+    }
+    if (hitSec <= 0) {
+      warnings.push({
+        hint: hint.raw,
+        slotLabel,
+        message: `优先级提示「${hint.raw}」在该时段双端底账中未命中任何记录，请核对名称（未命中项将按未提及顶层处理）`,
+      });
+    }
+  }
+
+  const priorityRank = (seg) => {
+    const segNorm = normalizeHierarchyTitle(seg.title);
+    const segMain = extractMainTitle(segNorm);
+    // Tier 1: exact normalized full name (last occurrence wins)
+    for (let i = K - 1; i >= 0; i--) {
+      if (hints[i].norm === segNorm) return i + 1;
+    }
+    // Tier 2: named main-title match (non-colon, non-device-generic; last occurrence wins)
+    for (let i = K - 1; i >= 0; i--) {
+      if (!hints[i].hasColon && !hints[i].isDeviceGeneric && hints[i].norm === segMain) return i + 1;
+    }
+    // Tier 3: device-level generic fallback ("电脑" / "手机")
+    for (let i = K - 1; i >= 0; i--) {
+      if (hints[i].isDeviceGeneric === seg.device || (hints[i].isDeviceGeneric && hints[i].norm === segMain)) {
+        return i + 1;
+      }
+    }
+    // Tier 4: unmentioned activity strictly outranks all listed hints (top of stack!)
+    return K + 1;
+  };
+
+  return { priorityRank, warnings };
+}
+
+function mergeForcedBlankIntervals(intervals) {
+  if (!intervals || !intervals.length) return [];
+  const sorted = [...intervals]
+    .filter((it) => it && it.endAbsSec > it.startAbsSec)
+    .sort((a, b) => a.startAbsSec - b.startAbsSec || a.endAbsSec - b.endAbsSec);
+  const merged = [];
+  for (const it of sorted) {
+    const prev = merged[merged.length - 1];
+    if (prev && it.startAbsSec <= prev.endAbsSec) {
+      if (it.endAbsSec > prev.endAbsSec) prev.endAbsSec = it.endAbsSec;
+    } else {
+      merged.push({ startAbsSec: it.startAbsSec, endAbsSec: it.endAbsSec });
+    }
+  }
+  return merged;
+}
+
+function hasForcedBlankInWindow(forcedBlanks, startSec, endSec) {
+  if (!forcedBlanks || !forcedBlanks.length || endSec <= startSec) return false;
+  for (const b of forcedBlanks) {
+    if (b.endAbsSec <= startSec) continue;
+    if (b.startAbsSec >= endSec) break;
+    return true;
+  }
+  return false;
+}
+
+function applySlotTransforms(dedupedAbsSegs, slot, parsed, slotStartAbsSec, slotEndAbsSec, dayBaseAbs, tokenTitleByCanonical) {
+  const transforms = Array.isArray(slot.transformEntries) ? slot.transformEntries : [];
+  const rawClipped = clipAbsSegments(dedupedAbsSegs, slotStartAbsSec, slotEndAbsSec, transforms.length > 0);
+  if (!rawClipped.length) {
+    return { hasRawData: false, activeSegs: [], forcedBlankIntervals: [], warnings: [], hasAnyTransform: false };
+  }
+  const totalActiveSec = rawClipped.reduce((sum, s) => sum + s.durationSec, 0);
+  if (totalActiveSec < 30) {
+    return { hasRawData: false, activeSegs: [], forcedBlankIntervals: [], warnings: [], hasAnyTransform: false };
+  }
+
+  if (!transforms.length) {
+    return { hasRawData: true, activeSegs: rawClipped, forcedBlankIntervals: [], warnings: [], hasAnyTransform: false };
+  }
+
+  const resolveEntry = (entry) => {
+    if (!entry) return "";
+    return parsed.resolvedTitles?.get(entry) || entry.title || "";
+  };
+
+  // Match operands in the same spelling used to render the ledger, including
+  // the device-dependent fallback for names that fail the round-trip check.
+  const operandNames = new Map();
+  const matchTargetForOp = (seg, op, target) => {
+    if (!target) return false;
+    const key = seg.device + "\0" + target;
+    if (!operandNames.has(key)) operandNames.set(key, sanitizeTimelineName(target, seg.device).canonicalTitle);
+    const normTarget = operandNames.get(key);
+    const segNorm = normalizeHierarchyTitle(seg.title);
+    const segMain = extractMainTitle(segNorm);
+    if (!normTarget || !segNorm) return false;
+    if (op === "refine") {
+      const targetParts = normTarget.split(":");
+      if (targetParts.length === 2) {
+        return segNorm === targetParts[0];
+      }
+      if (targetParts.length >= 3) {
+        const main = targetParts[0];
+        const parent = `${targetParts[0]}:${targetParts[1]}`;
+        return segNorm === main || segNorm === parent;
+      }
+      return false;
+    }
+    // `blank` or `rename` source matching
+    // Only an explicit device operand selects a device. A binding on the
+    // opposite device may itself be named 手机 or 电脑.
+    if (target === "电脑" || target === "手机") {
+      return seg.device === (target === "电脑" ? "pc" : "mobile");
+    }
+    const targetParts = normTarget.split(":");
+    if (targetParts.length >= 3) {
+      return segNorm === normTarget;
+    }
+    if (targetParts.length === 2) {
+      return segNorm === normTarget || segNorm.startsWith(normTarget + ":");
+    }
+    return segMain === normTarget;
+  };
+
+  let curSegs = rawClipped.map((s) => ({ ...s, transformed: false }));
+  const forcedBlanks = [];
+  const warnings = [];
+  const slotLabel = `${formatAbsLabel(slot.startAbs, dayBaseAbs)}–${formatAbsLabel(slot.endAbs, dayBaseAbs)}`;
+
+  for (const tr of transforms) {
+    let hitSec = 0;
+    if (tr.op === "blank") {
+      const targetResolved = normalizeHierarchyTitle(resolveEntry(tr.targetEntry));
+      const nextSegs = [];
+      for (const seg of curSegs) {
+        if (matchTargetForOp(seg, "blank", targetResolved)) {
+          hitSec += seg.durationSec;
+          forcedBlanks.push({ startAbsSec: seg.startAbsSec, endAbsSec: seg.endAbsSec });
+        } else {
+          nextSegs.push(seg);
+        }
+      }
+      curSegs = nextSegs;
+      if (hitSec <= 0) {
+        warnings.push({
+          hint: tr.raw,
+          slotLabel,
+          message: `留空指令「${tr.raw}」在该时段去重底账中未命中任何记录，请核对名称`,
+        });
+      }
+    } else if (tr.op === "refine") {
+      const targetResolved = normalizeHierarchyTitle(resolveEntry(tr.targetEntry));
+      const nextSegs = [];
+      for (const seg of curSegs) {
+        if (matchTargetForOp(seg, "refine", targetResolved)) {
+          hitSec += seg.durationSec;
+          const sanitized = sanitizeTimelineName(targetResolved, seg.device === "mobile" ? "mobile" : "pc");
+          tokenTitleByCanonical.set(sanitized.canonicalTitle, sanitized.tokenTitle);
+          nextSegs.push({ ...seg, title: sanitized.canonicalTitle, transformed: true });
+        } else {
+          nextSegs.push(seg);
+        }
+      }
+      curSegs = nextSegs;
+      if (hitSec <= 0) {
+        warnings.push({
+          hint: tr.raw,
+          slotLabel,
+          message: `细化指令「${tr.raw}」在该时段去重底账中未命中可细化的上级记录，请核对名称`,
+        });
+      }
+    } else if (tr.op === "rename") {
+      const srcResolved = normalizeHierarchyTitle(resolveEntry(tr.sourceEntry));
+      const dstResolved = normalizeHierarchyTitle(resolveEntry(tr.targetEntry));
+      const nextSegs = [];
+      for (const seg of curSegs) {
+        if (matchTargetForOp(seg, "rename", srcResolved)) {
+          hitSec += seg.durationSec;
+          const sanitized = sanitizeTimelineName(dstResolved, seg.device === "mobile" ? "mobile" : "pc");
+          tokenTitleByCanonical.set(sanitized.canonicalTitle, sanitized.tokenTitle);
+          nextSegs.push({ ...seg, title: sanitized.canonicalTitle, transformed: true });
+        } else {
+          nextSegs.push(seg);
+        }
+      }
+      curSegs = nextSegs;
+      if (hitSec <= 0) {
+        warnings.push({
+          hint: tr.raw,
+          slotLabel,
+          message: `替换指令「${tr.raw}」在该时段去重底账中未命中任何记录，请核对源事项名`,
+        });
+      }
+    }
+  }
+
+  // Merge adjacent touching segments with identical title (preserving `transformed` flag)
+  const mergedSegs = [];
+  for (const seg of curSegs) {
+    const prev = mergedSegs[mergedSegs.length - 1];
+    if (prev && prev.endAbsSec === seg.startAbsSec && prev.title === seg.title) {
+      prev.endAbsSec = seg.endAbsSec;
+      prev.durationSec = prev.endAbsSec - prev.startAbsSec;
+      if (prev.device !== seg.device) prev.device = "both";
+      if (seg.transformed) prev.transformed = true;
+    } else {
+      mergedSegs.push({ ...seg });
+    }
+  }
+
+  return {
+    hasRawData: true,
+    activeSegs: mergedSegs,
+    forcedBlankIntervals: mergeForcedBlankIntervals(forcedBlanks),
+    warnings,
+    hasAnyTransform: true,
+  };
+}
+
+function clipAbsSegments(absSegments, startAbsSec, endAbsSec, preserveDevice = false) {
+  const out = [];
+  for (const seg of absSegments) {
+    if (seg.endAbsSec <= startAbsSec) continue;
+    if (seg.startAbsSec >= endAbsSec) break;
+    const s = Math.max(startAbsSec, seg.startAbsSec);
+    const e = Math.min(endAbsSec, seg.endAbsSec);
+    if (e <= s) continue;
+    const prev = out[out.length - 1];
+    if (prev && prev.endAbsSec === s && prev.title === seg.title && (!preserveDevice || prev.device === seg.device)) {
+      prev.endAbsSec = e;
+      prev.durationSec = prev.endAbsSec - prev.startAbsSec;
+      if (prev.device !== seg.device) prev.device = "both";
+      if (seg.transformed) prev.transformed = true;
+    } else {
+      out.push({
+        startAbsSec: s,
+        endAbsSec: e,
+        durationSec: e - s,
+        device: seg.device,
+        title: seg.title,
+        ...(seg.transformed ? { transformed: true } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+function segmentsDifferInRange(segsA, segsB, startSec, endSec) {
+  const a = clipAbsSegments(segsA, startSec, endSec);
+  const b = clipAbsSegments(segsB, startSec, endSec);
+  const totalsA = new Map();
+  const totalsB = new Map();
+  for (const s of a) totalsA.set(s.title, (totalsA.get(s.title) || 0) + s.durationSec);
+  for (const s of b) totalsB.set(s.title, (totalsB.get(s.title) || 0) + s.durationSec);
+  const keys = new Set([...totalsA.keys(), ...totalsB.keys()]);
+  for (const k of keys) {
+    if (Math.abs((totalsA.get(k) || 0) - (totalsB.get(k) || 0)) >= 30) return true;
+  }
+  if (a.length !== b.length) return true;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].title !== b[i].title || Math.abs(a[i].startAbsSec - b[i].startAbsSec) >= 30) return true;
+  }
+  return false;
+}
+
+/**
+ * Converts a continuous sequence of second-level segments covering `[startMin, endMin]`
+ * into contiguous minute-level segments (collapsing tiny <60s interior jitter when larger
+ * neighbors exist and merging identical adjacent titles).
+ */
+function buildMinuteSequence(rawSegs, startMin, endMin) {
+  if (endMin <= startMin || !rawSegs.length) return [];
+  const hasRealSeg = rawSegs.some((s) => s.durationSec >= MIN_SEGMENT_DISPLAY_SEC);
+  const filtered = hasRealSeg
+    ? rawSegs.filter((s) => s.durationSec >= MIN_SEGMENT_DISPLAY_SEC)
+    : rawSegs;
+  const collapsed = [];
+  for (const s of filtered) {
+    const prev = collapsed[collapsed.length - 1];
+    if (prev && prev.title === s.title) {
+      prev.endAbsSec = s.endAbsSec;
+      prev.durationSec += s.durationSec;
+    } else {
+      collapsed.push({ ...s });
+    }
+  }
+  if (!collapsed.length) return [];
+
+  // Assign continuous minute boundaries across [startMin, endMin]
+  const out = [];
+  for (let i = 0; i < collapsed.length; i++) {
+    const cur = collapsed[i];
+    const sMin = i === 0 ? startMin : Math.max(startMin, Math.min(endMin, Math.round(cur.startAbsSec / 60)));
+    const eMin = i === collapsed.length - 1
+      ? endMin
+      : Math.max(sMin, Math.min(endMin, Math.round(collapsed[i + 1].startAbsSec / 60)));
+    if (eMin <= sMin) continue;
+    const prev = out[out.length - 1];
+    if (prev && prev.title === cur.title) {
+      prev.endAbs = eMin;
+    } else {
+      if (prev && prev.endAbs < sMin) prev.endAbs = sMin;
+      out.push({ startAbs: prev ? prev.endAbs : startMin, endAbs: eMin, title: cur.title });
+    }
+  }
+  if (out.length) {
+    out[0].startAbs = startMin;
+    out[out.length - 1].endAbs = endMin;
+  }
+  return out.filter((s) => s.endAbs > s.startAbs);
+}
+
+function buildBraceItem(rawSegs, cStart, cEnd, tokenTitleByCanonical) {
+  const span = cEnd - cStart;
+  if (span < 1) return null;
+  const clipped = clipAbsSegments(rawSegs, cStart * 60, cEnd * 60);
+  if (!clipped.length) return null;
+
+  const byTitle = new Map();
+  let order = 0;
+  for (const s of clipped) {
+    const entry = byTitle.get(s.title) || { title: s.title, sec: 0, order: order++ };
+    entry.sec += s.durationSec;
+    byTitle.set(s.title, entry);
+  }
+
+  let items = [...byTitle.values()]
+    .map((e) => ({ ...e, exactMin: e.sec / 60, minutes: Math.round(e.sec / 60) }))
+    .filter((e) => e.minutes >= 1)
+    .sort((a, b) => b.sec - a.sec || a.order - b.order);
+
+  if (!items.length) {
+    const top = [...byTitle.values()].sort((a, b) => b.sec - a.sec || a.order - b.order)[0];
+    if (!top) return null;
+    items = [{ ...top, exactMin: top.sec / 60, minutes: 1 }];
+  }
+
+  if (items.length === 1) {
+    const tokenTitle = tokenTitleByCanonical.get(items[0].title) || formatTimelineShortName(items[0].title);
+    return { startAbs: cStart, endAbs: cEnd, kind: "ordinary", title: items[0].title, body: tokenTitle };
+  }
+
+  if (items.length > span) {
+    items = items.slice(0, span);
+  }
+
+  // Enforce sum(minutes) <= span without ever dropping an item below 1m.
+  let total = items.reduce((sum, it) => sum + it.minutes, 0);
+  while (total > span) {
+    let bestIdx = -1;
+    let bestOver = -Infinity;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].minutes <= 1) continue;
+      const over = items[i].minutes - items[i].exactMin;
+      if (over > bestOver) {
+        bestOver = over;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1) break;
+    items[bestIdx].minutes -= 1;
+    total -= 1;
+  }
+
+  const braceParts = items.map((it) => {
+    const tok = tokenTitleByCanonical.get(it.title) || formatTimelineShortName(it.title);
+    return `${tok}${it.minutes}m`;
+  });
+  const body = `{${braceParts.join("/")}}`;
+  const verified = parseEventToken("00.20" + body, 9);
+  if (!verified || verified.kind !== "event" || !Array.isArray(verified.minuteParts) || verified.minuteParts.length !== items.length) {
+    // Safe fallback to dominant ordinary title if brace fails syntax check
+    const dom = items[0];
+    const tok = tokenTitleByCanonical.get(dom.title) || formatTimelineShortName(dom.title);
+    return { startAbs: cStart, endAbs: cEnd, kind: "ordinary", title: dom.title, body: tok };
+  }
+
+  return { startAbs: cStart, endAbs: cEnd, kind: "brace", title: body, body };
+}
+
+function chooseChunkBoundaries(rawSegs, stretchStart, stretchEnd) {
+  const totalSpan = stretchEnd - stretchStart;
+  if (totalSpan <= CHUNK_MAX_SPAN) return [stretchStart, stretchEnd];
+
+  // Collect candidate segment-switch boundary minutes inside (stretchStart, stretchEnd)
+  const boundaryScores = new Map();
+  for (let i = 1; i < rawSegs.length; i++) {
+    const prev = rawSegs[i - 1];
+    const cur = rawSegs[i];
+    if (prev.title === cur.title) continue;
+    const min = Math.round(cur.startAbsSec / 60);
+    if (min <= stretchStart || min >= stretchEnd) continue;
+    // Inflection bonus if new topic lasts >= 3m
+    const bonus = cur.durationSec >= 180 ? 4 : 2;
+    boundaryScores.set(min, Math.max(boundaryScores.get(min) || 0, bonus));
+  }
+
+  const cuts = [stretchStart];
+  let cursor = stretchStart;
+  while (stretchEnd - cursor > CHUNK_MAX_SPAN) {
+    const rem = stretchEnd - cursor;
+    // Avoid tiny trailing stub: split evenly if remaining is 23..35m
+    const ideal = rem <= 35 ? Math.round(rem / 2) : CHUNK_TARGET_MIN;
+    const targetMin = cursor + ideal;
+    const minCut = cursor + Math.min(CHUNK_MIN_SPAN, Math.max(6, Math.floor(rem / 2)));
+    const maxCut = Math.min(stretchEnd - 8, cursor + CHUNK_MAX_SPAN);
+
+    let bestCut = Math.max(minCut, Math.min(maxCut, targetMin));
+    let bestScore = -Infinity;
+    for (let m = minCut; m <= maxCut; m++) {
+      let score = -Math.abs(m - targetMin);
+      score += boundaryScores.get(m) || 0;
+      if (m % 60 === 0) score += 1.5;
+      else if (m % 5 === 0) score += 0.5;
+      if (score > bestScore) {
+        bestScore = score;
+        bestCut = m;
+      }
+    }
+    cuts.push(bestCut);
+    cursor = bestCut;
+  }
+  cuts.push(stretchEnd);
+  return cuts;
+}
+
+function buildItemsForRun(runSegs, runStartMin, runEndMin, context) {
+  const { tokenTitleByCanonical, hasPriorityHints, priorityAbsSegs, defaultAbsSegs, keepTrailingOpen } = context;
+  const minSeq = buildMinuteSequence(runSegs, runStartMin, runEndMin);
+  if (!minSeq.length) return [];
+
+  const uniqueTitles = new Set(minSeq.map((s) => s.title));
+  if (uniqueTitles.size === 1) {
+    const title = minSeq[0].title;
+    const body = tokenTitleByCanonical.get(title) || formatTimelineShortName(title);
+    return [{ startAbs: runStartMin, endAbs: runEndMin, kind: "ordinary", title, body }];
+  }
+
+  // Partition `minSeq` into clean long stretches (>= 10m single-topic segments) and frequent-switching stretches.
+  const result = [];
+  let i = 0;
+  while (i < minSeq.length) {
+    const seg = minSeq[i];
+    if (seg.endAbs - seg.startAbs >= 10) {
+      const body = tokenTitleByCanonical.get(seg.title) || formatTimelineShortName(seg.title);
+      result.push({ startAbs: seg.startAbs, endAbs: seg.endAbs, kind: "ordinary", title: seg.title, body });
+      i++;
+      continue;
+    }
+
+    // Collect contiguous short/switching segments until the next >= 10m segment
+    let j = i;
+    while (j < minSeq.length && minSeq[j].endAbs - minSeq[j].startAbs < 10) {
+      j++;
+    }
+    // If a single short segment sits alone (j === i + 1), emit as ordinary directly!
+    if (j === i + 1) {
+      const body = tokenTitleByCanonical.get(seg.title) || formatTimelineShortName(seg.title);
+      result.push({ startAbs: seg.startAbs, endAbs: seg.endAbs, kind: "ordinary", title: seg.title, body });
+      i = j;
+      continue;
+    }
+
+    const slice = minSeq.slice(i, j);
+    const stretchStart = slice[0].startAbs;
+    const stretchEnd = slice[slice.length - 1].endAbs;
+    const stretchRaw = clipAbsSegments(runSegs, stretchStart * 60, stretchEnd * 60);
+
+    // Hardship #2 Dual Insurance: if priority hints altered this stretch AND <= 3 segments,
+    // OR if any transform renamed/refined segments here (preventing screentime.js brace reversion), emit ordinary chain!
+    const stretchHasTransform = stretchRaw.some((s) => s.transformed);
+    const priorityChangedStretch =
+      hasPriorityHints &&
+      segmentsDifferInRange(priorityAbsSegs, defaultAbsSegs, stretchStart * 60, stretchEnd * 60);
+    if (stretchHasTransform || (priorityChangedStretch && slice.length <= 3)) {
+      for (const s of slice) {
+        const body = tokenTitleByCanonical.get(s.title) || formatTimelineShortName(s.title);
+        result.push({ startAbs: s.startAbs, endAbs: s.endAbs, kind: "ordinary", title: s.title, body });
+      }
+      i = j;
+      continue;
+    }
+
+    // Clean 2-segment non-alternating pair with each >= 5m: ordinary chain is cleaner than a brace
+    if (slice.length === 2 && slice[0].endAbs - slice[0].startAbs >= 5 && slice[1].endAbs - slice[1].startAbs >= 5) {
+      for (const s of slice) {
+        const body = tokenTitleByCanonical.get(s.title) || formatTimelineShortName(s.title);
+        result.push({ startAbs: s.startAbs, endAbs: s.endAbs, kind: "ordinary", title: s.title, body });
+      }
+      i = j;
+      continue;
+    }
+
+    // Chunk frequent switching into 15~20m natural blocks
+    const cuts = chooseChunkBoundaries(stretchRaw, stretchStart, stretchEnd);
+    for (let c = 0; c < cuts.length - 1; c++) {
+      const cStart = cuts[c];
+      const cEnd = cuts[c + 1];
+      const isVeryLastTrailingOpen = keepTrailingOpen && j === minSeq.length && c === cuts.length - 2;
+      const chunkRaw = clipAbsSegments(stretchRaw, cStart * 60, cEnd * 60);
+      const chunkSeq = buildMinuteSequence(chunkRaw, cStart, cEnd);
+
+      const chunkHasTransform = chunkRaw.some((s) => s.transformed);
+      const priorityChangedChunk =
+        hasPriorityHints &&
+        segmentsDifferInRange(priorityAbsSegs, defaultAbsSegs, cStart * 60, cEnd * 60);
+
+      if (isVeryLastTrailingOpen || chunkHasTransform || (priorityChangedChunk && chunkSeq.length <= 3)) {
+        for (const s of chunkSeq) {
+          const body = tokenTitleByCanonical.get(s.title) || formatTimelineShortName(s.title);
+          result.push({ startAbs: s.startAbs, endAbs: s.endAbs, kind: "ordinary", title: s.title, body });
+        }
+      } else {
+        const braceOrOrd = buildBraceItem(chunkRaw, cStart, cEnd, tokenTitleByCanonical);
+        if (braceOrOrd) result.push(braceOrOrd);
+      }
+    }
+    i = j;
+  }
+
+  // Merge adjacent ordinary items with identical title
+  const merged = [];
+  for (const item of result) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.kind === "ordinary" && item.kind === "ordinary" && prev.title === item.title && prev.endAbs === item.startAbs) {
+      prev.endAbs = item.endAbs;
+    } else {
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Generates minimal-dot tokens for a slot from deduplicated & transformed segments.
+ */
+function synthesizeSlotTokens(slot, transformResult, defaultAbsSegs, dayBaseAbs, tokenTitleByCanonical, hasPriorityHints) {
+  const slotStartSec = slot.startAbs * 60;
+  const slotEndSec = slot.endAbs * 60;
+  const { hasRawData, activeSegs, forcedBlankIntervals } = transformResult;
+  if (!hasRawData) return null;
+
+  // All ledger activity inside the slot was explicitly blanked (`-A` / `A>+`):
+  // emit an explicit blank-clear mutation instead of treating it as "no ledger data"!
+  if (!activeSegs.length) {
+    return {
+      tokens: [],
+      firstStartAbs: null,
+      lastEndAbs: null,
+      clippedSegs: [],
+      clearedToBlank: true,
+    };
+  }
+
+  const clipped = activeSegs;
+  const crossDayError = {
+    skipReason: "跨夜时段只能从前日原终点连续写到今日，无法准确保留当前分段的分钟数。已保留原指令，请分日处理。",
+  };
+
+  // Group into continuous activity runs separated by >= 5m (300s) offline gaps
+  // OR any forced blank interval (`-A`), which strictly cuts bridging regardless of length!
+  const rawRuns = [];
+  let curRun = [clipped[0]];
+  for (let i = 1; i < clipped.length; i++) {
+    const prevEnd = clipped[i - 1].endAbsSec;
+    const curStart = clipped[i].startAbsSec;
+    const gapSec = curStart - prevEnd;
+    const forcedBreak = hasForcedBlankInWindow(forcedBlankIntervals, prevEnd, curStart);
+    if (gapSec >= OFFLINE_GAP_SEC || forcedBreak) {
+      rawRuns.push(curRun);
+      curRun = [clipped[i]];
+    } else {
+      curRun.push(clipped[i]);
+    }
+  }
+  rawRuns.push(curRun);
+
+  const runs = [];
+  for (let r = 0; r < rawRuns.length; r++) {
+    const runSegs = rawRuns[r];
+    const isFirst = r === 0;
+    const isLast = r === rawRuns.length - 1;
+    const rawStartSec = runSegs[0].startAbsSec;
+    const rawEndSec = runSegs[runSegs.length - 1].endAbsSec;
+
+    const leadingForcedBlank = isFirst && hasForcedBlankInWindow(forcedBlankIntervals, slotStartSec, rawStartSec);
+    const trailingForcedBlank = isLast && hasForcedBlankInWindow(forcedBlankIntervals, rawEndSec, slotEndSec);
+
+    let runStartMin =
+      isFirst && !leadingForcedBlank && rawStartSec - slotStartSec < OFFLINE_GAP_SEC
+        ? slot.startAbs
+        : Math.max(slot.startAbs, Math.min(slot.endAbs, Math.round(rawStartSec / 60)));
+
+    let runEndMin;
+    if (isLast && slot.keepTrailingOpen && !trailingForcedBlank) {
+      runEndMin = dayBaseAbs + 1440;
+    } else if (isLast && !slot.isTrailing && !trailingForcedBlank && slotEndSec - rawEndSec < OFFLINE_GAP_SEC) {
+      runEndMin = slot.endAbs;
+    } else {
+      const cap = slot.keepTrailingOpen ? dayBaseAbs + 1440 : Math.min(slot.endAbs, dayBaseAbs + 1439);
+      runEndMin = Math.max(runStartMin, Math.min(cap, Math.round(rawEndSec / 60)));
+    }
+
+    // If rounded run starts before previous run ended, clamp smoothly
+    if (runs.length) {
+      const prevRun = runs[runs.length - 1];
+      if (runStartMin < prevRun.endMin) runStartMin = prevRun.endMin;
+    }
+    if (runEndMin <= runStartMin) continue;
+
+    // Today's syntax cannot address an arbitrary start or end on the previous day.
+    if (runStartMin < dayBaseAbs &&
+        (!slot.inheritsPriorEnd || runStartMin !== slot.startAbs || runEndMin < dayBaseAbs)) {
+      return crossDayError;
+    }
+
+    const items = buildItemsForRun(runSegs, runStartMin, runEndMin, {
+      tokenTitleByCanonical,
+      hasPriorityHints,
+      priorityAbsSegs: clipped,
+      defaultAbsSegs,
+      keepTrailingOpen: isLast && slot.keepTrailingOpen && !trailingForcedBlank,
+    });
+    if (items.length) {
+      runs.push({ startMin: items[0].startAbs, endMin: items[items.length - 1].endAbs, items });
+    }
+  }
+
+  if (!runs.length) {
+    if (forcedBlankIntervals.length > 0) {
+      return {
+        tokens: [],
+        firstStartAbs: null,
+        lastEndAbs: null,
+        clippedSegs: [],
+        clearedToBlank: true,
+      };
+    }
+    return null;
+  }
+
+  // Render Runs into minimal-dot per-hour tokens
+  const tokens = [];
+  let curClosedEndAbs = slot.prevClosedEndAbs ?? null;
+  for (let r = 0; r < runs.length; r++) {
+    const run = runs[r];
+    const isLastRun = r === runs.length - 1;
+    for (let k = 0; k < run.items.length; k++) {
+      const item = run.items[k];
+      const isLastItemInRun = k === run.items.length - 1;
+      const followedByExplicitStart =
+        !isLastItemInRun ||
+        (isLastRun && slot.nextLockedHasExplicitStartAtEnd && item.endAbs === slot.endAbs);
+
+      // Cross-midnight item starting before 00:00 (inherits prior day's endAbs)
+      if (item.startAbs < dayBaseAbs) {
+        if (item.startAbs !== slot.startAbs || item.endAbs < dayBaseAbs) return crossDayError;
+        if (followedByExplicitStart) {
+          tokens.push({
+            hour: 0,
+            sortMin: -1,
+            isClose: false,
+            raw: item.kind === "brace" ? item.body : `int${item.body}`,
+          });
+          curClosedEndAbs = null;
+        } else {
+          // `int` cannot pair directly with `.mm` -> use `.mmBody` on closing hour (e.g. `00 .30编程`)
+          const eHour = Math.max(0, Math.min(23, hourOfAbs(item.endAbs, dayBaseAbs)));
+          const eMinNum = ((item.endAbs % 60) + 60) % 60;
+          tokens.push({
+            hour: eHour,
+            sortMin: eMinNum,
+            isClose: false,
+            raw: `.${mmStr(item.endAbs)}${item.body}`,
+          });
+          curClosedEndAbs = item.endAbs;
+        }
+        continue;
+      }
+
+      const sHour = hourOfAbs(item.startAbs, dayBaseAbs);
+      const sMinNum = ((item.startAbs % 60) + 60) % 60;
+      const sMin = mmStr(item.startAbs);
+      const canOmitBraceStart =
+        item.kind === "brace" && curClosedEndAbs != null && item.startAbs === curClosedEndAbs;
+      const openStartRaw = canOmitBraceStart ? item.body : `${sMin}${item.body}`;
+
+      if (!isLastItemInRun) {
+        // Minimal chain: intermediate item writes start only (next item closes it)
+        tokens.push({
+          hour: sHour,
+          sortMin: sMinNum,
+          isClose: false,
+          raw: openStartRaw,
+        });
+        curClosedEndAbs = null;
+      } else if (isLastRun && slot.keepTrailingOpen) {
+        // Cross-midnight open interval consumed by next day's `00 .mm`: leave unclosed!
+        tokens.push({
+          hour: sHour,
+          sortMin: sMinNum,
+          isClose: false,
+          raw: openStartRaw,
+        });
+        curClosedEndAbs = null;
+      } else if (isLastRun && slot.nextLockedHasExplicitStartAtEnd && item.endAbs === slot.endAbs) {
+        // Immediately touches locked next item with explicit start: omit closing `.mm`!
+        tokens.push({
+          hour: sHour,
+          sortMin: sMinNum,
+          isClose: false,
+          raw: openStartRaw,
+        });
+        curClosedEndAbs = null;
+      } else {
+        // Explicitly close at `item.endAbs` (never emitting hour 24 or `.60`)
+        const safeEndAbs = Math.min(item.endAbs, dayBaseAbs + 1439);
+        const eHour = hourOfAbs(safeEndAbs, dayBaseAbs);
+        const eMinNum = ((safeEndAbs % 60) + 60) % 60;
+        const eMin = mmStr(safeEndAbs);
+        if (sHour === eHour) {
+          tokens.push({
+            hour: sHour,
+            sortMin: sMinNum,
+            isClose: false,
+            raw: `${sMin}.${eMin}${item.body}`,
+          });
+        } else {
+          tokens.push({
+            hour: sHour,
+            sortMin: sMinNum,
+            isClose: false,
+            raw: openStartRaw,
+          });
+          tokens.push({
+            hour: eHour,
+            sortMin: eMinNum,
+            isClose: true,
+            raw: `.${eMin}`,
+          });
+        }
+        curClosedEndAbs = safeEndAbs;
+      }
+    }
+  }
+
+  return {
+    tokens,
+    firstStartAbs: runs[0].startMin,
+    lastEndAbs: runs[runs.length - 1].endMin,
+    clippedSegs: clipped,
+  };
+}
+
+function isSkippedWarningToken(token, lineNumber, parsed) {
+  if (!token || lineNumber == null || !parsed?.warnings?.length) return false;
+  return parsed.warnings.some(
+    (w) => w.lineNumber === lineNumber && w.raw === token.raw && w.reason && w.reason.includes("已跳过")
+  );
+}
+
+function getExistingTokenSortInfo(token, parsed, rowLineNumber = null) {
+  if (!token) return { min: null, isClose: false, isPlan: false };
+  // Plan-only tokens (unexecuted, `upPair`, or cross-hour / same-hour `downPair`) do not own
+  // an actual timeline minute on this row: trailing unexecuted plans are parked on the right via
+  // `actualEnd`, and non-trailing ones must never hijack chronological insertion order (e.g. a
+  // cross-hour `08 59` -> `09 喝药:早餐后00` plan must not be treated as `09:59`).
+  if (token.kind === "plan-only") {
+    return { min: null, isClose: false, isPlan: true };
+  }
+  if (token.kind === "close-only" || token.kind === "companion-close") {
+    if (isSkippedWarningToken(token, rowLineNumber, parsed)) {
+      return { min: null, isClose: false, isPlan: false };
+    }
+    return { min: token.endMin ?? token.actualEndMin ?? 0, isClose: true, isPlan: false };
+  }
+  if (token.kind === "event" || token.kind === "companion-event") {
+    if (
+      token.actualStartMin != null &&
+      token.actualEndMin != null &&
+      token.actualEndMin < token.actualStartMin
+    ) {
+      return { min: null, isClose: false, isPlan: false };
+    }
+    if (token.actualStartMin != null) return { min: token.actualStartMin, isClose: false, isPlan: false };
+    if (token.actualEndMin != null) return { min: token.actualEndMin, isClose: true, isPlan: false };
+  }
+  if (token.kind === "interpolated" || token.isBareInt) {
+    return { min: -1, isClose: false, isPlan: false };
+  }
+  if (token.isReconcilePlaceholder) {
+    if (token.actualStartMin != null) return { min: token.actualStartMin, isClose: false, isPlan: false };
+    if (token.actualEndMin != null) return { min: token.actualEndMin, isClose: true, isPlan: false };
+    return { min: -1, isClose: false, isPlan: false };
+  }
+  if (token.kind === "warning") {
+    if (isSkippedWarningToken(token, rowLineNumber, parsed)) {
+      return { min: null, isClose: false, isPlan: false };
+    }
+    const m = /^([0-5]\d)(?:\.[0-5]\d)?$/.exec(token.raw || "");
+    if (m) return { min: Number(m[1]), isClose: false, isPlan: false };
+    return { min: null, isClose: false, isPlan: false };
+  }
+  const m = /^([0-5]\d)/.exec(token.raw || "");
+  if (m) return { min: Number(m[1]), isClose: false, isPlan: false };
+  return { min: null, isClose: false, isPlan: false };
+}
+
+function applySlotMutationToDocument(content, analysis, slot, synthesized, dayBaseAbs) {
+  const { fm, section, hourLines, parsed } = analysis;
+  const lines = [...fm.lines];
+
+  // Build mutable token list per existing hour line (keeping original token objects + anchor minute)
+  const rowByHour = new Map();
+  for (const row of hourLines) {
+    if (!rowByHour.has(row.hour)) {
+      let prevEndMin = null;
+      const items = row.tokens.map((tok) => {
+        const baseInfo = getExistingTokenSortInfo(tok, parsed, row.lineNumber);
+        let anchorMin = baseInfo.min;
+        if (tok.isBareInt || tok.kind === "interpolated") {
+          anchorMin = prevEndMin != null ? prevEndMin + 0.5 : -1;
+        }
+        if (tok.kind === "event" || tok.kind === "close-only") {
+          const em = tok.actualEndMin ?? tok.endMin ?? tok.actualStartMin;
+          if (em != null) prevEndMin = em;
+        } else if (tok.kind === "warning" && parsed.downPairs.byBareToken.has(tok)) {
+          const mr = /^([0-5]\d)(?:\.([0-5]\d))?$/.exec(tok.raw);
+          if (mr) prevEndMin = Number(mr[2] ?? mr[1]);
+        }
+        return {
+          kind: "existing",
+          token: tok,
+          raw: tok.raw,
+          anchorMin,
+          isClose: baseInfo.isClose,
+          isPlan: baseInfo.isPlan,
+          isCompanionTok: Boolean(tok.kind && tok.kind.startsWith("companion-")),
+        };
+      });
+      rowByHour.set(row.hour, {
+        lineNumber: row.lineNumber,
+        hour: row.hour,
+        prefix: row.text.slice(0, row.hourSpan.to),
+        hadTrailingSpace: row.text.length > row.hourSpan.to,
+        origText: row.text,
+        items,
+      });
+    }
+  }
+
+  const ensureHourRow = (hour) => {
+    if (!rowByHour.has(hour)) {
+      rowByHour.set(hour, {
+        lineNumber: null,
+        hour,
+        prefix: String(hour).padStart(2, "0"),
+        hadTrailingSpace: true,
+        origText: null,
+        items: [],
+      });
+    }
+    return rowByHour.get(hour);
+  };
+
+  // 1) Prepare compound companion extractions so any companion on its original owner token's
+  //    hour line replaces that token IN-PLACE (preserving exact relative `writeSeq` layer order!).
+  const ownedHourByToken = new Map();
+  for (const o of slot.ownedTokens) ownedHourByToken.set(o.token, o.hl.hour);
+  const inPlaceCompByToken = new Map();
+  const extraCompInsertions = [];
+  for (const comp of slot.companionsToExtract || []) {
+    const compTokens = buildStandaloneCompanionTokens(
+      comp.suffix,
+      comp.startAbs,
+      comp.endAbs,
+      dayBaseAbs,
+      comp.isOpenEnd,
+      comp.closedEarlierOpen,
+      comp.ownerOpenToken || null,
+      comp.ownerCloseToken || null
+    );
+    for (const ct of compTokens) {
+      if (ct.ownerToken && ownedHourByToken.get(ct.ownerToken) === ct.hour) {
+        if (!inPlaceCompByToken.has(ct.ownerToken)) inPlaceCompByToken.set(ct.ownerToken, []);
+        inPlaceCompByToken.get(ct.ownerToken).push(ct);
+      } else {
+        extraCompInsertions.push(ct);
+      }
+    }
+  }
+
+  // Remove slot's owned tokens, substituting in-place companions at the exact original position
+  const ownedSet = new Set(slot.ownedTokens.map((o) => o.token));
+  for (const rowState of rowByHour.values()) {
+    const nextItems = [];
+    for (const it of rowState.items) {
+      if (it.kind === "existing" && ownedSet.has(it.token)) {
+        const reps = inPlaceCompByToken.get(it.token);
+        if (reps && reps.length) {
+          for (const rep of reps) {
+            nextItems.push({
+              kind: "existing",
+              token: null,
+              isExtractedCompanion: true,
+              raw: rep.raw,
+              anchorMin: rep.sortMin,
+              isClose: Boolean(rep.isClose),
+              isPlan: false,
+              isCompanionTok: true,
+            });
+          }
+        }
+        continue;
+      }
+      nextItems.push(it);
+    }
+    rowState.items = nextItems;
+  }
+
+  const insertions = [...synthesized.tokens, ...extraCompInsertions];
+
+  // 2) Hardship #5 Pre-boundary anchor: if a preceding locked open event was closed at `slot.startAbs`
+  //    and our first generated segment starts later than `slot.startAbs`, prepend `.mm` at `slot.startAbs`.
+  if (slot.prevLockedOpenClosedAt && synthesized.firstStartAbs !== slot.prevLockedOpenClosedAt.abs) {
+    const closeAbs = slot.prevLockedOpenClosedAt.abs;
+    insertions.unshift({
+      hour: hourOfAbs(closeAbs, dayBaseAbs),
+      sortMin: ((closeAbs % 60) + 60) % 60,
+      isClose: true,
+      afterToken: slot.prevLockedOpenClosedAt.openToken || null,
+      raw: "." + mmStr(closeAbs),
+    });
+  }
+
+  // A following event or placeholder must retain its original inherited start.
+  if (slot.nextLockedInherited && synthesized.lastEndAbs !== slot.endAbs) {
+    const { hl: nextHl, token: nextTok } = slot.nextLockedInherited;
+    const endHour = hourOfAbs(slot.endAbs, dayBaseAbs);
+    const endMinStr = mmStr(slot.endAbs);
+    const nextRowState = rowByHour.get(nextHl.hour);
+    if (nextRowState) {
+      const idx = nextRowState.items.findIndex((it) => it.kind === "existing" && it.token === nextTok);
+      if (idx !== -1) {
+        if (nextTok.placeholderKind === "end" || nextTok.isBareInt) {
+          // Pin a dependent placeholder before removing or shortening its anchor.
+          // Across hours, encode the end as a separate close of the new mm{...}.
+          const hasEnd = nextTok.placeholderKind === "end";
+          const spec = nextTok.raw.slice(nextTok.actualRaw.length) || "{}";
+          const open = endMinStr + spec;
+          if (endHour === nextHl.hour) {
+            nextRowState.items[idx].raw = hasEnd ? endMinStr + nextTok.raw : open;
+          } else {
+            if (hasEnd) nextRowState.items[idx].raw = nextTok.actualRaw;
+            else nextRowState.items.splice(idx, 1);
+            insertions.push({ hour: endHour, sortMin: Number(endMinStr), isClose: false, raw: open });
+          }
+        } else if (nextTok.kind === "event" && nextTok.actualStartMin == null && nextTok.actualEndMin != null) {
+          if (endHour === nextHl.hour) {
+            const rest = nextTok.raw.slice(nextTok.actualRaw.length);
+            const endActualStr = String(nextTok.actualEndMin).padStart(2, "0");
+            nextRowState.items[idx] = {
+              ...nextRowState.items[idx],
+              raw: `${endMinStr}.${endActualStr}${rest}`,
+            };
+          } else {
+            // Cross-hour inherited `.mmTitle`: insert bare start `mm` at `endHour` so
+            // `findImmediateNamedCloseForBareStart` pairs it seamlessly with `nextTok`!
+            insertions.push({
+              hour: endHour,
+              sortMin: ((slot.endAbs % 60) + 60) % 60,
+              isClose: false,
+              raw: endMinStr,
+            });
+          }
+        } else if (nextTok.kind === "interpolated") {
+          const rest = nextTok.raw.slice((nextTok.actualRaw || "").length);
+          if (endHour === nextHl.hour) {
+            nextRowState.items[idx] = {
+              ...nextRowState.items[idx],
+              raw: `${endMinStr}${rest}`,
+            };
+          } else {
+            nextRowState.items.splice(idx, 1);
+            insertions.push({
+              hour: endHour,
+              sortMin: ((slot.endAbs % 60) + 60) % 60,
+              isClose: false,
+              raw: `${endMinStr}${rest}`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // 5) Insert all new tokens chronologically per hour while keeping all locked tokens in original relative order
+  //    and keeping unexecuted trailing `plan-only` tokens on the right!
+  const insByHour = new Map();
+  for (const ins of insertions) {
+    if (!insByHour.has(ins.hour)) insByHour.set(ins.hour, []);
+    insByHour.get(ins.hour).push(ins);
+  }
+
+  const nextLockedTok = slot.nextLockedToken?.token || null;
+
+  for (const [hour, list] of insByHour) {
+    const rowState = ensureHourRow(hour);
+    // Stable sort insertions for this hour: close tokens before opens at same minute, main before companion at same minute
+    list.sort(
+      (a, b) =>
+        a.sortMin - b.sortMin ||
+        Number(Boolean(b.isClose)) - Number(Boolean(a.isClose)) ||
+        Number(Boolean(a.isCompanion)) - Number(Boolean(b.isCompanion))
+    );
+
+    for (const ins of list) {
+      // Find boundary of trailing unexecuted plan-only tokens
+      let actualEnd = rowState.items.length;
+      while (actualEnd > 0) {
+        const last = rowState.items[actualEnd - 1];
+        if (
+          last.kind === "existing" &&
+          last.token &&
+          last.token.kind === "plan-only" &&
+          !parsed.downPairs.byPlanToken.has(last.token)
+        ) {
+          actualEnd--;
+        } else {
+          break;
+        }
+      }
+
+      let insertPos = actualEnd;
+      let placedAfterToken = false;
+      if (ins.afterToken) {
+        const ownerIdx = rowState.items.findIndex((it) => it.kind === "existing" && it.token === ins.afterToken);
+        if (ownerIdx !== -1) {
+          insertPos = ownerIdx + 1;
+          placedAfterToken = true;
+        }
+      }
+      if (!placedAfterToken) {
+        // When inserting a new main start at minute M, never jump ahead of a preceding
+        // main event's closing token (`.M`) at the exact same minute — even if an earlier
+        // companion (`05+音乐 .05`) sits before `.05`!
+        let minInsertPos = 0;
+        if (!ins.isCompanion && !ins.isClose) {
+          for (let idx = 0; idx < actualEnd; idx++) {
+            const item = rowState.items[idx];
+            const isComp = item.kind === "existing" ? Boolean(item.isCompanionTok) : Boolean(item.isCompanion);
+            const info =
+              item.kind === "existing"
+                ? { min: item.anchorMin, isClose: item.isClose }
+                : { min: item.sortMin, isClose: item.isClose };
+            if (!isComp && info.isClose && info.min === ins.sortMin) {
+              minInsertPos = idx + 1;
+            }
+          }
+        }
+        for (let idx = minInsertPos; idx < actualEnd; idx++) {
+          const item = rowState.items[idx];
+          if (item.kind === "existing" && item.token && item.token === nextLockedTok) {
+            insertPos = idx;
+            break;
+          }
+          const info =
+            item.kind === "existing"
+              ? { min: item.anchorMin, isClose: item.isClose }
+              : { min: item.sortMin, isClose: item.isClose };
+          if (info.min == null) {
+            continue;
+          }
+          if (ins.sortMin < info.min) {
+            insertPos = idx;
+            break;
+          }
+          if (ins.sortMin === info.min) {
+            if (ins.isClose && !info.isClose) {
+              insertPos = idx;
+              break;
+            }
+            // Place main start before existing/extracted companion at exact same minute
+            if (!ins.isCompanion && item.kind === "existing" && item.isCompanionTok) {
+              insertPos = idx;
+              break;
+            }
+          }
+        }
+      }
+
+      rowState.items.splice(insertPos, 0, {
+        kind: "new",
+        raw: ins.raw,
+        sortMin: ins.sortMin,
+        isClose: Boolean(ins.isClose),
+        isCompanion: Boolean(ins.isCompanion),
+      });
+    }
+  }
+
+  // 6) Serialize updated existing lines & insert any brand-new hour lines in ascending order
+  const formatRow = (rowState) => {
+    const raws = rowState.items.map((it) => it.raw).filter(Boolean);
+    if (!raws.length) return rowState.prefix + (rowState.hadTrailingSpace ? " " : "");
+    return rowState.prefix + " " + raws.join("  ");
+  };
+
+  const edits = [];
+  const newRows = [];
+  for (const rowState of rowByHour.values()) {
+    const nextText = formatRow(rowState);
+    if (rowState.lineNumber != null) {
+      if (nextText !== rowState.origText) {
+        edits.push(lineEdit(rowState.lineNumber, rowState.origText, nextText));
+      }
+    } else if (rowState.items.length > 0) {
+      newRows.push({ hour: rowState.hour, text: nextText });
+    }
+  }
+
+  if (newRows.length) {
+    newRows.sort((a, b) => a.hour - b.hour);
+    // Group insertions by exact target line in original document
+    const insertsByLine = new Map();
+    const existingHoursSorted = hourLines
+      .map((hl) => ({ hour: hl.hour, lineNumber: hl.lineNumber }))
+      .sort((a, b) => a.hour - b.hour);
+    const needsBlankBeforeHr =
+      section.separatorLine !== -1 &&
+      section.separatorLine > 0 &&
+      Boolean(lines[section.separatorLine - 1]?.trim());
+
+    for (const nr of newRows) {
+      let targetLine = existingHoursSorted.find((eh) => eh.hour > nr.hour)?.lineNumber ?? section.endLine + 1;
+      while (targetLine > section.startLine && !lines[targetLine - 1]?.trim()) {
+        targetLine--;
+      }
+      if (!insertsByLine.has(targetLine)) insertsByLine.set(targetLine, []);
+      insertsByLine.get(targetLine).push(nr.text);
+    }
+
+    for (const [atLine, addedTexts] of insertsByLine) {
+      const addBlank = needsBlankBeforeHr && atLine === section.separatorLine;
+      edits.push(insertLinesEdit(lines, atLine, addBlank ? [...addedTexts, ""] : addedTexts));
+    }
+  }
+
+  return edits.length ? applyTextEdits(content, edits) : content;
+}
+
+function eventInvariantSignature(ev) {
+  return JSON.stringify([
+    Boolean(ev.isCompanion),
+    ev.title,
+    ev.startAbs,
+    ev.endAbs,
+    ev.planStartAbs ?? null,
+    ev.planEndAbs ?? null,
+    ev.linkMarker ?? null,
+  ]);
+}
+
+function carryOpenSignature(open) {
+  if (!open) return null;
+  return JSON.stringify([open.title, open.startAbs, open.linkMarker ?? null]);
+}
+
+function carryCompanionsSignature(companions) {
+  return [...(companions || [])]
+    .sort((a, b) => (a.writeSeq ?? 0) - (b.writeSeq ?? 0))
+    .map((c) => JSON.stringify([c.title, c.startAbs, c.linkMarker ?? null]));
+}
+
+function companionStackSignature(parsedRes) {
+  return [...(parsedRes?.sourceEvents || [])]
+    .filter((ev) => ev.isCompanion)
+    .sort((a, b) => (a.writeSeq ?? 0) - (b.writeSeq ?? 0))
+    .map(eventInvariantSignature);
+}
+
+function expandedCompanionStackSignature(parsedRes) {
+  return [...(parsedRes?.events || [])]
+    .filter((ev) => ev.isCompanion)
+    .sort((a, b) => (a.writeSeq ?? 0) - (b.writeSeq ?? 0) || a.startAbs - b.startAbs || a.endAbs - b.endAbs)
+    .map(eventInvariantSignature);
+}
+
+function warningKey(w) {
+  return JSON.stringify([w.date || "", w.hour ?? null, w.raw || "", w.reason || ""]);
+}
+
+function multisetContainsAll(superset, subset) {
+  const counts = new Map();
+  for (const item of superset) counts.set(item, (counts.get(item) || 0) + 1);
+  for (const item of subset) {
+    const n = counts.get(item) || 0;
+    if (n <= 0) return false;
+    counts.set(item, n - 1);
+  }
+  return true;
+}
+
+function verifySlotSafetyInvariant({
+  beforeParsed,
+  candidateContent,
+  date,
+  dayIndex,
+  prior,
+  nextContent,
+  nextDate,
+  slot,
+}) {
+  const fm = extractFrontmatter(candidateContent);
+  if (fm.unclosed) return { ok: false, reason: "改写后顶部属性异常" };
+  const section = findTimelineSection(fm.lines, fm.endLine);
+  if (!section.found || section.truncatedByStampLine !== -1) {
+    return { ok: false, reason: "改写后时间轴区块结构异常" };
+  }
+  const hourLines = extractHourLines(fm.lines, section);
+  const afterParsed = parseTimelineRows({ date, dayIndex }, hourLines, null, prior || {});
+
+  // Eligible placeholders have no warning of their own. Keep warnings for other
+  // occurrences of the same text (e.g. a rejected int earlier on this line).
+  const beforeWarningsAllowed = beforeParsed.warnings;
+  if (
+    afterParsed.warnings.length > beforeWarningsAllowed.length ||
+    !multisetContainsAll(
+      beforeWarningsAllowed.map(warningKey),
+      afterParsed.warnings.map(warningKey)
+    )
+  ) {
+    const extra = afterParsed.warnings.find(
+      (w) => !beforeWarningsAllowed.some((bw) => warningKey(bw) === warningKey(w))
+    );
+    return {
+      ok: false,
+      reason: "改写引入了新的时间轴语法告警" + (extra ? `（${extra.raw}：${extra.reason}）` : ""),
+    };
+  }
+
+  // 2) All companion events AND their `writeSeq` relative layer order must remain 100% identical
+  if (
+    JSON.stringify(companionStackSignature(beforeParsed)) !==
+      JSON.stringify(companionStackSignature(afterParsed)) ||
+    JSON.stringify(expandedCompanionStackSignature(beforeParsed)) !==
+      JSON.stringify(expandedCompanionStackSignature(afterParsed))
+  ) {
+    return { ok: false, reason: "改写影响了既有伴随事项区间或上下图层顺序" };
+  }
+
+  // Unclosed companions at day end (including `writeSeq` order) must also remain identical
+  if (
+    JSON.stringify(carryCompanionsSignature(beforeParsed.carry?.companions)) !==
+    JSON.stringify(carryCompanionsSignature(afterParsed.carry?.companions))
+  ) {
+    return { ok: false, reason: "改写影响了未闭合伴随事项或图层顺序" };
+  }
+
+  // 3) All non-target locked main events must remain 100% identical
+  let targetMainDropped = false;
+  const lockedMainBefore = [];
+  for (const ev of beforeParsed.events) {
+    if (ev.isCompanion) continue;
+    const isSlotTargetMain =
+      !isPlaceholderSlotKind(slot.kind) &&
+      !slot.isTrailing &&
+      !targetMainDropped &&
+      ev.startAbs === slot.startAbs &&
+      ev.endAbs === slot.endAbs &&
+      ev.title === slot.originalTitle &&
+      ev.lineNumber === slot.openLineNumber;
+    if (isSlotTargetMain) {
+      targetMainDropped = true;
+      continue;
+    }
+    lockedMainBefore.push(eventInvariantSignature(ev));
+  }
+
+  // Check 1-to-1 preservation of every locked main event, AND confirm every newly added main event lies inside slot bounds
+  const remainingLocked = new Map();
+  for (const s of lockedMainBefore) remainingLocked.set(s, (remainingLocked.get(s) || 0) + 1);
+  const newMainEvents = [];
+  for (const ev of afterParsed.events) {
+    if (ev.isCompanion) continue;
+    const sig = eventInvariantSignature(ev);
+    const n = remainingLocked.get(sig) || 0;
+    if (n > 0) {
+      remainingLocked.set(sig, n - 1);
+    } else {
+      newMainEvents.push(ev);
+    }
+  }
+  for (const count of remainingLocked.values()) {
+    if (count > 0) {
+      return { ok: false, reason: "改写导致非目标锁定主事项发生时间或属性漂移" };
+    }
+  }
+  for (const ev of newMainEvents) {
+    if (ev.startAbs < slot.startAbs || ev.endAbs > slot.endAbs) {
+      return { ok: false, reason: "新生成事项超出目标槽位边界" };
+    }
+    if (ev.durationMin <= 0) {
+      return { ok: false, reason: "新生成事项因同分钟闭合导致时长归零" };
+    }
+  }
+
+  // 4) Carry open invariant
+  if (slot.kind !== "whitelist-trailing-open") {
+    if (carryOpenSignature(beforeParsed.carry?.open) !== carryOpenSignature(afterParsed.carry?.open)) {
+      return { ok: false, reason: "改写意外改变了日终未闭合事项" };
+    }
+  } else if (slot.keepTrailingOpen && typeof nextContent === "string" && nextDate) {
+    if (!afterParsed.carry?.open) {
+      return { ok: false, reason: "跨夜开区间意外闭合，会破坏次日收尾" };
+    }
+  } else if (!slot.keepTrailingOpen && afterParsed.carry?.open) {
+    return { ok: false, reason: "尾部槽位未能正常闭合" };
+  }
+
+  // 5) Next-day carry invariant: when `nextContent` is supplied, verify next day's cross-midnight
+  //    closures and `lastEndAbs`-inherited events suffer zero drift and zero new warnings!
+  if (typeof nextContent === "string" && nextDate) {
+    const nextBefore = parseNextDayWithCarry(nextContent, nextDate, beforeParsed.carry);
+    const nextAfter = parseNextDayWithCarry(nextContent, nextDate, afterParsed.carry);
+    if (nextBefore && nextAfter) {
+      if (
+        nextAfter.warnings.length > nextBefore.warnings.length ||
+        !multisetContainsAll(
+          nextBefore.warnings.map(warningKey),
+          nextAfter.warnings.map(warningKey)
+        )
+      ) {
+        return { ok: false, reason: "改写导致次日时间轴出现新增语法告警" };
+      }
+
+      if (slot.kind === "whitelist-trailing-open" && slot.keepTrailingOpen) {
+        const beforeOpenStart = beforeParsed.carry?.open?.startAbs;
+        const afterOpenStart = afterParsed.carry?.open?.startAbs;
+        const beforeConsumed = nextBefore.events.find(
+          (e) => !e.isCompanion && e.originDate === date && e.startAbs === beforeOpenStart
+        );
+        const afterConsumed = nextAfter.events.find(
+          (e) => !e.isCompanion && e.originDate === date && e.startAbs === afterOpenStart
+        );
+        if (!beforeConsumed || !afterConsumed || afterConsumed.endAbs !== beforeConsumed.endAbs) {
+          return { ok: false, reason: "跨夜开区间无法被次日时间轴正常闭合" };
+        }
+        const stripOne = (events, targetEv) => {
+          let dropped = false;
+          const out = [];
+          for (const e of events) {
+            if (!dropped && e === targetEv) {
+              dropped = true;
+              continue;
+            }
+            out.push(eventInvariantSignature(e));
+          }
+          return out;
+        };
+        if (
+          JSON.stringify(stripOne(nextBefore.events, beforeConsumed)) !==
+          JSON.stringify(stripOne(nextAfter.events, afterConsumed))
+        ) {
+          return { ok: false, reason: "改写导致次日锁定事项发生时间或属性漂移" };
+        }
+      } else {
+        const nextBeforeSigs = nextBefore.events.map(eventInvariantSignature);
+        const nextAfterSigs = nextAfter.events.map(eventInvariantSignature);
+        if (JSON.stringify(nextBeforeSigs) !== JSON.stringify(nextAfterSigs)) {
+          return { ok: false, reason: "改写导致次日跨夜或继承起点的锁定事项发生时间漂移" };
+        }
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
+function listActiveTodosInSnapshotOrder(content, date) {
+  const { tasks } = readDiaryTodos(content, date);
+  const active = [];
+  for (const task of tasks) {
+    if (task.inactive) continue;
+    if (task.targetDate && task.targetDate !== date) continue;
+    if (task.status !== " " && task.status !== "x") continue;
+    const plans = task.plans && task.plans.length ? task.plans : task.plan ? [task.plan] : [];
+    if (plans.length) {
+      const hasAny = plans.some((seg) => seg.start != null || seg.end != null);
+      if (!hasAny) continue;
+    }
+    active.push(task);
+  }
+  return active;
+}
+
+function verifyTodoAndReminderGuard(beforeContent, candidateContent, date, todoOpts) {
+  const activeTasks = listActiveTodosInSnapshotOrder(beforeContent, date);
+  const beforeSnap = todoCompletionSnapshot(beforeContent, date, todoOpts);
+  const afterSnap = todoCompletionSnapshot(candidateContent, date, todoOpts);
+
+  const beforeEntries = [...beforeSnap.entries()];
+  const flippedTitles = [];
+  for (let i = 0; i < beforeEntries.length; i++) {
+    const [key, beforeDone] = beforeEntries[i];
+    const task = activeTasks[i];
+    if (!task || task.status !== " ") continue;
+    const afterDone = afterSnap.get(key);
+    if (beforeDone !== afterDone) {
+      flippedTitles.push(task.title);
+    }
+  }
+  if (flippedTitles.length) {
+    return {
+      ok: false,
+      titles: [...new Set(flippedTitles)],
+      reason: `会触发未勾待办状态翻转（${[...new Set(flippedTitles)].join("、")}）`,
+    };
+  }
+
+  const beforeRem = collectTodayTodoReminders(beforeContent, date, todoOpts).items;
+  const afterRem = collectTodayTodoReminders(candidateContent, date, todoOpts).items;
+  if (formatTodoReminderDigest(beforeRem) !== formatTodoReminderDigest(afterRem)) {
+    const beforeSet = new Set(beforeRem.map((r) => r.id));
+    const afterSet = new Set(afterRem.map((r) => r.id));
+    const changedTitles = [
+      ...beforeRem.filter((r) => !afterSet.has(r.id)).map((r) => r.displayTitle),
+      ...afterRem.filter((r) => !beforeSet.has(r.id)).map((r) => r.displayTitle),
+    ];
+    const uniq = [...new Set(changedTitles)];
+    return {
+      ok: false,
+      titles: uniq,
+      reason: `会影响活跃 (T 提醒状态（${uniq.join("、") || "提醒变更"}）`,
+    };
+  }
+
+  return { ok: true };
+}
+
+function diffHourLineTokens(beforeText, afterText) {
+  const stripHour = (line) => {
+    const m = /^\s*(?:[01]\d|2[0-3])(?:[:：\s]+)(.*)$/.exec(String(line || ""));
+    return m ? m[1].trim().split(/\s+/).filter(Boolean) : [];
+  };
+  const a = stripHour(beforeText);
+  const b = stripHour(afterText);
+  if (!b.length) return [];
+  if (beforeText === afterText) {
+    return b.map((text) => ({ text, added: false }));
+  }
+  // LCS to mark only added/modified tokens cleanly
+  const m = a.length;
+  const n = b.length;
+  const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const matchedB = new Set();
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      matchedB.add(j);
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+  return b.map((text, idx) => ({ text, added: !matchedB.has(idx) }));
+}
+
+function computeMinimalDocumentEdits(originalContent, finalContent) {
+  if (originalContent === finalContent) return [];
+  const origFm = extractFrontmatter(originalContent);
+  const origSec = findTimelineSection(origFm.lines, origFm.endLine);
+  const finalFm = extractFrontmatter(finalContent);
+  const finalSec = findTimelineSection(finalFm.lines, finalFm.endLine);
+  if (!origSec.found || !finalSec.found) return [];
+
+  // Fast path: same line count -> emit strict per-line `lineEdit` for changed timeline lines only
+  if (origFm.lines.length === finalFm.lines.length) {
+    const edits = [];
+    for (let i = 0; i < origFm.lines.length; i++) {
+      if (origFm.lines[i] !== finalFm.lines[i]) {
+        edits.push(lineEdit(i, origFm.lines[i], finalFm.lines[i]));
+      }
+    }
+    return edits;
+  }
+
+  // Missing hour lines were inserted: map by hour number to preserve exact minimal edits
+  const origRows = extractHourLines(origFm.lines, origSec);
+  const finalRows = extractHourLines(finalFm.lines, finalSec);
+  const origByHour = new Map(origRows.map((r) => [r.hour, r]));
+  const edits = [];
+  const insertsByLine = new Map();
+  const origHoursSorted = [...origRows].sort((a, b) => a.hour - b.hour);
+
+  for (const fr of finalRows) {
+    const or = origByHour.get(fr.hour);
+    if (or) {
+      if (or.text !== fr.text) {
+        edits.push(lineEdit(or.lineNumber, or.text, fr.text));
+      }
+    } else {
+      let atLine = origHoursSorted.find((eh) => eh.hour > fr.hour)?.lineNumber ?? origSec.endLine + 1;
+      while (atLine > origSec.startLine && !origFm.lines[atLine - 1]?.trim()) atLine--;
+      if (!insertsByLine.has(atLine)) insertsByLine.set(atLine, []);
+      insertsByLine.get(atLine).push(fr.text);
+    }
+  }
+  const needsBlankBeforeHr =
+    origSec.separatorLine !== -1 &&
+    origSec.separatorLine > 0 &&
+    Boolean(origFm.lines[origSec.separatorLine - 1]?.trim());
+  for (const [atLine, addedTexts] of insertsByLine) {
+    const addBlank = needsBlankBeforeHr && atLine === origSec.separatorLine;
+    edits.push(insertLinesEdit(origFm.lines, atLine, addBlank ? [...addedTexts, ""] : addedTexts));
+  }
+
+  // Verify exact equivalence; if anything diverged (e.g. blank-line placement), replace section lines cleanly
+  if (applyTextEdits(originalContent, edits) !== finalContent) {
+    const origStart = origSec.startLine;
+    const origEnd = origSec.separatorLine !== -1 ? origSec.separatorLine : origSec.endLine;
+    const finalEnd = finalSec.separatorLine !== -1 ? finalSec.separatorLine : finalSec.endLine;
+    return [
+      {
+        from: { line: origStart, ch: 0 },
+        to: { line: origEnd, ch: origFm.lines[origEnd].length },
+        text: finalFm.lines.slice(finalSec.startLine, finalEnd + 1).join("\n"),
+      },
+    ];
+  }
+  return edits;
+}
+
+function buildPreviewRows(originalContent, finalContent) {
+  const getMap = (text) => {
+    const fm = extractFrontmatter(text);
+    const sec = findTimelineSection(fm.lines, fm.unclosed ? fm.lines.length - 1 : fm.endLine);
+    const rows = extractHourLines(fm.lines, sec);
+    const map = new Map();
+    for (const r of rows) {
+      if (!map.has(r.hour)) map.set(r.hour, r.text);
+    }
+    return map;
+  };
+  const beforeMap = getMap(originalContent);
+  const afterMap = getMap(finalContent);
+  const previewRows = [];
+  const changedHours = [];
+
+  for (let h = 0; h < 24; h++) {
+    const hourLabel = String(h).padStart(2, "0");
+    const beforeText = beforeMap.get(h) ?? `${hourLabel} `;
+    const afterText = afterMap.get(h) ?? `${hourLabel} `;
+    const changed = beforeText !== afterText;
+    if (changed) changedHours.push(h);
+    previewRows.push({
+      hour: h,
+      hourLabel,
+      changed,
+      beforeText,
+      afterText,
+      segments: diffHourLineTokens(beforeText, afterText),
+    });
+  }
+  return { previewRows, changedHours };
+}
+
+/**
+ * Pure 0-token diary timeline reconciliation engine.
+ */
+function reconcileDiaryTimeline(options = {}) {
+  const content = typeof options.content === "string" ? options.content.replace(/\r\n/g, "\n") : "";
+  const date = String(options.date || "").trim();
+  const path = String(options.path || "");
+  const dayIndex = dateKeyToDayIndex(date);
+  const rewritableItems = parseRewritableItems(options.rewritableItems);
+  const whitelistSet = new Set(rewritableItems);
+  const categories =
+    Array.isArray(options.categories) && options.categories.length ? options.categories : DEFAULT_CATEGORIES;
+
+  const emptyResult = (ok, reason) => ({
+    ok,
+    changed: false,
+    reason,
+    date,
+    path,
+    content,
+    edits: [],
+    changedHours: [],
+    rewritableItems,
+    ledgerSummary: {
+      pc: { available: false, updatedAt: null, activeSec: 0, activeMin: 0, lastActiveSec: null, lastActiveLabel: "--" },
+      mobile: { available: false, updatedAt: null, activeSec: 0, activeMin: 0, lastActiveSec: null, lastActiveLabel: "--" },
+    },
+    appliedSlots: [],
+    priorityWarnings: [],
+    unboundItems: [],
+    skippedTodos: [],
+    skippedSafety: [],
+    skippedNoData: [],
+    previewRows: [],
+  });
+
+  if (dayIndex == null) return emptyResult(false, "无效的日记日期。");
+  const fm0 = extractFrontmatter(content);
+  if (fm0.unclosed) return emptyResult(false, "日记顶部属性（frontmatter）尚未闭合，无法收账。");
+  const sec0 = findTimelineSection(fm0.lines, fm0.endLine);
+  if (!sec0.found) return emptyResult(false, "当前日记未找到时间轴区块。");
+  if (sec0.truncatedByStampLine !== -1) {
+    return emptyResult(false, "时间轴疑似被正文四位时间戳截断，请先修正后再收账。");
+  }
+
+  const prevDate = options.prevDate || dayIndexToDateKey(dayIndex - 1);
+  const nextDate = options.nextDate || dayIndexToDateKey(dayIndex + 1);
+  const bindings = buildCombinedBindings(options);
+  const dictKeywordMap = buildDictionaryKeywordMap(categories);
+
+  const pcPrepared = prepareLedgerTimeline(options.pcLedger, date, "pc", bindings, categories, dictKeywordMap);
+  const mobPrepared = prepareLedgerTimeline(options.mobileLedger, date, "mobile", bindings, categories, dictKeywordMap);
+  if (!pcPrepared && !mobPrepared) {
+    return emptyResult(false, "当日电脑与手机屏幕时间底账均缺失或损坏，无法收账。");
+  }
+
+  const prevPcPrepared = prevDate
+    ? prepareLedgerTimeline(options.prevPcLedger, prevDate, "pc", bindings, categories, dictKeywordMap)
+    : null;
+  const prevMobPrepared = prevDate
+    ? prepareLedgerTimeline(options.prevMobileLedger, prevDate, "mobile", bindings, categories, dictKeywordMap)
+    : null;
+
+  const tokenTitleByCanonical = new Map();
+  const unboundMetaByCanonical = new Map();
+  for (const prep of [prevPcPrepared, prevMobPrepared, pcPrepared, mobPrepared]) {
+    if (!prep) continue;
+    for (const [k, v] of prep.tokenTitleByCanonical) tokenTitleByCanonical.set(k, v);
+    for (const [k, v] of prep.unboundMetaByCanonical) {
+      if (!unboundMetaByCanonical.has(k)) unboundMetaByCanonical.set(k, v);
+    }
+  }
+
+  const ledgerSummary = {
+    pc: pcPrepared
+      ? {
+          available: true,
+          updatedAt: pcPrepared.updatedAt,
+          activeSec: pcPrepared.activeSec,
+          activeMin: Math.round(pcPrepared.activeSec / 60),
+          lastActiveSec: pcPrepared.lastActiveSec,
+          lastActiveLabel: formatClockSec(pcPrepared.lastActiveSec),
+        }
+      : { available: false, updatedAt: null, activeSec: 0, activeMin: 0, lastActiveSec: null, lastActiveLabel: "--" },
+    mobile: mobPrepared
+      ? {
+          available: true,
+          updatedAt: mobPrepared.updatedAt,
+          activeSec: mobPrepared.activeSec,
+          activeMin: Math.round(mobPrepared.activeSec / 60),
+          lastActiveSec: mobPrepared.lastActiveSec,
+          lastActiveLabel: formatClockSec(mobPrepared.lastActiveSec),
+        }
+      : { available: false, updatedAt: null, activeSec: 0, activeMin: 0, lastActiveSec: null, lastActiveLabel: "--" },
+  };
+
+  const dayBaseAbs = dayIndex * 1440;
+  const latestTodayEndSec = Math.max(pcPrepared?.lastActiveSec ?? -1, mobPrepared?.lastActiveSec ?? -1);
+  const latestLedgerActiveAbsMin =
+    latestTodayEndSec > 0 ? dayBaseAbs + Math.round(latestTodayEndSec / 60) : null;
+
+  const prior =
+    typeof options.prevContent === "string" && prevDate
+      ? extractPrevDayCarry(options.prevContent, prevDate)
+      : undefined;
+  const todoOpts = {
+    prior,
+    ...(typeof options.prevContent === "string" && prevDate
+      ? { prevDate, prevContent: options.prevContent }
+      : {}),
+  };
+
+  // Precompute continuous prevDay + today combined device timelines and default dedupe
+  const combinedPc = combineDeviceTimeline(prevPcPrepared?.timeline, pcPrepared?.timeline);
+  const combinedMob = combineDeviceTimeline(prevMobPrepared?.timeline, mobPrepared?.timeline);
+  const baseShiftAbsSec = (dayIndex - 1) * 86400;
+  const defaultDeduped = deduplicateDualDeviceTimeline(combinedPc, combinedMob, { preserveDevice: true }).map((seg) => ({
+    startAbsSec: baseShiftAbsSec + seg.startSec,
+    endAbsSec: baseShiftAbsSec + seg.endSec,
+    durationSec: seg.durationSec,
+    device: seg.device,
+    title: seg.title,
+  }));
+
+  // Discover initial target slots on original content
+  const initialAnalysis = analyzeTimelineSlots({
+    content,
+    date,
+    dayIndex,
+    prior,
+    nextContent: options.nextContent,
+    nextDate,
+    whitelistSet,
+    latestLedgerActiveAbsMin,
+  });
+
+  const targetDescriptors = initialAnalysis.slots.map((s) => ({
+    id: s.id,
+    kind: s.kind,
+    startAbs: s.startAbs,
+    endAbs: s.endAbs,
+  }));
+  let workingContent = content;
+  let curAnalysis = initialAnalysis;
+  let analysisDirty = false;
+  const appliedSlots = [];
+  const priorityWarnings = [];
+  const skippedTodos = [];
+  const skippedSafety = [];
+  const skippedNoData = [];
+  const unboundTotals = new Map();
+
+  for (const target of targetDescriptors) {
+    if (analysisDirty) {
+      curAnalysis = analyzeTimelineSlots({
+        content: workingContent,
+        date,
+        dayIndex,
+        prior,
+        nextContent: options.nextContent,
+        nextDate,
+        whitelistSet,
+        latestLedgerActiveAbsMin,
+      });
+      analysisDirty = false;
+    }
+    // Materializing a successor can change its spelling, kind and line, never
+    // its interval. Do not rematch a shortened or expanded placeholder by text.
+    const slot = curAnalysis.slots.find((s) => s.id === target.id) ||
+      curAnalysis.slots.find((s) =>
+        isPlaceholderSlotKind(s.kind) === isPlaceholderSlotKind(target.kind) &&
+        s.startAbs === target.startAbs && s.endAbs === target.endAbs
+      );
+    if (!slot) continue;
+
+    const slotStartLabel = formatAbsLabel(slot.startAbs, dayBaseAbs);
+    const slotEndLabel = formatAbsLabel(slot.endAbs, dayBaseAbs);
+    const slotLabel = `${slotStartLabel}–${slotEndLabel}`;
+
+    // Build slot-specific priority dedupe if placeholder has priority hints
+    let slotDeduped = defaultDeduped;
+    let slotPriorityWarnings = [];
+    const hasPriorityHints = Boolean(slot.priorityHints && slot.priorityHints.length > 0);
+    if (hasPriorityHints) {
+      const evalRes = buildPriorityEvaluator(
+        slot,
+        curAnalysis.parsed,
+        combinedPc,
+        combinedMob,
+        baseShiftAbsSec,
+        slot.startAbs * 60,
+        slot.endAbs * 60,
+        dayBaseAbs
+      );
+      slotPriorityWarnings = evalRes.warnings;
+      if (evalRes.priorityRank) {
+        slotDeduped = deduplicateDualDeviceTimeline(combinedPc, combinedMob, {
+          preserveDevice: true,
+          priorityRank: evalRes.priorityRank,
+        }).map((seg) => ({
+          startAbsSec: baseShiftAbsSec + seg.startSec,
+          endAbsSec: baseShiftAbsSec + seg.endSec,
+          durationSec: seg.durationSec,
+          device: seg.device,
+          title: seg.title,
+        }));
+      }
+    }
+
+    const transformRes = applySlotTransforms(
+      slotDeduped,
+      slot,
+      curAnalysis.parsed,
+      slot.startAbs * 60,
+      slot.endAbs * 60,
+      dayBaseAbs,
+      tokenTitleByCanonical
+    );
+    if (transformRes.warnings.length) {
+      slotPriorityWarnings = [...slotPriorityWarnings, ...transformRes.warnings];
+    }
+
+    const rewritable = transformRes.activeSegs.find((seg) => seg.transformed && matchesWhitelist(seg.title, whitelistSet));
+    if (rewritable) {
+      skippedSafety.push({
+        slotLabel, startLabel: slotStartLabel, endLabel: slotEndLabel,
+        reason: `变换目标「${rewritable.title}」在可改写白名单中，再次收账会覆盖结果。已保留原指令，请更换目标或调整白名单。`,
+      });
+      priorityWarnings.push(...slotPriorityWarnings);
+      continue;
+    }
+
+    const synthesized = synthesizeSlotTokens(
+      slot,
+      transformRes,
+      defaultDeduped,
+      dayBaseAbs,
+      tokenTitleByCanonical,
+      hasPriorityHints
+    );
+    if (synthesized?.skipReason) {
+      skippedSafety.push({
+        slotLabel, startLabel: slotStartLabel, endLabel: slotEndLabel, reason: synthesized.skipReason,
+      });
+      priorityWarnings.push(...slotPriorityWarnings);
+      continue;
+    }
+    if (!synthesized || (!synthesized.tokens.length && !synthesized.clearedToBlank)) {
+      skippedNoData.push({
+        slotLabel,
+        startLabel: slotStartLabel,
+        endLabel: slotEndLabel,
+        originalRaw: slot.originalRaw,
+      });
+      if (slotPriorityWarnings.length) priorityWarnings.push(...slotPriorityWarnings);
+      continue;
+    }
+
+    const candidateContent = applySlotMutationToDocument(
+      workingContent,
+      curAnalysis,
+      slot,
+      synthesized,
+      dayBaseAbs
+    );
+
+    if (candidateContent === workingContent) {
+      if (slotPriorityWarnings.length) priorityWarnings.push(...slotPriorityWarnings);
+      continue;
+    }
+
+    // 1) Locked-event zero-drift & zero-new-warning safety assertion (Hardship #6 & #17)
+    const safetyCheck = verifySlotSafetyInvariant({
+      beforeParsed: curAnalysis.parsed,
+      candidateContent,
+      date,
+      dayIndex,
+      prior,
+      nextContent: options.nextContent,
+      nextDate,
+      slot,
+    });
+    if (!safetyCheck.ok) {
+      skippedSafety.push({
+        slotLabel,
+        startLabel: slotStartLabel,
+        endLabel: slotEndLabel,
+        reason: safetyCheck.reason,
+      });
+      if (slotPriorityWarnings.length) priorityWarnings.push(...slotPriorityWarnings);
+      continue;
+    }
+
+    // 2) Todo 1:1 completion & active `(T` reminder guard (Hardship #7)
+    const todoCheck = verifyTodoAndReminderGuard(workingContent, candidateContent, date, todoOpts);
+    if (!todoCheck.ok) {
+      skippedTodos.push({
+        slotLabel,
+        startLabel: slotStartLabel,
+        endLabel: slotEndLabel,
+        reason: todoCheck.reason,
+        titles: todoCheck.titles || [],
+      });
+      if (slotPriorityWarnings.length) priorityWarnings.push(...slotPriorityWarnings);
+      continue;
+    }
+
+    // Slot passed every guard: commit into workingContent!
+    if (candidateContent !== workingContent) {
+      workingContent = candidateContent;
+      analysisDirty = true;
+    }
+    if (slotPriorityWarnings.length) priorityWarnings.push(...slotPriorityWarnings);
+    appliedSlots.push({
+      kind: slot.kind,
+      startAbs: slot.startAbs,
+      endAbs: slot.endAbs,
+      originalRaw: slot.originalRaw,
+      startLabel: slotStartLabel,
+      endLabel: slotEndLabel,
+      usedPriorityHints: hasPriorityHints,
+    });
+
+    for (const seg of synthesized.clippedSegs) {
+      const meta = unboundMetaByCanonical.get(seg.title);
+      if (!meta) continue;
+      const cur = unboundTotals.get(seg.title) || { ...meta, durationSec: 0 };
+      cur.durationSec += seg.durationSec;
+      unboundTotals.set(seg.title, cur);
+    }
+  }
+
+  const changed = workingContent !== content;
+  const edits = changed ? computeMinimalDocumentEdits(content, workingContent) : [];
+  const { previewRows, changedHours } = buildPreviewRows(content, workingContent);
+  const unboundItems = [...unboundTotals.values()]
+    .map((u) => ({ ...u, durationMin: Math.max(1, Math.round(u.durationSec / 60)) }))
+    .sort((a, b) => b.durationSec - a.durationSec || a.fallbackTitle.localeCompare(b.fallbackTitle, "zh-CN"));
+
+  let reason = "";
+  if (!changed) {
+    if (targetDescriptors.length === 0) {
+      reason = rewritableItems.length
+        ? `未找到可替换的白名单主事项（${rewritableItems.join("、")}）或空置 int / int{...} 占位。`
+        : "当前白名单为空，且未找到空置 int / int{...} 占位。";
+    } else if (skippedTodos.length || skippedSafety.length) {
+      reason = "所有候选时段均因待办/提醒防撞或安全护栏被跳过。";
+    } else if (skippedNoData.length === targetDescriptors.length) {
+      reason = "候选时段内双端底账暂无活跃记录。";
+    } else {
+      reason = "当前时间轴已与双端底账一致，无需改动。";
+    }
+  }
+
+  return {
+    ok: true,
+    changed,
+    reason,
+    date,
+    path,
+    content: workingContent,
+    edits,
+    changedHours,
+    rewritableItems,
+    ledgerSummary,
+    appliedSlots,
+    priorityWarnings,
+    unboundItems,
+    skippedTodos,
+    skippedSafety,
+    skippedNoData,
+    previewRows,
+  };
+}
+
+module.exports = {
+  DEFAULT_REWRITABLE_ITEMS,
+  parseRewritableItems,
+  sanitizeTimelineName,
+  reconcileDiaryTimeline,
 };
 
   },
@@ -7303,7 +13549,11 @@ function searchDiaries(allDays, criteria = {}) {
     let dayMatchedEventMinutes = 0;
     let dayMatchedEffectiveMinutes = 0;
     let dayMatchedCompanionMinutes = 0;
+    // Coverage slices of one companion are one hit. Legacy dual halves
+    // still count individually, as do repeated equal names in a minute group.
+    const occurrences = new Map();
     for (const ev of matchedEvents) {
+      const owner = ev.fromCompanion && !ev.sourceTitle ? ev.sourceEvent : ev;
       const dur = ev.durationMin || 0;
       const eff =
         typeof ev.effectiveDurationMin === "number"
@@ -7312,20 +13562,19 @@ function searchDiaries(allDays, criteria = {}) {
             ? 0
             : dur;
       const comp = Math.max(0, dur - eff);
+      occurrences.set(owner, (occurrences.get(owner) || 0) + dur);
       dayMatchedEventMinutes += dur;
       dayMatchedEffectiveMinutes += eff;
       dayMatchedCompanionMinutes += comp;
     }
     if (matchedEvents.length > 0) {
       matchedEventDayCount += 1;
-      totalMatchedEventCount += matchedEvents.length;
+      totalMatchedEventCount += occurrences.size;
       totalMatchedEventMinutes += dayMatchedEventMinutes;
       totalMatchedEffectiveMinutes += dayMatchedEffectiveMinutes;
       totalMatchedCompanionMinutes += dayMatchedCompanionMinutes;
-      for (const ev of matchedEvents) {
-        if ((ev.durationMin || 0) > maxSingleEventMinutes) {
-          maxSingleEventMinutes = ev.durationMin || 0;
-        }
+      for (const minutes of occurrences.values()) {
+        maxSingleEventMinutes = Math.max(maxSingleEventMinutes, minutes);
       }
       const ym = day.date.slice(0, 7);
       const bucket = monthlyMap.get(ym) || {
@@ -7336,7 +13585,7 @@ function searchDiaries(allDays, criteria = {}) {
         companionMinutes: 0,
         days: 0,
       };
-      bucket.count += matchedEvents.length;
+      bucket.count += occurrences.size;
       bucket.minutes += dayMatchedEventMinutes;
       bucket.effectiveMinutes += dayMatchedEffectiveMinutes;
       bucket.companionMinutes += dayMatchedCompanionMinutes;
@@ -7355,6 +13604,7 @@ function searchDiaries(allDays, criteria = {}) {
       tags: dayTags,
       matchedTags,
       matchedEvents,
+      matchedEventCount: occurrences.size,
       matchedEventMinutes: dayMatchedEventMinutes,
       matchedEffectiveMinutes: dayMatchedEffectiveMinutes,
       matchedCompanionMinutes: dayMatchedCompanionMinutes,
@@ -7988,7 +14238,7 @@ module.exports = {
   "./core/export.js": function(module, exports, __localRequire) {
 "use strict";
 
-const { formatDuration, formatHHmm, formatDateKey, formatEventDisplayTitle } = __localRequire("./core/parser.js");
+const { formatDuration, formatHHmm, formatDateKey, dateKeyToDayIndex, formatEventDisplayTitle } = __localRequire("./core/parser.js");
 const {
   DEFAULT_CATEGORIES,
   MOOD_COLORS,
@@ -8129,7 +14379,61 @@ function buildDayExportRecord(day, categories) {
   };
 }
 
-function buildMonthExportPayload({ month, monthDays, categories, now = new Date(), todayStr }) {
+// Whitelist on ingestion. Never retain a reference to the original apps,
+// timeline or window titles, even in the embedded machine-readable payload.
+function readScreenLedger(input, month, fileName) {
+  let data = input;
+  if (typeof data === "string") {
+    try { data = JSON.parse(data.replace(/^\uFEFF/, "")); } catch { return null; }
+  }
+  const validSeconds = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 86400;
+  if (data?.schemaVersion !== 1 || !["pc", "mobile"].includes(data.device) ||
+      typeof data.date !== "string" || data.date.length !== 10 ||
+      !data.date.startsWith(month + "-") || dateKeyToDayIndex(data.date) == null ||
+      (fileName && fileName !== data.date + "." + data.device + ".json") ||
+      !validSeconds(data.totalActiveSec) || !Number.isSafeInteger(data.sessionCount) ||
+      data.sessionCount < 0 || !Array.isArray(data.apps)) return null;
+  const apps = [];
+  for (const app of data.apps) {
+    if (typeof app?.id !== "string" || !app.id.trim() || typeof app.name !== "string" ||
+        !validSeconds(app.durationSec)) return null;
+    apps.push({ id: app.id, name: app.name, durationSec: app.durationSec });
+  }
+  return { schemaVersion: 1, date: data.date, device: data.device,
+    totalActiveSec: data.totalActiveSec, sessionCount: data.sessionCount, apps };
+}
+
+function summarizeScreenTime(month, ledgers) {
+  const byDate = new Map();
+  for (const input of ledgers) {
+    const record = readScreenLedger(input, month);
+    if (!record) continue;
+    if (!byDate.has(record.date)) byDate.set(record.date, { date: record.date });
+    byDate.get(record.date)[record.device] = record;
+  }
+  const days = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  const totals = { pc: 0, mobile: 0 };
+  const apps = new Map();
+  for (const day of days) {
+    for (const device of ["pc", "mobile"]) {
+      const record = day[device];
+      if (!record) continue;
+      totals[device] += record.totalActiveSec;
+      for (const app of record.apps) {
+        const key = device + ":" + app.id;
+        if (!apps.has(key)) apps.set(key, { ...app, device, durationSec: 0 });
+        const entry = apps.get(key);
+        if (!entry.name.trim() && app.name.trim()) entry.name = app.name;
+        entry.durationSec += app.durationSec;
+      }
+    }
+  }
+  return { recordedDays: days.length, totalActiveSec: totals.pc + totals.mobile,
+    pcSec: totals.pc, mobileSec: totals.mobile, days,
+    topApps: [...apps.values()].sort((a, b) => b.durationSec - a.durationSec).slice(0, 10) };
+}
+
+function buildMonthExportPayload({ month, monthDays, categories, now = new Date(), todayStr, screenLedgers = [] }) {
   const cats = Array.isArray(categories) && categories.length ? categories : DEFAULT_CATEGORIES;
   const resolvedToday = todayStr || formatDateKey(now);
   const sortedDays = [...(monthDays || [])].sort((a, b) => a.date.localeCompare(b.date));
@@ -8160,6 +14464,7 @@ function buildMonthExportPayload({ month, monthDays, categories, now = new Date(
       keywords: [...(c.keywords || [])],
     })),
     monthSummary: {
+      screenTime: summarizeScreenTime(month, screenLedgers),
       coverage: {
         recordedMinutes: coverage.recordedMinutes,
         capacityMinutes: coverage.capacityMinutes,
@@ -8235,7 +14540,27 @@ function renderMoodPillsHtml(moods) {
 
 function renderMonthReportHtml(payload, enrichedMonthDays = []) {
   const dayByDate = new Map((enrichedMonthDays || []).map((d) => [d.date, d]));
-  const { coverage, allEvents, sleepTracking, mentalTracking } = payload.monthSummary;
+  const { coverage, allEvents, sleepTracking, mentalTracking, screenTime } = payload.monthSummary;
+  const screenByDate = new Map((screenTime?.days || []).map((d) => [d.date, d]));
+  const screenDuration = (sec) => sec > 0 && sec < 60 ? sec + "秒" : formatDuration(sec / 60);
+  const screenBadges = (day) => ["pc", "mobile"].filter((device) => day?.[device]).map((device) =>
+    '<span class="screen-badge mono">' + (device === "pc" ? "电脑 " : "手机 ") +
+    screenDuration(day[device].totalActiveSec) + '</span>').join(" ");
+  const screenOverview = screenTime?.recordedDays ? [
+    '<section class="card screen-overview"><h2>屏幕时间</h2><div class="kpi-grid">',
+    ...[["双端合计", screenDuration(screenTime.totalActiveSec)], ["已记屏幕天数", screenTime.recordedDays + " 天"],
+      ["电脑", screenDuration(screenTime.pcSec)], ["手机", screenDuration(screenTime.mobileSec)]]
+      .map(([label, value]) => '<div class="metric"><span>' + label + '</span><strong class="mono">' + value + '</strong></div>'),
+    '</div><p class="muted">按设备累加，同时使用两台设备会分别计时。包含未写日记的日期。</p>',
+    '<div class="screen-apps">',
+    ...screenTime.topApps.map((app) => '<div class="legend-row"><span>' + escapeXml(app.name || app.id) +
+      ' <small class="muted">' + (app.device === "pc" ? "电脑" : "手机") + '</small></span><strong class="mono">' +
+      screenDuration(app.durationSec) + '</strong></div>'),
+    '</div><details><summary>每日屏幕时间</summary>',
+    ...screenTime.days.map((day) => '<div class="legend-row"><span class="mono">' + escapeXml(day.date) +
+      '</span><span>' + screenBadges(day) + '</span></div>'),
+    '</details></section>',
+  ].join("") : "";
   const donutSvg = renderDonutSvg(
     coverage.categorySummary,
     "本月已记",
@@ -8344,6 +14669,7 @@ function renderMonthReportHtml(payload, enrichedMonthDays = []) {
             `<span class="day-meta">已记 <strong class="mono">${escapeXml(formatDuration(day.coverage.recordedMinutes))}</strong> · ` +
             `实睡 <strong class="mono">${escapeXml(formatDuration(day.sleep.wearableSleepMin))}</strong> · ` +
             `字数 <strong class="mono">${escapeXml(day.bodyWordCount == null ? "--" : String(day.bodyWordCount))}</strong></span>` +
+            screenBadges(screenByDate.get(day.date)) +
             `<span class="day-mood">${renderMoodPillsHtml(day.mood ? [day.mood] : [])}</span>` +
             `</summary>` +
             `<div class="day-body">` +
@@ -8437,6 +14763,11 @@ td.mood-cell { white-space: normal; }
 .mood.is-mint { --tone: rgba(110, 173, 142, 0.24); }
 .mood.is-peach { --tone: rgba(210, 154, 132, 0.25); }
 .day-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
+.screen-overview p, .screen-overview details { margin: 10px 0 0; font-size: 13px; }
+.screen-overview summary { cursor: pointer; color: var(--accent); }
+.screen-overview .legend-row { padding: 4px 0; overflow-wrap: anywhere; }
+.screen-apps { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 2px 24px; }
+.screen-badge { display: inline-block; padding: 1px 7px; border-radius: 12px; color: var(--accent); background: rgba(65, 138, 190, .1); font-size: 12px; white-space: nowrap; }
 .day-summary { cursor: pointer; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; list-style: none; }
 .day-date { font-weight: 600; }
 .day-meta { font-size: 13px; color: var(--muted); }
@@ -8471,6 +14802,8 @@ td.mood-cell { white-space: normal; }
     <div class="metric"><span>本月已记时长</span><strong class="mono">${escapeXml(formatDuration(coverage.recordedMinutes))}</strong></div>
     <div class="metric"><span>日均实睡 / 总字数</span><strong class="mono">${escapeXml(formatDuration(sleepTracking.means.wearableSleepMin))} / ${escapeXml(mentalTracking.totals.bodyWordCount == null ? "--" : String(mentalTracking.totals.bodyWordCount))}</strong></div>
   </section>
+
+  ${screenOverview}
 
   <section class="card">
     <h2>本月分类耗时</h2>
@@ -8542,6 +14875,7 @@ module.exports = {
   MONTH_REPORT_FOLDER,
   formatLocalIsoTimestamp,
   serializeSafeJsonForHtml,
+  readScreenLedger,
   buildMonthExportPayload,
   renderMonthReportHtml,
 };
@@ -8558,7 +14892,6 @@ const {
   findTimelineSection,
   extractHourLines,
   resolveTimelinePairs,
-  extractMainTitle,
   tokenizeHourLineWithSpans,
   extractFrontmatter,
   formatDateKey,
@@ -8576,7 +14909,14 @@ const HOUR_MARK = Decoration.mark({ class: "tj-hour-gutter" });
 const RE_MONTH_INDEX_NAME = /^(?:\d{4}-\d{2}-00\s*)?月索引$/;
 const RE_MONTH_DAY_LINE = /^(0[1-9]|[12]\d|3[01])(?=$|[\s:：;；])/;
 const TOKEN_MARKS = Object.fromEntries([
-  "tj-time-actual", "tj-time-plan", "tj-inline-tag", "tj-title-classified", "tj-title-unclassified", "tj-companion-plus",
+  "tj-time-actual",
+  "tj-time-plan",
+  "tj-inline-tag",
+  "tj-title-classified",
+  "tj-title-unclassified",
+  "tj-time-plan tj-title-classified",
+  "tj-time-plan tj-title-unclassified",
+  "tj-companion-plus",
 ].map((cls) => [cls, Decoration.mark({ class: cls })]));
 const PLAN_MARK = TOKEN_MARKS["tj-time-plan"];
 const REMINDER_MARK = Decoration.mark({ class: "tj-task-reminder" });
@@ -8617,12 +14957,15 @@ class CountdownBadge extends WidgetType {
   }
 }
 
-function getDocumentLines(doc) {
+function getDocumentText(doc) {
+  if (typeof doc.toString === "function" && doc.toString !== Object.prototype.toString) {
+    return doc.toString();
+  }
   const arr = [];
   for (let i = 1; i <= doc.lines; i++) {
     arr.push(doc.line(i).text);
   }
-  return arr;
+  return arr.join("\n");
 }
 
 function stripYamlInlineComment(raw) {
@@ -8737,48 +15080,75 @@ function isMonthIndexDocument(fileOrPath, fm) {
   return hasMonthIndexTag(fm);
 }
 
-function getPairedPlanTokenSpans(tok) {
-  const titleFrom = tok.span.from;
-  const titleTo = titleFrom + tok.title.length;
-  const mainTitleSpan = { from: titleFrom, to: titleFrom + extractMainTitle(tok.title).length };
-  let cursor = titleTo;
-  let planSpan = null;
-  if (tok.planRaw) {
-    planSpan = { from: cursor, to: cursor + tok.planRaw.length };
-    cursor += tok.planRaw.length;
-  }
-  let tagSpan = null;
-  if (tok.tagRaw) {
-    tagSpan = { from: cursor, to: cursor + tok.tagRaw.length };
-  }
-  return { mainTitleSpan, planSpan, tagSpan };
-}
-
-function timelineTokenSpans(row, categories, crossHourPairs, upPairs) {
+function timelineTokenSpans(row, categories, crossHourPairs, upPairs, resolvedTitles = null) {
   const spans = [];
   const add = (span, cls) => {
     if (span && span.to > span.from) spans.push({ ...span, cls });
   };
+  const addTitleHighlight = (item, resolvedTitle) => {
+    const cls = classifyEventTitle(resolvedTitle, null, categories, false);
+    const titleCls = cls.classified ? "tj-title-classified" : "tj-title-unclassified";
+    const highlightFull =
+      cls.matchScope === "exact-sub" ||
+      cls.matchScope === "exact-sub2" ||
+      cls.matchScope === "unclassified-sub2";
+    if (item.varRefSpan && item.varRefSpan.to > item.varRefSpan.from) {
+      add(item.varRefSpan, "tj-time-plan " + titleCls);
+      if (highlightFull && item.titleSpan && item.titleSpan.to > item.varRefSpan.to) {
+        add({ from: item.varRefSpan.to, to: item.titleSpan.to }, titleCls);
+      }
+      return;
+    }
+    const targetSpan = highlightFull ? (item.titleSpan || item.mainTitleSpan) : (item.mainTitleSpan || item.titleSpan);
+    add(targetSpan, titleCls);
+  };
   const addPartSpans = (part, refTarget) => {
     const title = part.mainTitleSpan || part.titleSpan;
     if (title && title.to > title.from) {
-      const category =
-        part.inlineCategory ||
-        upPairs.byRefToken.get(refTarget)?.inlineCategory ||
-        crossHourPairs.byRefToken?.get(refTarget)?.inlineCategory ||
-        upPairs.byPlanToken.get(refTarget)?.inlineCategory ||
-        crossHourPairs.byPlanToken.get(refTarget)?.inlineCategory ||
-        upPairs.byPlanToken.get(refTarget)?.refToken?.inlineCategory ||
-        crossHourPairs.byPlanToken.get(refTarget)?.refToken?.inlineCategory ||
-        null;
-      const cls = classifyEventTitle(part.title, category, categories, false);
-      add(title, cls.classified ? "tj-title-classified" : "tj-title-unclassified");
+      if (part.minuteSpans?.length) {
+        for (const item of part.minuteSpans) {
+          const resolvedTitle = (item.item && resolvedTitles?.get(item.item)) || item.title;
+          addTitleHighlight(item, resolvedTitle);
+          add(item.varDefSpan, "tj-time-plan");
+          if (item.durationSpan) {
+            add(item.tagSpan, "tj-inline-tag");
+            add(item.durationSpan, "tj-time-actual");
+          }
+        }
+      } else {
+        const resolvedTitle =
+          upPairs.byRefToken.get(refTarget)?.title ||
+          crossHourPairs.byRefToken?.get(refTarget)?.title ||
+          resolvedTitles?.get(refTarget) ||
+          part.title;
+        addTitleHighlight(part, resolvedTitle);
+      }
     }
+    add(part.varDefSpan, "tj-time-plan");
     add(part.markerSpan || part.upRefSpan || part.downRefSpan, "tj-time-plan");
     add(part.planSpan, "tj-time-plan");
     add(part.tagSpan, "tj-inline-tag");
   };
   for (const tok of row.tokens) {
+    if (tok.isReconcilePlaceholder || tok.isBareInt) {
+      add(
+        tok.actualSpan || { from: tok.span.from, to: tok.span.from + (tok.actualRaw || "int").length },
+        "tj-time-actual"
+      );
+      if (tok.opSpans?.length) {
+        for (const os of tok.opSpans) {
+          add(os, "tj-time-plan");
+        }
+      }
+      if (tok.hintSpans?.length) {
+        for (const hs of tok.hintSpans) {
+          const resolvedTitle = (hs.entry && resolvedTitles?.get(hs.entry)) || hs.title;
+          addTitleHighlight(hs, resolvedTitle);
+          add(hs.varDefSpan, "tj-time-plan");
+        }
+      }
+      continue;
+    }
     if (crossHourPairs.byBareToken.has(tok)) {
       add(tok.span, "tj-time-actual");
       continue;
@@ -8797,7 +15167,7 @@ function timelineTokenSpans(row, categories, crossHourPairs, upPairs) {
       continue;
     }
     const paired = crossHourPairs.byPlanToken.has(tok) || upPairs.byPlanToken.has(tok);
-    const parts = paired ? getPairedPlanTokenSpans(tok) : tok;
+    const parts = paired ? tok.pairedSpans : tok;
     add(parts.actualSpan, "tj-time-actual");
     addPartSpans({ ...tok, ...parts }, tok);
     if (tok.companions?.length) {
@@ -8819,8 +15189,8 @@ function createTimelineEditorExtension(getCategories, callbacks) {
   function buildDecorations(view) {
     const builder = new RangeSetBuilder();
     const doc = view.state.doc;
-    const allLines = getDocumentLines(doc);
-    const fm = extractFrontmatter(allLines.join("\n"));
+    const fm = extractFrontmatter(getDocumentText(doc));
+    const allLines = fm.lines;
     const section = findTimelineSection(allLines, fm.unclosed ? allLines.length - 1 : fm.endLine);
     const taskLines = new Set(section.taskLines);
     const parsedHourLines = extractHourLines(allLines, section);
@@ -8829,10 +15199,18 @@ function createTimelineEditorExtension(getCategories, callbacks) {
     const filename = editorInfoField ? view.state.field(editorInfoField, false)?.file?.basename : null;
     const diaryDate = [filename, fm.props.date, today].find((date) => dateKeyToDayIndex(date) != null);
     const prior = typeof getPriorForDate === "function" ? getPriorForDate(diaryDate) : undefined;
-    const { downPairs: crossHourPairs, upPairs } = resolveTimelinePairs(parsedHourLines, {
+    const { downPairs: crossHourPairs, upPairs, resolvedTitles } = resolveTimelinePairs(parsedHourLines, {
       date: diaryDate,
       prior,
     });
+    // Pre-scan all task lines across the full document so top-of-file variable definitions remain
+    // available even when scrolled out of the editor viewport.
+    const taskByLine = new Map();
+    const taskVarMap = new Map();
+    for (const lineIdx of section.taskLines) {
+      const parsedTask = parseTaskLine(allLines[lineIdx], diaryDate, lineIdx, taskVarMap);
+      if (parsedTask) taskByLine.set(lineIdx, parsedTask);
+    }
     const isMonthIndex = !section.found && !fm.unclosed && isMonthIndexDocument(filename, fm);
 
     const categories = typeof getCategories === "function" ? getCategories() : [];
@@ -8847,7 +15225,7 @@ function createTimelineEditorExtension(getCategories, callbacks) {
         const zeroIdx = line.number - 1;
         if (!seen.has(line.number)) {
           seen.add(line.number);
-          const task = taskLines.has(zeroIdx) && parseTaskLine(line.text, diaryDate);
+          const task = taskLines.has(zeroIdx) && (taskByLine.get(zeroIdx) || parseTaskLine(line.text, diaryDate));
           if (task) {
             if (task.status === "-") {
               items.push({ from: line.from, to: line.from, deco: CROSSED_LINE, order: 0 });
@@ -8887,6 +15265,12 @@ function createTimelineEditorExtension(getCategories, callbacks) {
                 items.push({ from: to, to, deco: Decoration.widget({ widget, side: -1 }), order: 1 });
               }
             }
+            if (task.varRefSpan) {
+              items.push({ from: line.from + task.varRefSpan.from, to: line.from + task.varRefSpan.to, deco: PLAN_MARK, order: 2 });
+            }
+            if (task.varDefSpan) {
+              items.push({ from: line.from + task.varDefSpan.from, to: line.from + task.varDefSpan.to, deco: PLAN_MARK, order: 2 });
+            }
             if (task.planSpan) {
               items.push({ from: line.from + task.planSpan.from, to: line.from + task.planSpan.to, deco: PLAN_MARK, order: 2 });
             }
@@ -8912,7 +15296,7 @@ function createTimelineEditorExtension(getCategories, callbacks) {
               deco: HOUR_MARK,
               order: 1,
             });
-            for (const span of timelineTokenSpans(parsedLine, categories, crossHourPairs, upPairs)) {
+            for (const span of timelineTokenSpans(parsedLine, categories, crossHourPairs, upPairs, resolvedTitles)) {
               items.push({
                 from: line.from + span.from,
                 to: line.from + span.to,
@@ -8948,7 +15332,13 @@ function createTimelineEditorExtension(getCategories, callbacks) {
             (tr) => typeof tr.isUserEvent === "function" && tr.isUserEvent("set")
           );
           if (hasEditorInfoField) {
-            onDocChange?.({ file: info?.file, view: info, doc: update.state.doc, isExternalSet });
+            onDocChange?.({
+              file: info?.file,
+              view: info,
+              doc: update.state.doc,
+              beforeDoc: update.startState?.doc,
+              isExternalSet,
+            });
           }
         }
         if (update.selectionSet && hasEditorInfoField && !(update.docChanged && isExternalSet)) {
@@ -9007,7 +15397,7 @@ function decorateReadingParagraph(p, categories, sectionInfo, options = {}) {
       ? options
       : { prior: options || undefined };
   const diaryDate = pairOpts.date || (dateKeyToDayIndex(fm.props.date) != null ? fm.props.date : undefined);
-  const { downPairs: crossHourPairs, upPairs } = resolveTimelinePairs(fullHourLines, {
+  const { downPairs: crossHourPairs, upPairs, resolvedTitles } = resolveTimelinePairs(fullHourLines, {
     ...pairOpts,
     date: diaryDate,
   });
@@ -9025,7 +15415,7 @@ function decorateReadingParagraph(p, categories, sectionInfo, options = {}) {
     // Walk character offsets cleanly to preserve exact spacing
     const spans = [];
     spans.push({ ...parsedLine.hourSpan, cls: "tj-hour-gutter" });
-    spans.push(...timelineTokenSpans(parsedLine, categories, crossHourPairs, upPairs));
+    spans.push(...timelineTokenSpans(parsedLine, categories, crossHourPairs, upPairs, resolvedTitles));
     spans.sort((a, b) => a.from - b.from);
 
     let cursor = 0;
@@ -9118,7 +15508,6 @@ module.exports = {
 const { ItemView, Notice } = require("obsidian");
 const {
   formatDateKey,
-  extractMainTitle,
   stripTrailingLinkMarker,
   formatEventDisplayTitle,
   formatHHmm,
@@ -9126,6 +15515,7 @@ const {
   dateKeyToDayIndex,
 } = __localRequire("./core/parser.js");
 const {
+  normalizeHierarchyTitle,
   aggregateRange,
   getWeekBounds,
   buildWeekTracking,
@@ -9155,6 +15545,7 @@ const {
 const VIEW_TYPE_TIMELINE = "obsidian-journal-timeline-view";
 const WEEKDAY_MON_FIRST = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 const SEARCH_PAGE_SIZE = 50;
+const DICT_PREVIEW_LIMIT = 6;
 
 function appendHighlightedText(parentEl, text, matcher) {
   const str = String(text || "");
@@ -9260,13 +15651,10 @@ function mountDayTimeline(card, box, day, options = {}) {
     if (!p || p.segment || !p.gap) return null;
     const min = p.exactMin;
     return (
-      anchors.find(
-        (item) =>
-          item.startMin >= p.gap.startMin &&
-          item.endMin <= p.gap.endMin &&
-          min >= item.startMin &&
-          min <= item.endMin
-      ) || null
+      anchors.find((item) => item.startMin === p.gap.startMin && item.endMin === p.gap.endMin) ||
+      anchors.find((item) => item.startMin <= p.gap.startMin && item.endMin >= p.gap.endMin) ||
+      anchors.find((item) => min >= item.startMin && min < item.endMin) ||
+      null
     );
   };
   box.tabIndex = 0;
@@ -9278,12 +15666,16 @@ function mountDayTimeline(card, box, day, options = {}) {
 
   const DESKTOP_HOVER_PAD_X = 28;
   const DESKTOP_HOVER_PAD_Y = 24;
+  const headerEl = card.querySelector?.(".tj-card-head") || null;
   let current = null, currentGapAnchor = null, captured = null, touchId = null, timer = null;
   let activeTouch = false, desktopHovering = false, downPoint = null, inserting = false;
   let lastTipTouchMode = false;
   const doc = box.ownerDocument;
   const win = doc.defaultView;
 
+  function isHeaderTarget(target) {
+    return Boolean(target?.closest?.(".tj-card-head, button, a, input, select, textarea"));
+  }
   function checkDesktopDrag(e) {
     if (downPoint && Math.hypot(e.clientX - downPoint.clientX, e.clientY - downPoint.clientY) > 6) {
       downPoint = null;
@@ -9291,17 +15683,20 @@ function mountDayTimeline(card, box, day, options = {}) {
   }
   function isInDesktopHoverZone(clientX, clientY) {
     const r = card.getBoundingClientRect();
+    const topBound = headerEl ? headerEl.getBoundingClientRect().bottom : r.top - DESKTOP_HOVER_PAD_Y;
     return (
       clientX >= r.left - DESKTOP_HOVER_PAD_X &&
       clientX <= r.right + DESKTOP_HOVER_PAD_X &&
-      clientY >= r.top - DESKTOP_HOVER_PAD_Y &&
+      clientY >= topBound &&
       clientY <= r.bottom + DESKTOP_HOVER_PAD_Y
     );
   }
   function onDocPointerMove(e) {
     if (e.pointerType === "touch" || touchId != null) return;
     checkDesktopDrag(e);
-    if (captured != null || isInDesktopHoverZone(e.clientX, e.clientY)) {
+    if (captured != null) {
+      track(e);
+    } else if (!isHeaderTarget(e.target) && isInDesktopHoverZone(e.clientX, e.clientY)) {
       track(e);
     } else {
       hide();
@@ -9464,6 +15859,10 @@ function mountDayTimeline(card, box, day, options = {}) {
   }
   function enterDesktopHover(e) {
     if (e.pointerType === "touch" || touchId != null) return;
+    if (captured == null && (isHeaderTarget(e.target) || !isInDesktopHoverZone(e.clientX, e.clientY))) {
+      hide();
+      return;
+    }
     checkDesktopDrag(e);
     if (desktopHovering) return;
     startDesktopHover();
@@ -9473,6 +15872,10 @@ function mountDayTimeline(card, box, day, options = {}) {
   listenCard("pointermove", enterDesktopHover);
   listenCard("pointerdown", (e) => {
     if (e.pointerType === "touch" || e.button !== 0) return;
+    if (isHeaderTarget(e.target) || !isInDesktopHoverZone(e.clientX, e.clientY)) {
+      hide();
+      return;
+    }
     startDesktopHover();
     downPoint = isInsideSvg(e) ? { clientX: e.clientX, clientY: e.clientY } : null;
     try { card.setPointerCapture(e.pointerId); } catch { /* Ignore synthetic events. */ }
@@ -9557,9 +15960,22 @@ function mountDayTimeline(card, box, day, options = {}) {
       activeTouch && !tip.hidden && current && !current.segment && currentGapAnchor
         ? currentGapAnchor
         : null;
+    const dropBlockedMiddleGap =
+      !dropAnchor &&
+      activeTouch &&
+      !tip.hidden &&
+      current &&
+      !current.segment &&
+      current.gap &&
+      current.gap.startMin > 0 &&
+      current.gap.endMin < 1440
+        ? current.gap
+        : null;
     reset();
     if (dropAnchor) {
       invokeGapClick({ startMin: dropAnchor.startMin, endMin: dropAnchor.endMin }, dropAnchor);
+    } else if (dropBlockedMiddleGap) {
+      invokeGapClick({ startMin: dropBlockedMiddleGap.startMin, endMin: dropBlockedMiddleGap.endMin }, null);
     }
   });
   listen("touchcancel", reset);
@@ -9817,6 +16233,7 @@ class TimelineStatsView extends ItemView {
     this._renderCleanups = new Set();
     this._lastRenderToday = null;
     this._searchState = null;
+    this._expandedDictCats = new Set();
   }
 
   ensureSearchState(todayStr) {
@@ -9874,11 +16291,35 @@ class TimelineStatsView extends ItemView {
     }
 
     const seq = ++this._renderSeq;
+    const todayStr = formatDateKey(new Date());
+
+    if (this.mode === "dict") {
+      if (
+        this._lastRenderToday &&
+        this._lastRenderToday !== todayStr &&
+        this.anchorDate === this._lastRenderToday
+      ) {
+        this.anchorDate = todayStr;
+      }
+      this._lastRenderToday = todayStr;
+      this.clearInteractions();
+      const offscreen = document.createElement("div");
+      this.renderHeader(offscreen, todayStr);
+      this.renderDictionaryView(offscreen);
+      if (seq !== this._renderSeq) return;
+      const frag = document.createDocumentFragment();
+      while (offscreen.firstChild) {
+        frag.appendChild(offscreen.firstChild);
+      }
+      container.empty();
+      container.addClass("tj-view-root");
+      container.appendChild(frag);
+      return;
+    }
 
     const allDays = await this.plugin.loadAllEnrichedDays();
     if (seq !== this._renderSeq) return;
 
-    const todayStr = formatDateKey(new Date());
     if (!this.anchorDate) {
       // Prefer currently open diary date, then today if present, otherwise latest diary in vault
       const activeDiaryDate =
@@ -9904,7 +16345,7 @@ class TimelineStatsView extends ItemView {
     this.clearInteractions();
     const offscreen = document.createElement("div");
     this.renderHeader(offscreen, todayStr);
-    if (this.mode !== "dict" && this.mode !== "search") {
+    if (this.mode !== "search") {
       this.renderQuickBar(offscreen, todayStr);
     }
 
@@ -9914,10 +16355,8 @@ class TimelineStatsView extends ItemView {
       this.renderWeekView(offscreen, allDays);
     } else if (this.mode === "month") {
       this.renderMonthView(offscreen, allDays);
-    } else if (this.mode === "search") {
-      this.renderSearchView(offscreen, allDays, todayStr);
     } else {
-      this.renderDictionaryView(offscreen);
+      this.renderSearchView(offscreen, allDays, todayStr);
     }
 
     if (seq !== this._renderSeq) return;
@@ -9947,6 +16386,9 @@ class TimelineStatsView extends ItemView {
         text: tab.label,
       });
       btn.addEventListener("click", () => {
+        if (tab.id === "dict" && this.mode !== "dict") {
+          this._expandedDictCats.clear();
+        }
         this.mode = tab.id;
         this.render();
       });
@@ -10169,11 +16611,23 @@ class TimelineStatsView extends ItemView {
 
     const agg = aggregateRange([day], this.plugin.settings.categories);
 
-    // 1. Warnings (if any)
-    if (day.warnings && day.warnings.length > 0) {
-      const warnCard = container.createDiv({ cls: "tj-card tj-warn-card" });
-      warnCard.createDiv({ cls: "tj-card-title", text: `解析提示（${day.warnings.length}）` });
-      for (const w of day.warnings) {
+    // 1. Pending `int` time-range hints & syntax warnings (if any)
+    const warnings = day.warnings || [];
+    const intHints = day.intHints || [];
+    if (warnings.length > 0 || intHints.length > 0) {
+      const totalItems = warnings.length + intHints.length;
+      const warnCard = container.createDiv({
+        cls: warnings.length > 0 ? "tj-card tj-warn-card" : "tj-card tj-hint-card",
+      });
+      warnCard.createDiv({ cls: "tj-card-title", text: `解析提示（${totalItems}）` });
+      for (const h of intHints) {
+        const hourLabel = h.hour != null ? `${String(h.hour).padStart(2, "0")} 点` : "时间轴";
+        warnCard.createDiv({
+          cls: "tj-hint-item",
+          text: `${hourLabel}「${h.raw}」：${h.reason}`,
+        });
+      }
+      for (const w of warnings) {
         const dayPrefix = w.date && w.date !== day.date ? "前日 " : "";
         const hourLabel =
           w.hour != null ? `${dayPrefix}${String(w.hour).padStart(2, "0")} 点` : "时间轴";
@@ -10187,9 +16641,23 @@ class TimelineStatsView extends ItemView {
     // 2. 24-hour SVG timeline bar (two 12-hour rows for crisp mobile/sidebar legibility)
     const dayCoverage = buildCoverageDonut([day]);
     const barCard = container.createDiv({ cls: "tj-card tj-timeline-card" });
-    barCard.createDiv({
+    const barHead = barCard.createDiv({ cls: "tj-card-head" });
+    barHead.createDiv({
       cls: "tj-card-title",
       text: `24 小时时间轴（已记 ${formatDuration(dayCoverage.recordedMinutes)}）`,
+    });
+    const reconcileBtn = barHead.createEl("button", {
+      cls: "tj-link-btn tj-reconcile-trigger",
+      text: "一键收账",
+    });
+    reconcileBtn.setAttr("title", `依据双端屏幕底账预览并细化 ${day.date} 时间轴`);
+    reconcileBtn.addEventListener("click", async () => {
+      reconcileBtn.disabled = true;
+      try {
+        await this.plugin.openReconcilePreviewForDate(day.date);
+      } finally {
+        reconcileBtn.disabled = false;
+      }
     });
     const svgBox = barCard.createDiv({ cls: "tj-svg-wrap tj-timeline-control" });
     svgBox.innerHTML = renderDayTimelineSvg(day);
@@ -10887,7 +17355,7 @@ class TimelineStatsView extends ItemView {
         if (item.matchedEvents.length > 0) {
           head.createSpan({
             cls: "tj-mono tj-muted tj-search-entry-sum",
-            text: `${formatEffAndComp(item.matchedEventMinutes, item.matchedEffectiveMinutes, item.matchedCompanionMinutes)} (${item.matchedEvents.length}次)`,
+            text: `${formatEffAndComp(item.matchedEventMinutes, item.matchedEffectiveMinutes, item.matchedCompanionMinutes)} (${item.matchedEventCount}次)`,
           });
         }
         if (item.tags.length > 0) {
@@ -10977,18 +17445,41 @@ class TimelineStatsView extends ItemView {
         await this.render();
       });
 
+      const keywords = cat.keywords || [];
+      const catKey = cat.id || cat.name;
+      const hasOverflow = keywords.length > DICT_PREVIEW_LIMIT;
+      if (!hasOverflow) {
+        this._expandedDictCats.delete(catKey);
+      }
+
       titleWrap.createSpan({ cls: "tj-dict-cat-name", text: cat.name });
       titleWrap.createSpan({
         cls: "tj-muted tj-dict-count",
-        text: `${(cat.keywords || []).length} 项`,
+        text: `${keywords.length} 项`,
       });
 
+      const headCollapseBtn = hasOverflow
+        ? head.createEl("button", {
+            cls: "tj-dict-head-toggle",
+            text: "收起",
+            type: "button",
+          })
+        : null;
+
       const tagsWrap = card.createDiv({ cls: "tj-dict-tags" });
-      const keywords = cat.keywords || [];
-      if (keywords.length === 0) {
-        tagsWrap.createSpan({ cls: "tj-muted tj-dict-empty", text: "暂无绑定事项" });
-      } else {
-        for (const kw of keywords) {
+      const renderTags = () => {
+        tagsWrap.empty();
+        if (keywords.length === 0) {
+          tagsWrap.createSpan({ cls: "tj-muted tj-dict-empty", text: "暂无绑定事项" });
+          return;
+        }
+        const isExpanded = hasOverflow && this._expandedDictCats.has(catKey);
+        if (headCollapseBtn) {
+          headCollapseBtn.style.display = isExpanded ? "" : "none";
+          headCollapseBtn.setAttr("aria-expanded", isExpanded ? "true" : "false");
+        }
+        const visibleKeywords = isExpanded ? keywords : keywords.slice(0, DICT_PREVIEW_LIMIT);
+        for (const kw of visibleKeywords) {
           const tag = tagsWrap.createSpan({ cls: "tj-dict-tag" });
           tag.style.borderColor = cat.color;
           tag.createSpan({ text: kw });
@@ -11017,7 +17508,33 @@ class TimelineStatsView extends ItemView {
             );
           });
         }
+        if (hasOverflow) {
+          const hiddenCount = keywords.length - DICT_PREVIEW_LIMIT;
+          const toggleBtn = tagsWrap.createEl("button", {
+            cls: "tj-dict-toggle" + (isExpanded ? " is-expanded" : ""),
+            text: isExpanded ? "收起" : `展开其余 ${hiddenCount} 项`,
+            type: "button",
+          });
+          toggleBtn.setAttr("aria-expanded", isExpanded ? "true" : "false");
+          toggleBtn.addEventListener("click", () => {
+            if (this._expandedDictCats.has(catKey)) {
+              this._expandedDictCats.delete(catKey);
+            } else {
+              this._expandedDictCats.add(catKey);
+            }
+            renderTags();
+          });
+        }
+      };
+
+      if (headCollapseBtn) {
+        headCollapseBtn.addEventListener("click", () => {
+          this._expandedDictCats.delete(catKey);
+          renderTags();
+        });
       }
+
+      renderTags();
 
       const addRow = card.createDiv({ cls: "tj-dict-add-row" });
       const input = addRow.createEl("input", {
@@ -11030,7 +17547,7 @@ class TimelineStatsView extends ItemView {
         text: "+ 添加",
       });
       const doAdd = async () => {
-        const val = extractMainTitle(stripTrailingLinkMarker(input.value.trim()).cleanPrefix);
+        const val = normalizeHierarchyTitle(stripTrailingLinkMarker(input.value.trim()).cleanPrefix);
         if (!val) return;
         const { previousCategoryId } = await this.plugin.classifyTitlePermanently(
           cat.id,
@@ -11193,10 +17710,9 @@ module.exports = {
   "./plugin/main.js": function(module, exports, __localRequire) {
 "use strict";
 
-const { Plugin, PluginSettingTab, Setting, Notice, MarkdownView, Platform } = require("obsidian");
+const { Plugin, PluginSettingTab, Setting, Notice, MarkdownView, Platform, Modal } = require("obsidian");
 const {
   extractTimelineMedLabel,
-  extractPrevDayCarry,
   extractPrevDayCarryChain,
   applyBodyTimestamp,
   dateKeyToDayIndex,
@@ -11206,6 +17722,7 @@ const {
   computeMedListLabel,
   buildTimelineSectionLines,
   formatDateKey,
+  formatDuration,
   parseMultiDayLogs,
   applyQuickTimeInsert,
   applyGapIntInsert,
@@ -11218,7 +17735,10 @@ const {
 } = __localRequire("./core/parser.js");
 const {
   DEFAULT_CATEGORIES,
-  migrateLegacyCategories,
+  CATEGORY_DICT_PATH,
+  categoryTimestamp,
+  normalizeCategories,
+  CategoryDictionarySync,
   findExactKeywordCategoryId,
   addKeywordPermanently,
   removeKeywordPermanently,
@@ -11230,9 +17750,16 @@ const {
 } = __localRequire("./core/stats.js");
 const {
   MONTH_REPORT_FOLDER,
+  readScreenLedger,
   buildMonthExportPayload,
   renderMonthReportHtml,
 } = __localRequire("./core/export.js");
+const {
+  isScreenTimeLedgerPath,
+  parseScreenLedgerTimeline,
+  createScreenLedgerTransformer,
+} = __localRequire("./core/screentime.js");
+const { reconcileDiaryTimeline } = __localRequire("./core/reconcile.js");
 const {
   hasEditorInfoField,
   refreshTimelineDecorationsEffect,
@@ -11248,9 +17775,9 @@ const {
   buildTodayTaskLines,
   addMonthTasks,
   planSnapshot,
+  mergePlanSnapshots,
   reconcilePlans,
   sortTimelineHourLines,
-  todoCompletionSnapshot,
   reconcilePendingWithDocument,
   reconcileTodoAutoComplete,
   reconcileAutoCompleteAfterEdits,
@@ -11264,22 +17791,27 @@ const WEEKDAY_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", 
 const RE_DIARY_BASENAME = /^\d{4}-\d{2}-\d{2}$/;
 const RE_MONTH_KEY = /^\d{4}-(0[1-9]|1[0-2])$/;
 const RE_QUIET_TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
-const RE_HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
-const RE_OLD_CHORES_COLOR = /^#b8b1a6$/i;
-const NEW_CHORES_COLOR = "#786E65";
+const RE_BINDING_PATH = /^屏幕时间\/item-bindings(?:\.(?:pc|mobile))?\.json$/i;
 const PREV_DAY_CARRY_MAX_DAYS = 7;
+
+function isScreenTimeBindingPath(relPath) {
+  return RE_BINDING_PATH.test(normalizeRelPath(relPath));
+}
+
+function isInScreenTimeDir(relPath) {
+  const segments = normalizeRelPath(relPath).split("/").filter(Boolean);
+  return segments.some((seg) => seg === "屏幕时间");
+}
+
+function formatUpdatedAtClock(isoStr) {
+  const m = /T(\d{2}:\d{2})/.exec(String(isoStr || ""));
+  return m ? m[1] : "";
+}
 const LATE_HISTORY_CLOSE_DELAY_MS = 5000;
 const TODO_REMINDER_SYNC_DELAY_MS = 2000;
 const JOURNAL_REMINDER_SYNC_DELAY_MS = 2500;
 const AUTO_COMPLETE_DELAY_MS = 60 * 1000;
 const PENDING_AUTO_COMPLETE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-
-function upgradeCategoryColor(id, color) {
-  if (id === "chores" && typeof color === "string" && RE_OLD_CHORES_COLOR.test(color)) {
-    return NEW_CHORES_COLOR;
-  }
-  return color;
-}
 
 function hasParentDirSegment(relPath) {
   return normalizeRelPath(relPath).split("/").some((seg) => seg === "..");
@@ -11307,13 +17839,13 @@ function hasCarryContent(carry) {
 function cloneDefaultSettings() {
   return {
     diaryFolder: "日记",
+    rewritableItems: "电脑, 手机",
     hourlyReminder: true,
     doNotDisturb: false,
     quietStart: "23:00",
     quietEnd: "08:00",
     categories: DEFAULT_CATEGORIES.map((c) => ({
       ...c,
-      color: upgradeCategoryColor(c.id, c.color),
       keywords: [...c.keywords],
     })),
   };
@@ -11350,6 +17882,17 @@ class TimelineSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         })
       );
+
+    new Setting(containerEl)
+      .setName("可改写事项字段")
+      .setDesc("供时间轴一键收账识别的可细化占位主事项名称，多项用中文或英文逗号分隔；留空则仅替换空置 int 与 int{...} 占位")
+      .addText((text) => {
+        text.inputEl.addClass("tj-rewritable-items");
+        text.setValue(this.plugin.settings.rewritableItems).onChange(async (value) => {
+          this.plugin.settings.rewritableItems = value;
+          await this.plugin.saveSettings({ skipViewRefresh: true });
+        });
+      });
 
     new Setting(containerEl)
       .setName("本设备启用过零点自动打叉")
@@ -11447,7 +17990,7 @@ class TimelineSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("恢复默认词典")
-      .setDesc("重置为内置 5 组空白基础分类（清空当前词典）")
+      .setDesc("重置为内置 10 组护眼分类与默认高频事项词")
       .addButton((btn) =>
         btn.setButtonText("恢复默认").onClick(async () => {
           this.plugin.settings.categories = cloneDefaultSettings().categories;
@@ -11459,12 +18002,218 @@ class TimelineSettingTab extends PluginSettingTab {
   }
 }
 
+class ReconcilePreviewModal extends Modal {
+  constructor(app, plugin, payload) {
+    super(app);
+    this.plugin = plugin;
+    this.payload = payload;
+    this.showAllRows = !payload?.result?.changed;
+    this._submitting = false;
+  }
+
+  formatDeviceLine(label, info) {
+    if (!info?.available) return `${label}：当日缺失（仅按单端收账）`;
+    const activeText = formatDuration(info.activeMin);
+    const updatedClock = formatUpdatedAtClock(info.updatedAt);
+    const coverageText =
+      info.lastActiveLabel && info.lastActiveLabel !== "--"
+        ? `最后活跃 ${info.lastActiveLabel}`
+        : "暂无活跃记录";
+    const syncSuffix = updatedClock ? ` · 同步 ${updatedClock}` : "";
+    return `${label}：${coverageText} · 活跃 ${activeText}${syncSuffix}`;
+  }
+
+  stripHourPrefix(lineText) {
+    const m = /^\s*(?:[01]\d|2[0-3])(?:[:：\s]+)(.*)$/.exec(String(lineText || ""));
+    return m ? m[1].trim() : "";
+  }
+
+  renderPreviewRows(listEl) {
+    listEl.empty();
+    const rows = this.payload?.result?.previewRows || [];
+    const visible = this.showAllRows ? rows : rows.filter((r) => r.changed);
+    if (!visible.length) {
+      listEl.createDiv({ cls: "tj-reconcile-empty tj-muted", text: "无改动整点行可展示。" });
+      return;
+    }
+    for (const row of visible) {
+      const item = listEl.createDiv({
+        cls: "tj-reconcile-row" + (row.changed ? " is-changed" : ""),
+      });
+      item.createSpan({ cls: "tj-reconcile-hour tj-mono", text: row.hourLabel });
+      const body = item.createDiv({ cls: "tj-reconcile-line" });
+      if (row.changed) {
+        const beforeBody = this.stripHourPrefix(row.beforeText);
+        if (beforeBody) {
+          body.createDiv({
+            cls: "tj-reconcile-before tj-mono tj-muted",
+            text: `原：${beforeBody}`,
+          });
+        }
+      }
+      const afterEl = body.createDiv({ cls: "tj-reconcile-after tj-mono" });
+      if (!row.segments || !row.segments.length) {
+        afterEl.createSpan({ cls: "tj-muted", text: "（空）" });
+      } else {
+        row.segments.forEach((seg, idx) => {
+          if (idx > 0) afterEl.appendText("  ");
+          if (seg.added) {
+            afterEl.createEl("mark", { cls: "tj-reconcile-hl", text: seg.text });
+          } else {
+            afterEl.appendText(seg.text);
+          }
+        });
+      }
+    }
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    this.modalEl?.addClass?.("tj-reconcile-modal");
+    contentEl.empty();
+    contentEl.addClass("tj-reconcile-modal-content");
+
+    const { file, date, result } = this.payload;
+    contentEl.createEl("h3", {
+      cls: "tj-reconcile-title",
+      text: `时间轴收账预览（${date}）`,
+    });
+
+    // Summary block
+    const summary = contentEl.createDiv({ cls: "tj-reconcile-summary" });
+    summary.createDiv({ cls: "tj-reconcile-meta", text: `目标日记：${file.path}` });
+    summary.createDiv({
+      cls: "tj-reconcile-meta",
+      text: this.formatDeviceLine("电脑底账", result.ledgerSummary?.pc),
+    });
+    summary.createDiv({
+      cls: "tj-reconcile-meta",
+      text: this.formatDeviceLine("手机底账", result.ledgerSummary?.mobile),
+    });
+    const wlText = result.rewritableItems?.length
+      ? result.rewritableItems.join("、")
+      : "空（仅替换空置 int / int{...}）";
+    summary.createDiv({ cls: "tj-reconcile-meta", text: `可改写白名单：${wlText}` });
+
+    // Priority hint zero-hit warnings
+    if (result.priorityWarnings?.length) {
+      const box = contentEl.createDiv({ cls: "tj-reconcile-alert is-warn" });
+      box.createDiv({
+        cls: "tj-reconcile-alert-title",
+        text: `优先级提示告警（${result.priorityWarnings.length}）`,
+      });
+      for (const w of result.priorityWarnings) {
+        box.createDiv({
+          cls: "tj-reconcile-alert-item",
+          text: `${w.slotLabel} · ${w.message}`,
+        });
+      }
+    }
+
+    // Skipped slots (todo/reminder collisions or safety guard)
+    const skippedList = [
+      ...(result.skippedTodos || []).map((s) => ({ kind: "待办/提醒防撞", ...s })),
+      ...(result.skippedSafety || []).map((s) => ({ kind: "安全护栏", ...s })),
+    ];
+    if (skippedList.length) {
+      const box = contentEl.createDiv({ cls: "tj-reconcile-alert is-warn" });
+      box.createDiv({
+        cls: "tj-reconcile-alert-title",
+        text: `已自动跳过时段（${skippedList.length}）`,
+      });
+      for (const s of skippedList) {
+        box.createDiv({
+          cls: "tj-reconcile-alert-item",
+          text: `[${s.kind}] ${s.slotLabel}：${s.reason}`,
+        });
+      }
+    }
+
+    // Unbound apps / sites list
+    if (result.unboundItems?.length) {
+      const box = contentEl.createDiv({ cls: "tj-reconcile-alert is-info" });
+      box.createDiv({
+        cls: "tj-reconcile-alert-title",
+        text: `待绑定应用 / 站点（${result.unboundItems.length} 项 · 已按设备前缀兜底）`,
+      });
+      const chips = box.createDiv({ cls: "tj-reconcile-unbound-list" });
+      for (const u of result.unboundItems) {
+        const devLabel = u.device === "mobile" ? "手机" : "电脑";
+        chips.createSpan({
+          cls: "tj-reconcile-unbound-chip",
+          text: `${devLabel} · ${u.rawLabel} → ${u.fallbackTitle}（${formatDuration(u.durationMin)}）`,
+        });
+      }
+    }
+
+    // Preview diff toolbar & rows
+    const previewWrap = contentEl.createDiv({ cls: "tj-reconcile-preview" });
+    const bar = previewWrap.createDiv({ cls: "tj-reconcile-toolbar" });
+    bar.createSpan({
+      cls: "tj-reconcile-toolbar-label",
+      text: result.changed
+        ? `改动预览（共 ${result.changedHours.length} 个整点行，高亮为新增/改写片段）`
+        : "当前时间轴预览（无改动）",
+    });
+
+    if (!result.changed) {
+      previewWrap.createDiv({
+        cls: "tj-reconcile-nochange",
+        text: result.reason || "未找到需要改写的时间轴内容。",
+      });
+    }
+
+    const listEl = previewWrap.createDiv({ cls: "tj-reconcile-rows" });
+    if (result.changed) {
+      const toggleBtn = bar.createEl("button", {
+        cls: "tj-link-btn",
+        text: this.showAllRows ? "仅显示改动行" : "显示全部 24 行",
+      });
+      toggleBtn.addEventListener("click", () => {
+        this.showAllRows = !this.showAllRows;
+        toggleBtn.textContent = this.showAllRows ? "仅显示改动行" : "显示全部 24 行";
+        this.renderPreviewRows(listEl);
+      });
+    }
+    this.renderPreviewRows(listEl);
+
+    // Footer actions
+    const actions = contentEl.createDiv({ cls: "tj-reconcile-actions" });
+    const cancelBtn = actions.createEl("button", { text: "取消" });
+    cancelBtn.addEventListener("click", () => this.close());
+
+    const confirmBtn = actions.createEl("button", {
+      cls: "mod-cta",
+      text: "确认替换",
+    });
+    confirmBtn.disabled = !result.changed;
+    confirmBtn.addEventListener("click", async () => {
+      if (this._submitting || !result.changed) return;
+      this._submitting = true;
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = "写入中…";
+      try {
+        const applied = await this.plugin.applyReconcileResult(this.payload);
+        if (applied !== undefined) this.close();
+      } finally {
+        this._submitting = false;
+      }
+    });
+  }
+
+  onClose() {
+    this.contentEl?.empty?.();
+  }
+}
+
 class JournalTimelinePlugin extends Plugin {
   async onload() {
     await this.loadSettings();
     this._refreshTimer = null;
     this._pendingRefreshKind = null;
     this._planTimer = null;
+    this._planSyncQueued = 0;
+    this._syncingPlans = false;
     this._autoCompleteTimer = null;
     this._autoCompleteDelayMs = AUTO_COMPLETE_DELAY_MS;
     this._pendingAutoCompletes = new Map();
@@ -11567,13 +18316,19 @@ class JournalTimelinePlugin extends Plugin {
       name: "插入四位时间戳（正文新起一行）",
       icon: "clock",
       hotkeys: [{ modifiers: ["Shift"], key: "Enter" }],
-      editorCallback: (editor) => this.insertBodyTimestamp(editor),
+      editorCallback: (editor, view) => this.insertBodyTimestamp(editor, view),
     });
     this.addCommand({
       id: "sort-timeline-hours",
       name: "整理当前日记时间轴排序",
       icon: "arrow-up-narrow-wide",
       callback: () => this.sortActiveDiaryTimeline(),
+    });
+    this.addCommand({
+      id: "reconcile-diary-timeline",
+      name: "时间轴一键收账（预览）",
+      icon: "wand-2",
+      callback: () => this.openReconcilePreviewForActiveOrToday(),
     });
     this.addCommand({
       id: "toggle-hourly-dnd",
@@ -11588,10 +18343,16 @@ class JournalTimelinePlugin extends Plugin {
       });
     }
 
-    this.addSettingTab(new TimelineSettingTab(this.app, this));
+    this._settingsTab = new TimelineSettingTab(this.app, this);
+    this.addSettingTab(this._settingsTab);
 
     this.registerEvent(
       this.app.vault.on("modify", (file) => {
+        if (file?.path === CATEGORY_DICT_PATH) return this.categorySync.sync();
+        if (isScreenTimeLedgerPath(file?.path) || isScreenTimeBindingPath(file?.path)) {
+          this.scheduleViewRefresh({ source: "diary" });
+          return;
+        }
         const diaryDate = this.getDiaryDateFromFile(file);
         if (diaryDate) {
           this.invalidatePrevDayCarryForDate(diaryDate);
@@ -11629,6 +18390,15 @@ class JournalTimelinePlugin extends Plugin {
     }));
     for (const event of ["create", "delete", "rename"]) {
       this.registerEvent(this.app.vault.on(event, (file, oldPath) => {
+        if ((event === "create" || event === "rename") && file?.path === CATEGORY_DICT_PATH) return this.categorySync.sync();
+        if (
+          isScreenTimeLedgerPath(file?.path) ||
+          isScreenTimeLedgerPath(oldPath) ||
+          isScreenTimeBindingPath(file?.path) ||
+          isScreenTimeBindingPath(oldPath)
+        ) {
+          this.scheduleViewRefresh({ source: "diary" });
+        }
         if (event !== "create") {
           const prevPath = oldPath ?? file.path;
           this._planSnapshots.delete(prevPath);
@@ -11669,22 +18439,37 @@ class JournalTimelinePlugin extends Plugin {
         }
       }));
     }
+    this.registerEvent(
+      this.app.workspace.on("layout-change", () => {
+        this.resumeWatchedAutoCompleteTimer();
+      })
+    );
     this.app.workspace.onLayoutReady(() => {
       if (this._unloaded) return;
       this.watchDiary(this.app.workspace.getActiveFile());
       this.checkDateRollover();
       this.scheduleDesktopTodoReminderSync({ force: true });
       this.scheduleDesktopJournalReminderSync({ force: true });
+      return this.categorySync.sync();
     });
     this.registerDomEvent(window, "focus", () => {
       this.checkDateRollover();
+      this.resumeWatchedAutoCompleteTimer();
     });
+    if (typeof document !== "undefined") {
+      this.registerDomEvent(document, "visibilitychange", () => {
+        if (!document.hidden) {
+          this.checkDateRollover();
+          this.resumeWatchedAutoCompleteTimer();
+        }
+      });
+    }
   }
 
   onunload() {
     this._unloaded = true;
     this.cancelScheduledViewRefresh();
-    this.cancelPlanSync();
+    this.cancelPlanSync({ flushPending: true });
     const hadPendingTodoSync = Boolean(this._todoReminderTimer);
     window.clearTimeout(this._todoReminderTimer);
     this._todoReminderTimer = null;
@@ -11709,27 +18494,7 @@ class JournalTimelinePlugin extends Plugin {
     const defaults = cloneDefaultSettings();
     const raw =
       saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
-    const defaultColorById = new Map(defaults.categories.map((c) => [c.id, c.color]));
-    const cleanedCategories = Array.isArray(raw.categories)
-      ? raw.categories.reduce((acc, item) => {
-          if (!item || typeof item !== "object" || Array.isArray(item)) return acc;
-          const id = typeof item.id === "string" ? item.id.trim() : "";
-          const name = typeof item.name === "string" ? item.name.trim() : "";
-          if (!id || !name) return acc;
-          const rawColor = typeof item.color === "string" ? item.color.trim() : "";
-          const color = RE_HEX_COLOR.test(rawColor)
-            ? upgradeCategoryColor(id, rawColor)
-            : defaultColorById.get(id) || "#8F8A82";
-          const keywords = Array.isArray(item.keywords)
-            ? item.keywords
-                .filter((kw) => typeof kw === "string")
-                .map((kw) => kw.trim())
-                .filter(Boolean)
-            : [];
-          acc.push({ id, name, color, keywords });
-          return acc;
-        }, [])
-      : [];
+    const cleanedCategories = normalizeCategories(raw.categories);
     const rawFolder = typeof raw.diaryFolder === "string" ? raw.diaryFolder.trim() : "";
     const safeDiaryFolder =
       rawFolder && !hasParentDirSegment(rawFolder) && !/^[A-Za-z]:/.test(rawFolder) && !/^[\\/]/.test(rawFolder)
@@ -11737,6 +18502,7 @@ class JournalTimelinePlugin extends Plugin {
         : defaults.diaryFolder;
     this.settings = {
       diaryFolder: safeDiaryFolder,
+      rewritableItems: typeof raw.rewritableItems === "string" ? raw.rewritableItems : defaults.rewritableItems,
       hourlyReminder:
         typeof raw.hourlyReminder === "boolean"
           ? raw.hourlyReminder
@@ -11753,15 +18519,61 @@ class JournalTimelinePlugin extends Plugin {
         typeof raw.quietEnd === "string" && RE_QUIET_TIME.test(raw.quietEnd)
           ? raw.quietEnd
           : defaults.quietEnd,
-      categories:
-        cleanedCategories.length > 0
-          ? migrateLegacyCategories(cleanedCategories)
-          : defaults.categories,
+      categories: cleanedCategories.length ? cleanedCategories : defaults.categories,
+      categoriesUpdatedAtMs: cleanedCategories.length ? categoryTimestamp(raw.categoriesUpdatedAtMs) : 0,
     };
+    this.categorySync = new CategoryDictionarySync(this.settings, {
+      persist: (settings) => this.saveData(settings),
+      read: async () => {
+        const vault = this.app.vault;
+        const file = vault.getAbstractFileByPath(CATEGORY_DICT_PATH);
+        return file ? vault.read(file) : null;
+      },
+      write: (content, expected) => this.writeCategoryDictionary(content, expected),
+      refresh: () => {
+        if (this._unloaded) return;
+        this.broadcastEditorRefresh();
+        this.scheduleViewRefresh();
+        if (this._settingsTab?.containerEl?.isShown?.()) this._settingsTab.display();
+      },
+    });
+  }
+
+  async writeCategoryDictionary(content, expected) {
+    const vault = this.app.vault;
+    if (expected === null) {
+      await this.ensureFolder("屏幕时间");
+      try {
+        await vault.create(CATEGORY_DICT_PATH, content);
+        return true;
+      } catch (error) {
+        if (!vault.getAbstractFileByPath(CATEGORY_DICT_PATH)) throw error;
+        // LiveSync created it while we were preparing the folder. Read its version first.
+        void this.categorySync.sync();
+        return false;
+      }
+    }
+    const file = vault.getAbstractFileByPath(CATEGORY_DICT_PATH);
+    if (!file) {
+      void this.categorySync.sync();
+      return false;
+    }
+    const conflict = new Error("分类词典已更新");
+    try {
+      await vault.process(file, (latest) => {
+        if (latest !== expected) throw conflict;
+        return content;
+      });
+      return true;
+    } catch (error) {
+      if (error !== conflict) throw error;
+      void this.categorySync.sync();
+      return false;
+    }
   }
 
   async saveSettings(options = {}) {
-    await this.saveData(this.settings);
+    await this.categorySync.save();
     this.broadcastEditorRefresh();
     if (!options.skipViewRefresh) {
       this.scheduleViewRefresh();
@@ -12002,7 +18814,7 @@ class JournalTimelinePlugin extends Plugin {
       return "目标路径包含非法越界片段，已跳过自动写入：" + targetPath;
     }
     if (isProtectedFreeZonePath(targetPath)) {
-      return "目标路径位于受保护自由区（自由笔记/、Notes/ 或 可能箱/），已跳过自动写入：" + targetPath;
+      return "目标路径位于受保护自由区（自由笔记/、Notes/、可能箱/ 或 屏幕时间/），已跳过自动写入：" + targetPath;
     }
     if (isKeepFileName(targetPath)) {
       return "目标文件带有 _keep 人工接管标记，已跳过自动写入：" + targetPath;
@@ -12195,7 +19007,12 @@ class JournalTimelinePlugin extends Plugin {
     new Notice(enabled ? "已开启写日记提醒免打扰" : "已关闭写日记提醒免打扰");
   }
 
-  insertBodyTimestamp(editor) {
+  insertBodyTimestamp(editor, view = null) {
+    const activePath = view?.file?.path || this.app?.workspace?.getActiveFile?.()?.path || "";
+    if (isInScreenTimeDir(activePath)) {
+      new Notice("屏幕时间目录受保护，禁止插入正文时间戳");
+      return;
+    }
     const result = applyBodyTimestamp(editor.getValue(), editor.getCursor(), this.now());
     if (!result.edits || !result.edits.length) return;
     const [edit] = result.edits;
@@ -12678,13 +19495,21 @@ class JournalTimelinePlugin extends Plugin {
       }
       const prior = await this.resolvePriorForDate(diaryDate);
       if (this._unloaded) return false;
+      const prevWatchedCompletion =
+        this._watchedDiary?.path === activeFile.path && this._watchedDiary.completion instanceof Map
+          ? new Map(this._watchedDiary.completion)
+          : null;
+      let beforeContent = null;
       this.clearPlanTimer();
       this._applyingPlans = true;
       let sortResult;
       try {
         sortResult = await this.changeDiary(
           activeFile,
-          (content) => sortTimelineHourLines(content, diaryDate, { prior }),
+          (content) => {
+            beforeContent = content;
+            return sortTimelineHourLines(content, diaryDate, { prior });
+          },
           () => !this._unloaded
         );
       } finally {
@@ -12698,22 +19523,15 @@ class JournalTimelinePlugin extends Plugin {
         new Notice("日记编辑窗格存在冲突，时间轴排序已暂缓。");
         return false;
       }
-      if (this._watchedDiary?.path === activeFile.path) {
-        const watched = this._watchedDiary;
-        const latestContent = sortResult.content ?? (await this.readDiary(activeFile, false));
-        watched.snapshotRev = (watched.snapshotRev ?? 0) + 1;
-        watched.previous = planSnapshot(latestContent, diaryDate, { prior });
-        const synced = reconcilePendingWithDocument(
-          latestContent,
-          diaryDate,
-          this.getPendingAutoCompletes(activeFile.path),
-          { prior }
-        );
-        watched.completion = synced.completion;
-        this.setPendingAutoCompletes(activeFile.path, synced.nextPending);
-        this._planSnapshots.set(activeFile.path, watched.previous);
-        watched.retry = false;
-      }
+      const latestContent = sortResult.content ?? (await this.readDiary(activeFile, false));
+      this.reconcileAutoCompleteAfterCommand(
+        activeFile,
+        diaryDate,
+        beforeContent ?? latestContent,
+        latestContent,
+        prior,
+        prevWatchedCompletion
+      );
       if (sortResult.edits?.length) {
         this.scheduleViewRefresh({ source: "diary" });
         new Notice("已整理时间轴排序（更新 " + sortResult.changedHours.length + " 行）。");
@@ -13035,12 +19853,7 @@ class JournalTimelinePlugin extends Plugin {
       }
       if (prevDays.length > 0) {
         try {
-          if (typeof extractPrevDayCarryChain === "function") {
-            carry = extractPrevDayCarryChain(prevDays);
-          } else {
-            const last = prevDays[prevDays.length - 1];
-            carry = extractPrevDayCarry(last.content, last.date);
-          }
+          carry = extractPrevDayCarryChain(prevDays);
         } catch {
           carry = undefined;
         }
@@ -13194,7 +20007,147 @@ class JournalTimelinePlugin extends Plugin {
     this._autoCompleteTimer = null;
   }
 
-  cancelPlanSync() {
+  hasDirtyEditingLeaf(file) {
+    return this.editingLeaves(file).some(
+      (leaf) => leaf.view.dirty === true || leaf.view.saving === true
+    );
+  }
+
+  flushPendingAutoCompletesBeforeLeave(watched) {
+    if (
+      !watched ||
+      !(this._autoCompleteDelayMs > 0) ||
+      !(watched.completion instanceof Map) ||
+      (!this._planTimer && !this._planSyncQueued && !watched.retry)
+    ) {
+      return;
+    }
+    const buf = this.diaryBuffer(watched.file);
+    let content = null;
+    if (buf.editor && !buf.conflicted) {
+      content = buf.content;
+    } else if (watched.lastDoc && typeof watched.lastDoc.toString === "function") {
+      content = watched.lastDoc.toString();
+    }
+    if (typeof content !== "string") return;
+    const prior = this._prevDayCarryCache?.has(watched.date)
+      ? this._prevDayCarryCache.get(watched.date)
+      : undefined;
+    const preEditSnap = typeof watched.preEditContent === "string"
+      ? planSnapshot(watched.preEditContent, watched.date, { prior })
+      : null;
+    const basePlans = preEditSnap
+      ? mergePlanSnapshots(watched.previous, preEditSnap)
+      : watched.previous instanceof Map
+      ? watched.previous
+      : planSnapshot(content, watched.date, { prior });
+    const stabilized = reconcilePlans(content, watched.date, basePlans, new Set(), { prior });
+    const prevPending = this.getPendingAutoCompletes(watched.path);
+    const auto = reconcileTodoAutoComplete(
+      stabilized.content,
+      watched.date,
+      watched.completion,
+      new Set(),
+      {
+        prior,
+        delayMs: this._autoCompleteDelayMs,
+        recordPendingOnly: true,
+        nowMs: this.now().getTime(),
+        pendingMap: prevPending,
+      }
+    );
+    this.setPendingAutoCompletes(watched.path, auto.nextPending);
+  }
+
+  reconcileAutoCompleteAfterCommand(file, date, beforeContent, afterContent, prior, prevWatchedCompletion = null) {
+    const delayMs = this._autoCompleteDelayMs > 0 ? this._autoCompleteDelayMs : 0;
+    const nowMs = this.now().getTime();
+    const prevPending = this.getPendingAutoCompletes(file.path);
+    let baseCompletion;
+    if (prevWatchedCompletion instanceof Map) {
+      baseCompletion = new Map(prevWatchedCompletion);
+      for (const key of prevPending.keys()) {
+        if (baseCompletion.has(key)) baseCompletion.set(key, false);
+      }
+    } else {
+      baseCompletion = reconcilePendingWithDocument(beforeContent, date, prevPending, {
+        prior,
+        delayMs,
+        nowMs,
+      }).completion;
+    }
+    const auto = reconcileTodoAutoComplete(afterContent, date, baseCompletion, new Set(), {
+      prior,
+      delayMs,
+      recordPendingOnly: true,
+      nowMs,
+      pendingMap: prevPending,
+    });
+    if (delayMs > 0) {
+      this.setPendingAutoCompletes(file.path, auto.nextPending);
+    } else if (auto.checkedKeys.length) {
+      for (const key of auto.checkedKeys) {
+        auto.next.set(key, false);
+      }
+    }
+    if (this._watchedDiary?.path === file.path) {
+      const watched = this._watchedDiary;
+      watched.snapshotRev = (watched.snapshotRev ?? 0) + 1;
+      watched.previous = planSnapshot(afterContent, date, { prior });
+      watched.completion = auto.next;
+      watched.lastDoc = null;
+      watched.preEditContent = null;
+      this._planSnapshots.set(file.path, watched.previous);
+      watched.retry = false;
+      if (delayMs > 0 && auto.nextPending.size > 0 && this.editingLeaves(file).length > 0) {
+        this.scheduleAutoCompleteTimer(watched);
+      } else if (delayMs === 0 && auto.checkedKeys.length > 0 && this.editingLeaves(file).length > 0) {
+        this.schedulePlanSync();
+      }
+    }
+  }
+
+  enqueueSyncOpenPlans(watched) {
+    if (this._unloaded || !watched || this._watchedDiary !== watched) return;
+    this._planSyncQueued = (this._planSyncQueued || 0) + 1;
+    void this.runDiaryAction(async () => {
+      try {
+        await this.syncOpenPlans(watched);
+      } finally {
+        this._planSyncQueued = Math.max(0, (this._planSyncQueued || 1) - 1);
+      }
+    });
+  }
+
+  resumeWatchedAutoCompleteTimer() {
+    const watched = this._watchedDiary;
+    if (
+      this._unloaded ||
+      !watched ||
+      !(this._autoCompleteDelayMs > 0) ||
+      !this.editingLeaves(watched.file).length
+    ) {
+      return;
+    }
+    const pendingMap = this.getPendingAutoCompletes(watched.path);
+    if (!pendingMap.size) return;
+    const nowMs = this.now().getTime();
+    let hasOverdue = false;
+    for (const info of pendingMap.values()) {
+      if (info && Number.isFinite(info.dueAt) && info.dueAt <= nowMs) {
+        hasOverdue = true;
+        break;
+      }
+    }
+    if (!this._autoCompleteTimer || (hasOverdue && !watched.retry)) {
+      this.scheduleAutoCompleteTimer(watched);
+    }
+  }
+
+  cancelPlanSync({ flushPending = false } = {}) {
+    if (flushPending) {
+      this.flushPendingAutoCompletesBeforeLeave(this._watchedDiary);
+    }
     this.clearPlanTimer();
     this.clearAutoCompleteTimer();
     this._watchedDiary = null;
@@ -13229,34 +20182,32 @@ class JournalTimelinePlugin extends Plugin {
     const waitMs = Math.max(0, targetDue - nowMs);
     this._autoCompleteTimer = window.setTimeout(() => {
       this._autoCompleteTimer = null;
-      if (this._unloaded || this._watchedDiary !== watched) return;
-      void this.runDiaryAction(() => this.syncOpenPlans(watched));
+      this.enqueueSyncOpenPlans(watched);
     }, waitMs);
   }
 
   watchDiary(file) {
     if (file && this._watchedDiary?.path === file.path) {
-      if (
-        this._autoCompleteDelayMs > 0 &&
-        !this._autoCompleteTimer &&
-        this.getPendingAutoCompletes(file.path).size > 0 &&
-        this.editingLeaves(file).length > 0
-      ) {
-        this.scheduleAutoCompleteTimer(this._watchedDiary);
-      }
+      this.resumeWatchedAutoCompleteTimer();
       return;
     }
-    this.cancelPlanSync();
+    this.cancelPlanSync({ flushPending: true });
     const date = this.getDiaryDateFromFile(file);
     if (!date || this._unloaded || this.getProtectionReason(file.path) || this.getDiaryWriteConflictReason(file)) return;
     const snapshot = this.diaryBuffer(file);
     const hasPriorReady = Boolean(this._prevDayCarryCache?.has(date));
     const cachedPrior = this.getCachedPriorForDate(date);
     const pendingMap = this.getPendingAutoCompletes(file.path);
+    const delayMs = this._autoCompleteDelayMs > 0 ? this._autoCompleteDelayMs : 0;
+    const nowMs = this.now().getTime();
     let previous;
     let completion;
     if (snapshot.editor && !snapshot.conflicted) {
-      const synced = reconcilePendingWithDocument(snapshot.content, date, pendingMap, { prior: cachedPrior });
+      const synced = reconcilePendingWithDocument(snapshot.content, date, pendingMap, {
+        prior: cachedPrior,
+        delayMs,
+        nowMs,
+      });
       completion = synced.completion;
       if (hasPriorReady) {
         this.setPendingAutoCompletes(file.path, synced.nextPending);
@@ -13282,16 +20233,31 @@ class JournalTimelinePlugin extends Plugin {
       retry: false,
       lastNotice: "",
       snapshotRev: 0,
+      lastDoc: null,
+      preEditContent: null,
     };
     if (previous === undefined) {
       this.refreshWatchedPlanSnapshot(file);
     } else if (!hasPriorReady && pendingMap.size > 0) {
       const watched = this._watchedDiary;
       void this.resolvePriorForDate(date).then((prior) => {
-        if (this._unloaded || this._watchedDiary !== watched || this._applyingPlans || this._planTimer) return;
+        if (
+          this._unloaded ||
+          this._watchedDiary !== watched ||
+          this._applyingPlans ||
+          this._syncingPlans ||
+          this._planSyncQueued > 0 ||
+          this._planTimer
+        ) {
+          return;
+        }
         const liveBuf = this.diaryBuffer(file);
         if (!liveBuf.editor || liveBuf.conflicted) return;
-        const synced = reconcilePendingWithDocument(liveBuf.content, date, this.getPendingAutoCompletes(file.path), { prior });
+        const synced = reconcilePendingWithDocument(liveBuf.content, date, this.getPendingAutoCompletes(file.path), {
+          prior,
+          delayMs: this._autoCompleteDelayMs > 0 ? this._autoCompleteDelayMs : 0,
+          nowMs: this.now().getTime(),
+        });
         watched.completion = synced.completion;
         this.setPendingAutoCompletes(file.path, synced.nextPending);
         if (this._autoCompleteDelayMs > 0 && synced.nextPending.size > 0) {
@@ -13317,8 +20283,11 @@ class JournalTimelinePlugin extends Plugin {
       !watched ||
       watched.path !== file.path ||
       this._applyingPlans ||
+      this._syncingPlans ||
+      this._planSyncQueued > 0 ||
       this._planTimer ||
-      watched.retry
+      watched.retry ||
+      this.hasDirtyEditingLeaf(file)
     ) {
       return;
     }
@@ -13333,19 +20302,35 @@ class JournalTimelinePlugin extends Plugin {
           this._watchedDiary !== watched ||
           watched.snapshotRev !== rev ||
           this._applyingPlans ||
+          this._syncingPlans ||
+          this._planSyncQueued > 0 ||
           this._planTimer ||
           watched.retry ||
+          this.hasDirtyEditingLeaf(file) ||
           typeof content !== "string"
         ) {
           return;
         }
+        const liveBuf = this.diaryBuffer(file);
+        if (liveBuf.conflicted) return;
+        const hasCleanExplicitLeaf = Boolean(
+          liveBuf.leaves?.length && liveBuf.leaves.every((leaf) => leaf.view.dirty === false)
+        );
+        if (hasCleanExplicitLeaf && liveBuf.content !== content) {
+          return;
+        }
         const next = planSnapshot(content, watched.date, { prior });
         watched.previous = next;
+        watched.preEditContent = null;
         const synced = reconcilePendingWithDocument(
           content,
           watched.date,
           this.getPendingAutoCompletes(file.path),
-          { prior }
+          {
+            prior,
+            delayMs: this._autoCompleteDelayMs > 0 ? this._autoCompleteDelayMs : 0,
+            nowMs: this.now().getTime(),
+          }
         );
         watched.completion = synced.completion;
         this.setPendingAutoCompletes(file.path, synced.nextPending);
@@ -13357,22 +20342,26 @@ class JournalTimelinePlugin extends Plugin {
       .catch(() => {});
   }
 
-  handleEditorDocChange({ file, view, doc, isExternalSet } = {}) {
+  handleEditorDocChange({ file, view, doc, beforeDoc, isExternalSet } = {}) {
     const watched = this._watchedDiary;
     if (this._unloaded || !watched || watched.path !== file?.path || this._applyingPlans) return;
     if (isExternalSet) {
       const prior = this.getCachedPriorForDate(watched.date);
       const docText = doc.toString();
       const pendingMap = this.getPendingAutoCompletes(watched.path);
-      const extSynced = reconcilePendingWithDocument(docText, watched.date, pendingMap, { prior });
-      const hasDirtyLeaf = this.editingLeaves(watched.file).some(
-        (leaf) => leaf.view.dirty === true || leaf.view.saving === true
-      );
+      const extSynced = reconcilePendingWithDocument(docText, watched.date, pendingMap, {
+        prior,
+        delayMs: this._autoCompleteDelayMs > 0 ? this._autoCompleteDelayMs : 0,
+        nowMs: this.now().getTime(),
+      });
+      const hasDirtyLeaf = this.hasDirtyEditingLeaf(watched.file);
       if (!this._planTimer && view?.dirty !== true && view?.saving !== true && !hasDirtyLeaf) {
         watched.snapshotRev = (watched.snapshotRev ?? 0) + 1;
         const next = planSnapshot(docText, watched.date, { prior });
         watched.previous = next;
         watched.completion = extSynced.completion;
+        watched.lastDoc = null;
+        watched.preEditContent = null;
         this.setPendingAutoCompletes(watched.path, extSynced.nextPending);
         this._planSnapshots.set(watched.path, next);
         watched.retry = false;
@@ -13380,6 +20369,9 @@ class JournalTimelinePlugin extends Plugin {
       } else if (!(watched.completion instanceof Map)) {
         watched.completion = extSynced.completion;
         this.setPendingAutoCompletes(watched.path, extSynced.nextPending);
+        if (!this._planTimer && extSynced.nextPending.size > 0 && this.editingLeaves(watched.file).length > 0) {
+          this.scheduleAutoCompleteTimer(watched);
+        }
       } else {
         this.setPendingAutoCompletes(watched.path, extSynced.nextPending);
         for (const [key, completed] of extSynced.completion) {
@@ -13389,9 +20381,16 @@ class JournalTimelinePlugin extends Plugin {
             watched.completion.set(key, completed);
           }
         }
+        if (!this._planTimer && extSynced.nextPending.size > 0 && this.editingLeaves(watched.file).length > 0) {
+          this.scheduleAutoCompleteTimer(watched);
+        }
       }
       return;
     }
+    if (watched.preEditContent == null && beforeDoc && typeof beforeDoc.toString === "function") {
+      watched.preEditContent = beforeDoc.toString();
+    }
+    watched.lastDoc = doc ?? null;
     this.schedulePlanSync();
   }
 
@@ -13401,84 +20400,324 @@ class JournalTimelinePlugin extends Plugin {
     this.clearPlanTimer();
     this._planTimer = window.setTimeout(() => {
       this._planTimer = null;
-      void this.runDiaryAction(() => this.syncOpenPlans(watched));
+      this.enqueueSyncOpenPlans(watched);
     }, 600);
   }
 
   async syncOpenPlans(watched) {
     const guard = () => !this._unloaded && watched && this._watchedDiary === watched;
     if (!guard() || !this.editingLeaves(watched.file).length) return;
-    const prior = await this.resolvePriorForDate(watched.date);
-    if (!guard()) return;
-    this._applyingPlans = true;
+    this._syncingPlans = true;
     let synced;
     try {
-      const result = await this.changeDiary(watched.file, (content, buffer) => {
-        const busy = new Set();
-        const active = this.app.workspace.getActiveViewOfType(MarkdownView) ?? this._lastMarkdownView;
-        for (const leaf of buffer.leaves ?? []) {
-          const editor = leaf.view.editor;
-          if (leaf.view !== active && !editor.hasFocus?.()) continue;
-          const selections = editor.listSelections?.() ??
-            [{ anchor: editor.getCursor(), head: editor.getCursor() }];
-          for (const { anchor, head } of selections) {
-            const from = Math.min(anchor.line, head.line);
-            const to = Math.max(anchor.line, head.line);
-            for (let line = from; line <= to; line++) busy.add(line);
+      const prior = await this.resolvePriorForDate(watched.date);
+      if (!guard()) return;
+      this._applyingPlans = true;
+      try {
+        const result = await this.changeDiary(watched.file, (content, buffer) => {
+          const busy = new Set();
+          const active = this.app.workspace.getActiveViewOfType(MarkdownView) ?? this._lastMarkdownView;
+          for (const leaf of buffer.leaves ?? []) {
+            const editor = leaf.view.editor;
+            if (leaf.view !== active && !editor.hasFocus?.()) continue;
+            const selections = editor.listSelections?.() ??
+              [{ anchor: editor.getCursor(), head: editor.getCursor() }];
+            for (const { anchor, head } of selections) {
+              const from = Math.min(anchor.line, head.line);
+              const to = Math.max(anchor.line, head.line);
+              for (let line = from; line <= to; line++) busy.add(line);
+            }
           }
-        }
-        const pendingMap = this.getPendingAutoCompletes(watched.path);
-        const basePlans = watched.previous instanceof Map
-          ? watched.previous
-          : planSnapshot(content, watched.date, { prior });
-        const baseCompletion = watched.completion instanceof Map
-          ? watched.completion
-          : reconcilePendingWithDocument(content, watched.date, pendingMap, { prior }).completion;
-        synced = reconcilePlansWithAutoComplete(
-          content,
-          watched.date,
-          basePlans,
-          baseCompletion,
-          busy,
-          {
-            prior,
-            delayMs: this._autoCompleteDelayMs,
-            nowMs: this.now().getTime(),
-            pendingMap,
+          const pendingMap = this.getPendingAutoCompletes(watched.path);
+          const preEditContent = typeof watched.preEditContent === "string"
+            ? watched.preEditContent
+            : null;
+          const preEditSnap = preEditContent != null
+            ? planSnapshot(preEditContent, watched.date, { prior })
+            : null;
+          const basePlans = preEditSnap
+            ? mergePlanSnapshots(watched.previous, preEditSnap)
+            : watched.previous instanceof Map
+            ? watched.previous
+            : planSnapshot(content, watched.date, { prior });
+          const baseCompletion = watched.completion instanceof Map
+            ? watched.completion
+            : reconcilePendingWithDocument(preEditContent ?? content, watched.date, pendingMap, {
+                prior,
+                delayMs: this._autoCompleteDelayMs > 0 ? this._autoCompleteDelayMs : 0,
+                nowMs: this.now().getTime(),
+              }).completion;
+          synced = reconcilePlansWithAutoComplete(
+            content,
+            watched.date,
+            basePlans,
+            baseCompletion,
+            busy,
+            {
+              prior,
+              delayMs: this._autoCompleteDelayMs,
+              nowMs: this.now().getTime(),
+              pendingMap,
+            }
+          );
+          return { edits: synced.edits };
+        }, guard);
+        if (result.skippedProtected) return;
+        if (result.skippedConflict) {
+          if (result.reason && result.reason !== watched.lastNotice) {
+            new Notice(result.reason, 4000);
+            watched.lastNotice = result.reason;
           }
-        );
-        return { edits: synced.edits };
-      }, guard);
-      if (result.skippedProtected) return;
-      if (result.skippedConflict) {
-        if (result.reason && result.reason !== watched.lastNotice) {
-          new Notice(result.reason, 4000);
-          watched.lastNotice = result.reason;
+          return;
         }
-        return;
+        if (result.deferred) {
+          watched.retry = true;
+          return;
+        }
+      } finally {
+        this._applyingPlans = false;
       }
-      if (result.deferred) {
-        watched.retry = true;
-        return;
+      watched.snapshotRev = (watched.snapshotRev ?? 0) + 1;
+      watched.previous = synced.nextPlans;
+      watched.completion = synced.nextCompletion;
+      watched.lastDoc = null;
+      watched.preEditContent = null;
+      if (this._autoCompleteDelayMs > 0) {
+        this.setPendingAutoCompletes(watched.path, synced.nextPending);
       }
+      this._planSnapshots.set(watched.path, synced.nextPlans);
+      watched.retry = Boolean(synced.deferred);
+      this.scheduleAutoCompleteTimer(watched);
+      const message = synced.invalid.size
+        ? "以下待办保留计划时间，未写入时间轴：" + [...synced.invalid].join("、")
+        : "";
+      if (message && message !== watched.lastNotice) new Notice(message, 4000);
+      watched.lastNotice = message;
+      if (synced.edits.length) this.scheduleViewRefresh({ source: "diary" });
     } finally {
-      this._applyingPlans = false;
+      this._syncingPlans = false;
     }
-    watched.snapshotRev = (watched.snapshotRev ?? 0) + 1;
-    watched.previous = synced.nextPlans;
-    watched.completion = synced.nextCompletion;
-    if (this._autoCompleteDelayMs > 0) {
-      this.setPendingAutoCompletes(watched.path, synced.nextPending);
+  }
+
+  async readScreenTimeBindings() {
+    const { adapter } = this.app.vault;
+    const result = { pc: null, mobile: null, legacy: null };
+    if (!adapter?.read || !adapter?.exists) return result;
+    const readJson = async (relPath, rulesKey = null) => {
+      try {
+        if (!(await adapter.exists(relPath))) return { status: "missing", data: null };
+        const raw = await adapter.read(relPath);
+        const parsed = JSON.parse(String(raw || "").replace(/^\uFEFF/, ""));
+        if (!parsed || typeof parsed !== "object") return { status: "invalid", data: null };
+        if (parsed.schemaVersion !== undefined && parsed.schemaVersion !== 1) {
+          return { status: "invalid", data: null };
+        }
+        if (rulesKey && !Array.isArray(parsed[rulesKey]) && !Array.isArray(parsed.rules)) {
+          return { status: "invalid", data: null };
+        }
+        return { status: "ok", data: parsed };
+      } catch {
+        return { status: "invalid", data: null };
+      }
+    };
+    const [pcRes, mobileRes] = await Promise.all([
+      readJson("屏幕时间/item-bindings.pc.json", "pcRules"),
+      readJson("屏幕时间/item-bindings.mobile.json", "mobileRules"),
+    ]);
+    // Keep missing separate from corrupt/unsupported files so a broken device binding
+    // falls back to the ledger's own boundItem instead of reviving legacy rules.
+    result.pc = pcRes.status === "ok" ? pcRes.data : (pcRes.status === "invalid" ? { rules: [] } : null);
+    result.mobile = mobileRes.status === "ok" ? mobileRes.data : (mobileRes.status === "invalid" ? { rules: [] } : null);
+    if (pcRes.status === "missing" || mobileRes.status === "missing") {
+      const legacyRes = await readJson("屏幕时间/item-bindings.json");
+      if (legacyRes.status === "ok") {
+        const { pcRules, mobileRules } = legacyRes.data;
+        result.legacy = {};
+        if (pcRes.status === "missing" && Array.isArray(pcRules)) result.legacy.pcRules = pcRules;
+        if (mobileRes.status === "missing" && Array.isArray(mobileRules)) result.legacy.mobileRules = mobileRules;
+      }
     }
-    this._planSnapshots.set(watched.path, synced.nextPlans);
-    watched.retry = Boolean(synced.deferred);
-    this.scheduleAutoCompleteTimer(watched);
-    const message = synced.invalid.size
-      ? "以下待办保留计划时间，未写入时间轴：" + [...synced.invalid].join("、")
-      : "";
-    if (message && message !== watched.lastNotice) new Notice(message, 4000);
-    watched.lastNotice = message;
-    if (synced.edits.length) this.scheduleViewRefresh({ source: "diary" });
+    return result;
+  }
+
+  async readRawScreenLedgerPair(date) {
+    const pair = { pc: null, mobile: null };
+    const { adapter } = this.app.vault;
+    if (!adapter?.read || !adapter?.exists || !date) return pair;
+    const month = date.slice(0, 7);
+    await Promise.all(
+      ["pc", "mobile"].map(async (device) => {
+        const relPath = `屏幕时间/${month}/${date}.${device}.json`;
+        try {
+          if (!(await adapter.exists(relPath))) return;
+          pair[device] = await adapter.read(relPath);
+        } catch {
+          // Ignore transient read failures while recorder or sync updates the ledger.
+        }
+      })
+    );
+    return pair;
+  }
+
+  openReconcilePreviewForActiveOrToday() {
+    const activeFile =
+      this.app.workspace?.getActiveFile?.() ?? this._lastMarkdownView?.file ?? null;
+    const targetDate = this.getDiaryDateFromFile(activeFile) || formatDateKey(this.now());
+    return this.openReconcilePreviewForDate(targetDate);
+  }
+
+  async buildReconcilePreviewForDate(dateStr) {
+    const cleanDate = String(dateStr || "").trim();
+    if (!RE_DIARY_BASENAME.test(cleanDate) || dateKeyToDayIndex(cleanDate) == null) {
+      throw new Error("无效的日记日期：" + dateStr);
+    }
+    const resolved = this.resolveDiaryByDate(cleanDate);
+    if (resolved.status === "missing") {
+      throw new Error(`未找到 ${cleanDate} 的日记，无法执行一键收账。`);
+    }
+    if (resolved.status === "conflict") {
+      throw new Error(
+        "发现多份同日期日记，已中止收账：" + resolved.files.map((f) => f.path).join("、")
+      );
+    }
+    const file = resolved.file;
+    const protectedReason = this.getProtectionReason(file.path);
+    if (protectedReason) throw new Error(protectedReason);
+
+    const prevDate = this.prevDateOf(cleanDate);
+    const nextDate = this.nextDateOf(cleanDate);
+    const prevResolved = prevDate ? this.resolveDiaryByDate(prevDate) : { status: "missing" };
+    const nextResolved = nextDate ? this.resolveDiaryByDate(nextDate) : { status: "missing" };
+
+    const [snapshotContent, prevContent, nextContent, todayLedgers, prevLedgers, bindings] =
+      await Promise.all([
+        this.readDiary(file, true),
+        prevResolved.status === "found" ? this.readDiary(prevResolved.file, false) : Promise.resolve(undefined),
+        nextResolved.status === "found" ? this.readDiary(nextResolved.file, false) : Promise.resolve(undefined),
+        this.readRawScreenLedgerPair(cleanDate),
+        prevDate ? this.readRawScreenLedgerPair(prevDate) : Promise.resolve({ pc: null, mobile: null }),
+        this.readScreenTimeBindings(),
+      ]);
+
+    const result = reconcileDiaryTimeline({
+      content: snapshotContent,
+      date: cleanDate,
+      path: file.path,
+      prevDate,
+      prevContent,
+      nextDate,
+      nextContent,
+      pcLedger: todayLedgers.pc,
+      mobileLedger: todayLedgers.mobile,
+      prevPcLedger: prevLedgers.pc,
+      prevMobileLedger: prevLedgers.mobile,
+      pcBindings: bindings.pc,
+      mobileBindings: bindings.mobile,
+      legacyBindings: bindings.legacy,
+      rewritableItems: this.settings.rewritableItems,
+      categories: this.settings.categories,
+    });
+
+    return { file, date: cleanDate, snapshotContent, result };
+  }
+
+  async openReconcilePreviewForDate(dateStr) {
+    if (this._unloaded) return null;
+    try {
+      const payload = await this.buildReconcilePreviewForDate(dateStr);
+      if (this._unloaded) return null;
+      if (!payload.result.ok) {
+        new Notice("无法预览收账：" + (payload.result.reason || "底账或时间轴异常"), 4500);
+        return payload;
+      }
+      const modal = new ReconcilePreviewModal(this.app, this, payload);
+      modal.open();
+      return payload;
+    } catch (error) {
+      if (!this._unloaded) {
+        new Notice("时间轴收账预览失败：" + (error?.message || String(error)), 4500);
+      }
+      return null;
+    }
+  }
+
+  applyReconcileResult({ file, date, snapshotContent, result }) {
+    return this.runDiaryAction(async () => {
+      if (this._unloaded || !file || !result?.changed || !result.edits?.length) return false;
+      const prior = await this.resolvePriorForDate(date);
+      if (this._unloaded) return false;
+      const prevWatchedCompletion =
+        this._watchedDiary?.path === file.path && this._watchedDiary.completion instanceof Map
+          ? new Map(this._watchedDiary.completion)
+          : null;
+      const planTimer = this._planTimer;
+      this._applyingPlans = true;
+      let writeResult;
+      try {
+        writeResult = await this.changeDiary(
+          file,
+          (latest) => {
+            if (latest.replace(/\r\n/g, "\n") !== snapshotContent.replace(/\r\n/g, "\n")) {
+              return { edits: [], stale: true };
+            }
+            return { edits: result.edits, content: result.content };
+          },
+          () => !this._unloaded
+        );
+      } finally {
+        this._applyingPlans = false;
+      }
+      if (writeResult.stale) {
+        new Notice("日记内容在预览期间已发生变化，已中止写入，请重新打开收账预览。", 5000);
+        return false;
+      }
+      if (writeResult.skippedProtected || writeResult.skippedConflict) {
+        new Notice(writeResult.reason || "当前日记受保护或存在同名冲突，已跳过收账写入。", 4500);
+        return false;
+      }
+      if (writeResult.deferred) {
+        new Notice("日记编辑窗格存在冲突，收账写入已暂缓。", 4500);
+        return false;
+      }
+      // The vault path validates twice. Only a successful write supersedes this diary's queued sync.
+      if (this._watchedDiary?.path === file.path && this._planTimer === planTimer) this.clearPlanTimer();
+      const latestContent = writeResult.content ?? (await this.readDiary(file, false));
+      this.reconcileAutoCompleteAfterCommand(
+        file,
+        date,
+        snapshotContent,
+        latestContent,
+        prior,
+        prevWatchedCompletion
+      );
+      this.scheduleViewRefresh({ source: "diary" });
+      new Notice(`时间轴一键收账完成（更新 ${result.changedHours.length} 行）。`, 3500);
+      return true;
+    });
+  }
+
+  async readScreenLedgersForDates(dates, options = {}) {
+    const map = new Map();
+    const { adapter } = this.app.vault;
+    if (!adapter?.read || !adapter?.exists || !dates?.size) return map;
+    const bindings = options.bindings ?? (await this.readScreenTimeBindings());
+    const parseOpts = { bindings, categories: this.settings?.categories };
+    await Promise.all([...dates].map(async (date) => {
+      const month = date.slice(0, 7);
+      const pair = {};
+      for (const device of ["pc", "mobile"]) {
+        const path = `屏幕时间/${month}/${date}.${device}.json`;
+        try {
+          if (!await adapter.exists(path)) continue;
+          const parsed = parseScreenLedgerTimeline(await adapter.read(path), date, device, parseOpts);
+          if (parsed) pair[device] = parsed;
+        } catch {
+          // Ignore transient read errors while recorder or sync replaces the ledger.
+        }
+      }
+      if (pair.pc || pair.mobile) map.set(date, pair);
+    }));
+    return map;
   }
 
   async loadAllEnrichedDays() {
@@ -13493,7 +20732,24 @@ class JournalTimelinePlugin extends Plugin {
       tasks: readDiaryTodos(doc.content, doc.date).tasks,
       duplicates: doc.duplicates,
     }]));
-    const parsed = parseMultiDayLogs(docs).map((day) => {
+    const ledgerDates = new Set();
+    for (const doc of docs) {
+      if (!/\{[^}\n]+m\}/.test(doc.content)) continue;
+      ledgerDates.add(doc.date);
+      const idx = dateKeyToDayIndex(doc.date);
+      if (idx != null) {
+        const prev = dayIndexToDateKey(idx - 1);
+        const next = dayIndexToDateKey(idx + 1);
+        if (prev) ledgerDates.add(prev);
+        if (next) ledgerDates.add(next);
+      }
+    }
+    const screenLedgersByDate = await this.readScreenLedgersForDates(ledgerDates);
+    const transformDayEvents = createScreenLedgerTransformer(screenLedgersByDate);
+    const parsed = parseMultiDayLogs(
+      docs,
+      transformDayEvents ? { transformDayEvents } : undefined
+    ).map((day) => {
       const meta = metaByPath.get(day.path);
       const warnings = [...day.warnings];
       if (meta?.duplicates) {
@@ -13510,6 +20766,28 @@ class JournalTimelinePlugin extends Plugin {
     return enrichDaysWithCategories(parsed, this.settings.categories);
   }
 
+  async readMonthScreenLedgers(month) {
+    // JSON files need not be indexed as Obsidian notes. Read one day/device
+    // at a time so raw window titles never accumulate in the report input.
+    const { adapter } = this.app.vault;
+    const folder = "屏幕时间/" + month;
+    const ledgers = [];
+    if (!adapter?.list || !await adapter.exists(folder)) return ledgers;
+    const { files } = await adapter.list(folder);
+    for (const path of files) {
+      if (!path.startsWith(folder + "/")) continue;
+      const name = path.slice(folder.length + 1);
+      if (!name.startsWith(month + "-") || !/^\d{4}-\d{2}-\d{2}\.(pc|mobile)\.json$/.test(name)) continue;
+      try {
+        const ledger = readScreenLedger(await adapter.read(path), month, name);
+        if (ledger) ledgers.push(ledger);
+      } catch {
+        // A file may disappear while the recorder replaces it.
+      }
+    }
+    return ledgers;
+  }
+
   async exportMonthReportHtml(monthPrefix) {
     const cleanMonth = String(monthPrefix || "").trim();
     if (!RE_MONTH_KEY.test(cleanMonth)) {
@@ -13521,6 +20799,7 @@ class JournalTimelinePlugin extends Plugin {
     const payload = buildMonthExportPayload({
       month: cleanMonth,
       monthDays,
+      screenLedgers: await this.readMonthScreenLedgers(cleanMonth),
       categories: this.settings.categories,
       now,
       todayStr: formatDateKey(now),

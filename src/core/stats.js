@@ -13,31 +13,125 @@ const DEFAULT_CATEGORIES = [
     id: "core",
     name: "工作学习",
     color: "#3B82B8",
-    keywords: [],
+    keywords: [
+      "Agent",
+      "电脑",
+      "写论文",
+      "外置知识库",
+      "科研",
+      "编程",
+      "写作",
+      "深度阅读",
+      "复盘",
+      "插件原型",
+      "待办整理",
+    ],
+  },
+  {
+    id: "play",
+    name: "专注娱乐",
+    color: "#C4639A",
+    keywords: ["游戏机", "玩游戏机", "游戏"],
+  },
+  {
+    id: "diet",
+    name: "饮食吃喝",
+    color: "#C8A03C",
+    keywords: [
+      "吃早餐",
+      "早饭",
+      "午饭",
+      "晚饭",
+      "吃饭",
+      "做饭",
+      "加餐",
+      "咖啡",
+      "泡茶",
+      "吃",
+      "蛋白粉",
+    ],
   },
   {
     id: "life",
     name: "生活起居",
     color: "#86BC60",
-    keywords: [],
+    keywords: ["洗澡", "洗漱", "起床", "喝药", "早上喝药", "剪指甲"],
   },
   {
     id: "sleep",
     name: "睡眠",
     color: "#5C6B9E",
-    keywords: [],
+    keywords: ["睡觉", "上床", "入睡", "就寝", "睡眠", "小睡", "午休", "午睡"],
   },
   {
     id: "browse",
-    name: "休闲娱乐",
-    color: "#C4639A",
-    keywords: [],
+    name: "碎片消遣",
+    color: "#DC7A82",
+    keywords: [
+      "玩手机",
+      "刷手机",
+      "看视频",
+      "聊QQ",
+      "聊qq",
+      "逛SNS",
+      "逛sns",
+      "听歌",
+      "看剧",
+      "发呆",
+    ],
+  },
+  {
+    id: "outdoor",
+    name: "运动户外",
+    color: "#46B5A4",
+    keywords: [
+      "户外",
+      "散步",
+      "晒太阳",
+      "公园",
+      "踏青",
+      "旅行",
+      "逛街",
+      "运动",
+      "锻炼",
+      "拉伸",
+      "跑步",
+      "健身",
+      "骑行",
+      "游泳",
+      "冥想",
+    ],
+  },
+  {
+    id: "social",
+    name: "社交互动",
+    color: "#E09145",
+    keywords: [
+      "社交",
+      "聊天",
+      "通话",
+      "打电话",
+      "语音",
+      "视频通话",
+      "见朋友",
+      "约饭",
+      "聚餐",
+      "面基",
+      "拜访",
+      "陪伴",
+    ],
+  },
+  {
+    id: "faith",
+    name: "宗教信仰",
+    color: "#8E65B0",
+    keywords: ["宗教", "信仰", "祷告", "读经", "灵修", "礼拜", "聚会", "念经", "禅修"],
   },
   {
     id: "chores",
     name: "日常杂务",
     color: "#786E65",
-    keywords: [],
+    keywords: ["到家", "出门", "通勤", "家务", "收拾", "打扫", "买菜", "拿快递"],
   },
 ];
 
@@ -80,11 +174,39 @@ const DEFAULT_SOCIAL_KEYWORDS = [
   "陪伴",
 ];
 
-const LEGACY_INLINE_CATEGORY_ALIASES = {
-  户外活动: "outdoor",
-  运动锻炼: "outdoor",
-  workout: "outdoor",
-};
+function splitHierarchySegments(title) {
+  const text = String(title || "").trim();
+  if (!text) return [];
+  const rawParts = text.split(/[:：]/);
+  const first = rawParts[0].trim();
+  if (!first) return [text];
+  const segments = [first];
+  for (let i = 1; i < rawParts.length; i++) {
+    const part = rawParts[i].trim();
+    if (part) segments.push(part);
+  }
+  return segments;
+}
+
+function normalizeHierarchyTitle(title) {
+  const segments = splitHierarchySegments(title);
+  if (!segments.length) return "";
+  return segments.join(":");
+}
+
+function getHierarchyDepth(title) {
+  return splitHierarchySegments(title).length;
+}
+
+function isSecondLevelSubItem(title) {
+  return getHierarchyDepth(title) >= 3;
+}
+
+function extractParentHierarchyTitle(title) {
+  const segments = splitHierarchySegments(title);
+  if (segments.length <= 1) return "";
+  return segments.slice(0, -1).join(":");
+}
 
 function mergeUniqueKeywords(listA, listB) {
   const seen = new Set();
@@ -205,6 +327,149 @@ function migrateLegacyCategories(categories) {
   return result;
 }
 
+const CATEGORY_DICT_PATH = "屏幕时间/categories-dict.json";
+const RE_HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+
+function categoryTimestamp(value) {
+  return Number.isSafeInteger(value) && value >= 0 && value <= 8640000000000000 ? value : 0;
+}
+
+// Local settings tolerate old, partially populated rows. Never import a partial shared dictionary.
+function normalizeCategories(rows, strict = false) {
+  if (!Array.isArray(rows)) return [];
+  const categories = [];
+  for (const item of rows) {
+    const id = typeof item?.id === "string" ? item.id.trim() : "";
+    const name = typeof item?.name === "string" ? item.name.trim() : "";
+    const rawColor = typeof item?.color === "string" ? item.color.trim() : "";
+    const words = item?.keywords;
+    if (strict && (!id || !name || !RE_HEX_COLOR.test(rawColor) ||
+        !Array.isArray(words) || words.some((kw) => typeof kw !== "string") ||
+        categories.some((cat) => cat.id === id))) return [];
+    if (!id || !name) continue;
+    const color = RE_HEX_COLOR.test(rawColor)
+      ? (id === "chores" && /^#b8b1a6$/i.test(rawColor) ? "#786E65" : rawColor)
+      : DEFAULT_CATEGORIES.find((cat) => cat.id === id)?.color || "#8F8A82";
+    const keywords = Array.isArray(words)
+      ? words.filter((kw) => typeof kw === "string").map((kw) => kw.trim()).filter(Boolean)
+      : [];
+    categories.push({ id, name, color, keywords });
+  }
+  return migrateLegacyCategories(categories);
+}
+
+// null means absent. An unreadable, invalid or unsupported file must never be mistaken for absence.
+function categoriesMatch(left, right) {
+  if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+  return left.every((cat, index) => {
+    const expected = right[index];
+    return cat?.id === expected?.id &&
+      cat?.name === expected?.name &&
+      cat?.color === expected?.color &&
+      Array.isArray(cat?.keywords) &&
+      Array.isArray(expected?.keywords) &&
+      cat.keywords.length === expected.keywords.length &&
+      cat.keywords.every((keyword, keywordIndex) => keyword === expected.keywords[keywordIndex]);
+  });
+}
+
+function planCategorySync(settings, text, now) {
+  const local = categoryTimestamp(settings.categoriesUpdatedAtMs);
+  const categories = settings.categories;
+  const isUneditedDefault = local === 0 && categoriesMatch(categories, DEFAULT_CATEGORIES);
+  if (text !== null) {
+    let remote;
+    try { remote = JSON.parse(String(text).replace(/^\uFEFF/, "")); } catch { return null; }
+    if (remote?.schemaVersion !== 1 || categoryTimestamp(remote.updatedAtMs) !== remote.updatedAtMs) return null;
+    const normalized = normalizeCategories(remote.categories, true);
+    if (!normalized.length) return null;
+    if (remote.updatedAtMs > local || (isUneditedDefault && !categoriesMatch(normalized, categories))) {
+      return {
+        action: "pull",
+        categories: normalized,
+        updatedAtMs: remote.updatedAtMs,
+        text: JSON.stringify({
+          schemaVersion: 1,
+          updatedAt: new Date(remote.updatedAtMs).toISOString(),
+          updatedAtMs: remote.updatedAtMs,
+          categories: normalized,
+        }),
+      };
+    }
+    if (local === remote.updatedAtMs && (local > 0 || isUneditedDefault)) return null;
+  }
+  if (!categories.length) return null;
+  // An untouched built-in dictionary is a seed. Keep its version at zero so a
+  // late custom dictionary always wins, even when its edit timestamp is small.
+  const updatedAtMs = local || (isUneditedDefault ? 0 : now);
+  const payload = { schemaVersion: 1, updatedAt: new Date(updatedAtMs).toISOString(), updatedAtMs, categories };
+  return { action: "push", updatedAtMs, text: JSON.stringify(payload, null, 2) + "\n" };
+}
+
+class CategoryDictionarySync {
+  constructor(settings, io) {
+    this.settings = settings;
+    this.io = io;
+    this.signature = JSON.stringify(settings.categories);
+    this.editRevision = 0;
+    this.pending = Promise.resolve();
+  }
+
+  // All data.json writes run in order. An edit during a read supersedes that read.
+  save() {
+    const signature = JSON.stringify(this.settings.categories);
+    const changed = signature !== this.signature;
+    if (changed) {
+      this.signature = signature;
+      this.editRevision++;
+      // Two edits in the same millisecond still need distinct versions.
+      this.settings.categoriesUpdatedAtMs = Math.max(Date.now(), categoryTimestamp(this.settings.categoriesUpdatedAtMs) + 1);
+    }
+    return this.enqueue(true, changed);
+  }
+
+  sync() {
+    return this.enqueue(false, true);
+  }
+
+  enqueue(save, sync) {
+    const revision = this.editRevision;
+    const job = this.pending.then(async () => {
+      if (save) await this.io.persist(this.settings);
+      if (!sync || revision !== this.editRevision) return;
+      try {
+        await this.reconcile(this.settings.categoriesUpdatedAtMs);
+      } catch (error) {
+        console.warn("日记分类词典同步失败", error);
+      }
+    });
+    this.pending = job.catch(() => {});
+    return job;
+  }
+
+  async reconcile(version) {
+    const { settings, io } = this;
+    const text = await io.read();
+    if (version !== settings.categoriesUpdatedAtMs) return;
+    // Echoes from create/modify are queued behind the write and see an equal timestamp.
+    const plan = planCategorySync(settings, text, Date.now());
+    if (!plan) return;
+    if (plan.action === "push") {
+      const written = await io.write(plan.text, text);
+      if (!written || version || version !== settings.categoriesUpdatedAtMs) return;
+      // Only stamp a legacy dictionary after winning exclusive creation of the shared file.
+      settings.categoriesUpdatedAtMs = plan.updatedAtMs;
+      await io.persist(settings);
+      return;
+    }
+    settings.categories = plan.categories;
+    settings.categoriesUpdatedAtMs = plan.updatedAtMs;
+    this.signature = JSON.stringify(settings.categories);
+    await io.persist(settings);
+    io.refresh();
+  }
+}
+
 const UNCLASSIFIED_META = {
   id: "unclassified",
   name: "待归类",
@@ -213,46 +478,70 @@ const UNCLASSIFIED_META = {
 
 /**
  * Single source of truth for event classification (used by both stats & CM6 bold decoration).
- * Policy: one-click classification permanently adds the title into the category dictionary.
+ * Policy: inline `#category` tags are abolished; classification relies strictly on the
+ * category dictionary (`main:sub1:sub2` exact -> `main:sub1` -> `main`) and nocturnal sleep rule.
+ * Second-level sub-items (`depth >= 3`) require exact dictionary registration so they always
+ * surface in the unclassified reminder card as a replacement for `#inline` categories.
  */
-function classifyEventTitle(title, inlineCategory, categories, isSleepInBed) {
+function classifyEventTitle(title, _inlineCategory, categories, isSleepInBed) {
   const cats = Array.isArray(categories) && categories.length ? categories : DEFAULT_CATEGORIES;
-  const cleanTitle = extractMainTitle(title);
+  const segments = splitHierarchySegments(title);
+  const normTitle = segments.join(":");
+  const depth = segments.length;
+  const mainTitle = segments[0] || "";
 
-  // 1. Explicit inline tag `#分类`
-  if (inlineCategory) {
-    const byName = cats.find(
-      (c) => c.name === inlineCategory || c.id === inlineCategory
-    );
-    if (byName) return { ...byName, classified: true, source: "inline" };
-    if (Object.hasOwn(LEGACY_INLINE_CATEGORY_ALIASES, inlineCategory)) {
-      const aliasId = LEGACY_INLINE_CATEGORY_ALIASES[inlineCategory];
-      const byAlias = cats.find((c) => c.id === aliasId || c.name === "运动户外");
-      if (byAlias) return { ...byAlias, classified: true, source: "inline" };
+  if (normTitle) {
+    // 1. Exact full hierarchy match (supports 1/2/3-level dictionary entries)
+    for (const c of cats) {
+      if ((c.keywords || []).some((kw) => normalizeHierarchyTitle(kw) === normTitle)) {
+        return {
+          ...c,
+          classified: true,
+          source: "dictionary",
+          matchScope: depth >= 3 ? "exact-sub2" : depth === 2 ? "exact-sub" : "exact",
+        };
+      }
+    }
+
+    // 2. Second-level sub-items (`A:B:C`) must be explicitly classified instead of silently inheriting.
+    if (depth >= 3) {
+      return {
+        ...UNCLASSIFIED_META,
+        classified: false,
+        source: "unclassified",
+        matchScope: "unclassified-sub2",
+      };
+    }
+
+    // 3. Fallback to main title when 1st-level `主事项:子事项` is not independently classified
+    if (depth === 2 && mainTitle) {
+      for (const c of cats) {
+        if ((c.keywords || []).some((kw) => normalizeHierarchyTitle(kw) === mainTitle)) {
+          return {
+            ...c,
+            classified: true,
+            source: "dictionary",
+            matchScope: "main-fallback",
+          };
+        }
+      }
     }
   }
 
-  // 2. Fixed dictionary exact match (no substring matching so compound titles like `起床喝药` stay unclassified)
-  for (const c of cats) {
-    if ((c.keywords || []).some((kw) => kw === cleanTitle)) {
-      return { ...c, classified: true, source: "dictionary" };
-    }
-  }
-
-  // 3. Nocturnal in-bed sleep fallback
+  // 4. Nocturnal in-bed sleep fallback
   if (isSleepInBed) {
     const sleepCat = cats.find((c) => c.id === "sleep");
-    if (sleepCat) return { ...sleepCat, classified: true, source: "sleep-rule" };
+    if (sleepCat) return { ...sleepCat, classified: true, source: "sleep-rule", matchScope: "sleep" };
   }
 
-  return { ...UNCLASSIFIED_META, classified: false, source: "unclassified" };
+  return { ...UNCLASSIFIED_META, classified: false, source: "unclassified", matchScope: "none" };
 }
 
 function findExactKeywordCategoryId(categories, title) {
-  const cleanTitle = String(title || "").trim();
+  const cleanTitle = normalizeHierarchyTitle(title);
   if (!cleanTitle) return null;
   for (const c of categories || DEFAULT_CATEGORIES) {
-    if ((c.keywords || []).some((kw) => kw === cleanTitle)) {
+    if ((c.keywords || []).some((kw) => normalizeHierarchyTitle(kw) === cleanTitle)) {
       return c.id;
     }
   }
@@ -260,10 +549,10 @@ function findExactKeywordCategoryId(categories, title) {
 }
 
 function addKeywordPermanently(categories, categoryId, title) {
-  const cleanTitle = String(title || "").trim();
+  const cleanTitle = normalizeHierarchyTitle(title);
   if (!cleanTitle) return categories;
   return (categories || DEFAULT_CATEGORIES).map((c) => {
-    const filtered = (c.keywords || []).filter((kw) => kw !== cleanTitle);
+    const filtered = (c.keywords || []).filter((kw) => normalizeHierarchyTitle(kw) !== cleanTitle);
     if (c.id === categoryId) {
       return { ...c, keywords: [...filtered, cleanTitle] };
     }
@@ -272,11 +561,11 @@ function addKeywordPermanently(categories, categoryId, title) {
 }
 
 function removeKeywordPermanently(categories, title) {
-  const cleanTitle = String(title || "").trim();
+  const cleanTitle = normalizeHierarchyTitle(title);
   if (!cleanTitle) return categories;
   return (categories || DEFAULT_CATEGORIES).map((c) => ({
     ...c,
-    keywords: (c.keywords || []).filter((kw) => kw !== cleanTitle),
+    keywords: (c.keywords || []).filter((kw) => normalizeHierarchyTitle(kw) !== cleanTitle),
   }));
 }
 
@@ -341,6 +630,14 @@ function finalizeSubEvents(subMap) {
     );
 }
 
+// A minute item or normal companion can have several visible pieces after coverage splitting.
+function countOccurrence(event, seen) {
+  if (!(event.isMinutePart || (event.fromCompanion && !event.sourceTitle)) || !event.sourceEvent) return 1;
+  if (seen.has(event.sourceEvent)) return 0;
+  seen.add(event.sourceEvent);
+  return 1;
+}
+
 function aggregateRange(enrichedDays, categories) {
   const cats = Array.isArray(categories) && categories.length ? categories : DEFAULT_CATEGORIES;
   const catMap = new Map();
@@ -376,12 +673,15 @@ function aggregateRange(enrichedDays, categories) {
   for (const day of enrichedDays) {
     const dayCatMins = {};
     let dayTotal = 0;
+    const countedParts = new Set();
+    const effectiveParts = new Set();
     for (const ev of day.events) {
+      const occurrence = countOccurrence(ev, countedParts);
       const effectiveMin = ev.effectiveDurationMin ?? ev.durationMin;
       const bucket = catMap.get(ev.categoryId) || catMap.get(UNCLASSIFIED_META.id);
       bucket.minutes += effectiveMin;
       if (effectiveMin > 0 || !ev.isCompanion) {
-        bucket.count += 1;
+        bucket.count += countOccurrence(ev, effectiveParts);
       }
 
       if (effectiveMin > 0) {
@@ -393,8 +693,9 @@ function aggregateRange(enrichedDays, categories) {
         }
       }
 
-      const mainTitle = extractMainTitle(ev.title);
-      const subTitle = extractSubTitle(ev.title);
+      const normEvTitle = normalizeHierarchyTitle(ev.title);
+      const mainTitle = extractMainTitle(normEvTitle);
+      const subTitle = extractSubTitle(normEvTitle);
       const evKey = mainTitle + "::" + ev.categoryId;
       const prevEv = byEventCat.get(evKey) || {
         title: mainTitle,
@@ -406,24 +707,25 @@ function aggregateRange(enrichedDays, categories) {
         subMap: new Map(),
       };
       prevEv.minutes += ev.durationMin;
-      prevEv.count += 1;
+      prevEv.count += occurrence;
       const prevSub = prevEv.subMap.get(subTitle) || { minutes: 0, count: 0 };
       prevSub.minutes += ev.durationMin;
-      prevSub.count += 1;
+      prevSub.count += occurrence;
       prevEv.subMap.set(subTitle, prevSub);
       byEventCat.set(evKey, prevEv);
 
       if (!ev.classified) {
-        const curU = unclassifiedByTitle.get(mainTitle) || {
-          title: mainTitle,
+        const unclassifiedKey = isSecondLevelSubItem(normEvTitle) ? normEvTitle : mainTitle;
+        const curU = unclassifiedByTitle.get(unclassifiedKey) || {
+          title: unclassifiedKey,
           totalMinutes: 0,
           count: 0,
           latestDate: day.date,
         };
         curU.totalMinutes += ev.durationMin;
-        curU.count += 1;
+        curU.count += occurrence;
         curU.latestDate = day.date;
-        unclassifiedByTitle.set(mainTitle, curU);
+        unclassifiedByTitle.set(unclassifiedKey, curU);
       }
 
       if (ev.planStartDelta != null || ev.planEndDelta != null) {
@@ -926,6 +1228,7 @@ function buildCategoryBreakdown(days) {
     const segments = [...(day.dayBarSegments ?? day.events ?? [])]
       .sort((a, b) => a.startMinOfDay - b.startMinOfDay);
     let recordedUntil = 0;
+    const countedParts = new Set();
     for (const segment of segments) {
       const start = Math.max(recordedUntil, segment.startMinOfDay);
       const end = Math.min(1440, segment.endMinOfDay);
@@ -937,18 +1240,20 @@ function buildCategoryBreakdown(days) {
         mainMap = new Map();
         byCategory.set(segment.categoryId, mainMap);
       }
-      const mainTitle = extractMainTitle(segment.title);
-      const subTitle = extractSubTitle(segment.title);
+      const normSegTitle = normalizeHierarchyTitle(segment.title);
+      const mainTitle = extractMainTitle(normSegTitle);
+      const subTitle = extractSubTitle(normSegTitle);
       let mainEntry = mainMap.get(mainTitle);
       if (!mainEntry) {
         mainEntry = { title: mainTitle, minutes: 0, count: 0, subMap: new Map() };
         mainMap.set(mainTitle, mainEntry);
       }
       mainEntry.minutes += dur;
-      mainEntry.count += 1;
+      const occurrence = countOccurrence(segment, countedParts);
+      mainEntry.count += occurrence;
       const prevSub = mainEntry.subMap.get(subTitle) || { minutes: 0, count: 0 };
       prevSub.minutes += dur;
-      prevSub.count += 1;
+      prevSub.count += occurrence;
       mainEntry.subMap.set(subTitle, prevSub);
     }
   }
@@ -969,6 +1274,16 @@ module.exports = {
   DEFAULT_CATEGORIES,
   UNCLASSIFIED_META,
   migrateLegacyCategories,
+  CATEGORY_DICT_PATH,
+  categoryTimestamp,
+  normalizeCategories,
+  planCategorySync,
+  CategoryDictionarySync,
+  splitHierarchySegments,
+  normalizeHierarchyTitle,
+  getHierarchyDepth,
+  isSecondLevelSubItem,
+  extractParentHierarchyTitle,
   classifyEventTitle,
   findExactKeywordCategoryId,
   addKeywordPermanently,

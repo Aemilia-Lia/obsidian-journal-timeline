@@ -3,7 +3,6 @@
 const { ItemView, Notice } = require("obsidian");
 const {
   formatDateKey,
-  extractMainTitle,
   stripTrailingLinkMarker,
   formatEventDisplayTitle,
   formatHHmm,
@@ -11,6 +10,7 @@ const {
   dateKeyToDayIndex,
 } = require("../core/parser.js");
 const {
+  normalizeHierarchyTitle,
   aggregateRange,
   getWeekBounds,
   buildWeekTracking,
@@ -40,6 +40,7 @@ const {
 const VIEW_TYPE_TIMELINE = "obsidian-journal-timeline-view";
 const WEEKDAY_MON_FIRST = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 const SEARCH_PAGE_SIZE = 50;
+const DICT_PREVIEW_LIMIT = 6;
 
 function appendHighlightedText(parentEl, text, matcher) {
   const str = String(text || "");
@@ -145,13 +146,10 @@ function mountDayTimeline(card, box, day, options = {}) {
     if (!p || p.segment || !p.gap) return null;
     const min = p.exactMin;
     return (
-      anchors.find(
-        (item) =>
-          item.startMin >= p.gap.startMin &&
-          item.endMin <= p.gap.endMin &&
-          min >= item.startMin &&
-          min <= item.endMin
-      ) || null
+      anchors.find((item) => item.startMin === p.gap.startMin && item.endMin === p.gap.endMin) ||
+      anchors.find((item) => item.startMin <= p.gap.startMin && item.endMin >= p.gap.endMin) ||
+      anchors.find((item) => min >= item.startMin && min < item.endMin) ||
+      null
     );
   };
   box.tabIndex = 0;
@@ -163,12 +161,16 @@ function mountDayTimeline(card, box, day, options = {}) {
 
   const DESKTOP_HOVER_PAD_X = 28;
   const DESKTOP_HOVER_PAD_Y = 24;
+  const headerEl = card.querySelector?.(".tj-card-head") || null;
   let current = null, currentGapAnchor = null, captured = null, touchId = null, timer = null;
   let activeTouch = false, desktopHovering = false, downPoint = null, inserting = false;
   let lastTipTouchMode = false;
   const doc = box.ownerDocument;
   const win = doc.defaultView;
 
+  function isHeaderTarget(target) {
+    return Boolean(target?.closest?.(".tj-card-head, button, a, input, select, textarea"));
+  }
   function checkDesktopDrag(e) {
     if (downPoint && Math.hypot(e.clientX - downPoint.clientX, e.clientY - downPoint.clientY) > 6) {
       downPoint = null;
@@ -176,17 +178,20 @@ function mountDayTimeline(card, box, day, options = {}) {
   }
   function isInDesktopHoverZone(clientX, clientY) {
     const r = card.getBoundingClientRect();
+    const topBound = headerEl ? headerEl.getBoundingClientRect().bottom : r.top - DESKTOP_HOVER_PAD_Y;
     return (
       clientX >= r.left - DESKTOP_HOVER_PAD_X &&
       clientX <= r.right + DESKTOP_HOVER_PAD_X &&
-      clientY >= r.top - DESKTOP_HOVER_PAD_Y &&
+      clientY >= topBound &&
       clientY <= r.bottom + DESKTOP_HOVER_PAD_Y
     );
   }
   function onDocPointerMove(e) {
     if (e.pointerType === "touch" || touchId != null) return;
     checkDesktopDrag(e);
-    if (captured != null || isInDesktopHoverZone(e.clientX, e.clientY)) {
+    if (captured != null) {
+      track(e);
+    } else if (!isHeaderTarget(e.target) && isInDesktopHoverZone(e.clientX, e.clientY)) {
       track(e);
     } else {
       hide();
@@ -349,6 +354,10 @@ function mountDayTimeline(card, box, day, options = {}) {
   }
   function enterDesktopHover(e) {
     if (e.pointerType === "touch" || touchId != null) return;
+    if (captured == null && (isHeaderTarget(e.target) || !isInDesktopHoverZone(e.clientX, e.clientY))) {
+      hide();
+      return;
+    }
     checkDesktopDrag(e);
     if (desktopHovering) return;
     startDesktopHover();
@@ -358,6 +367,10 @@ function mountDayTimeline(card, box, day, options = {}) {
   listenCard("pointermove", enterDesktopHover);
   listenCard("pointerdown", (e) => {
     if (e.pointerType === "touch" || e.button !== 0) return;
+    if (isHeaderTarget(e.target) || !isInDesktopHoverZone(e.clientX, e.clientY)) {
+      hide();
+      return;
+    }
     startDesktopHover();
     downPoint = isInsideSvg(e) ? { clientX: e.clientX, clientY: e.clientY } : null;
     try { card.setPointerCapture(e.pointerId); } catch { /* Ignore synthetic events. */ }
@@ -442,9 +455,22 @@ function mountDayTimeline(card, box, day, options = {}) {
       activeTouch && !tip.hidden && current && !current.segment && currentGapAnchor
         ? currentGapAnchor
         : null;
+    const dropBlockedMiddleGap =
+      !dropAnchor &&
+      activeTouch &&
+      !tip.hidden &&
+      current &&
+      !current.segment &&
+      current.gap &&
+      current.gap.startMin > 0 &&
+      current.gap.endMin < 1440
+        ? current.gap
+        : null;
     reset();
     if (dropAnchor) {
       invokeGapClick({ startMin: dropAnchor.startMin, endMin: dropAnchor.endMin }, dropAnchor);
+    } else if (dropBlockedMiddleGap) {
+      invokeGapClick({ startMin: dropBlockedMiddleGap.startMin, endMin: dropBlockedMiddleGap.endMin }, null);
     }
   });
   listen("touchcancel", reset);
@@ -702,6 +728,7 @@ class TimelineStatsView extends ItemView {
     this._renderCleanups = new Set();
     this._lastRenderToday = null;
     this._searchState = null;
+    this._expandedDictCats = new Set();
   }
 
   ensureSearchState(todayStr) {
@@ -759,11 +786,35 @@ class TimelineStatsView extends ItemView {
     }
 
     const seq = ++this._renderSeq;
+    const todayStr = formatDateKey(new Date());
+
+    if (this.mode === "dict") {
+      if (
+        this._lastRenderToday &&
+        this._lastRenderToday !== todayStr &&
+        this.anchorDate === this._lastRenderToday
+      ) {
+        this.anchorDate = todayStr;
+      }
+      this._lastRenderToday = todayStr;
+      this.clearInteractions();
+      const offscreen = document.createElement("div");
+      this.renderHeader(offscreen, todayStr);
+      this.renderDictionaryView(offscreen);
+      if (seq !== this._renderSeq) return;
+      const frag = document.createDocumentFragment();
+      while (offscreen.firstChild) {
+        frag.appendChild(offscreen.firstChild);
+      }
+      container.empty();
+      container.addClass("tj-view-root");
+      container.appendChild(frag);
+      return;
+    }
 
     const allDays = await this.plugin.loadAllEnrichedDays();
     if (seq !== this._renderSeq) return;
 
-    const todayStr = formatDateKey(new Date());
     if (!this.anchorDate) {
       // Prefer currently open diary date, then today if present, otherwise latest diary in vault
       const activeDiaryDate =
@@ -789,7 +840,7 @@ class TimelineStatsView extends ItemView {
     this.clearInteractions();
     const offscreen = document.createElement("div");
     this.renderHeader(offscreen, todayStr);
-    if (this.mode !== "dict" && this.mode !== "search") {
+    if (this.mode !== "search") {
       this.renderQuickBar(offscreen, todayStr);
     }
 
@@ -799,10 +850,8 @@ class TimelineStatsView extends ItemView {
       this.renderWeekView(offscreen, allDays);
     } else if (this.mode === "month") {
       this.renderMonthView(offscreen, allDays);
-    } else if (this.mode === "search") {
-      this.renderSearchView(offscreen, allDays, todayStr);
     } else {
-      this.renderDictionaryView(offscreen);
+      this.renderSearchView(offscreen, allDays, todayStr);
     }
 
     if (seq !== this._renderSeq) return;
@@ -832,6 +881,9 @@ class TimelineStatsView extends ItemView {
         text: tab.label,
       });
       btn.addEventListener("click", () => {
+        if (tab.id === "dict" && this.mode !== "dict") {
+          this._expandedDictCats.clear();
+        }
         this.mode = tab.id;
         this.render();
       });
@@ -1054,11 +1106,23 @@ class TimelineStatsView extends ItemView {
 
     const agg = aggregateRange([day], this.plugin.settings.categories);
 
-    // 1. Warnings (if any)
-    if (day.warnings && day.warnings.length > 0) {
-      const warnCard = container.createDiv({ cls: "tj-card tj-warn-card" });
-      warnCard.createDiv({ cls: "tj-card-title", text: `解析提示（${day.warnings.length}）` });
-      for (const w of day.warnings) {
+    // 1. Pending `int` time-range hints & syntax warnings (if any)
+    const warnings = day.warnings || [];
+    const intHints = day.intHints || [];
+    if (warnings.length > 0 || intHints.length > 0) {
+      const totalItems = warnings.length + intHints.length;
+      const warnCard = container.createDiv({
+        cls: warnings.length > 0 ? "tj-card tj-warn-card" : "tj-card tj-hint-card",
+      });
+      warnCard.createDiv({ cls: "tj-card-title", text: `解析提示（${totalItems}）` });
+      for (const h of intHints) {
+        const hourLabel = h.hour != null ? `${String(h.hour).padStart(2, "0")} 点` : "时间轴";
+        warnCard.createDiv({
+          cls: "tj-hint-item",
+          text: `${hourLabel}「${h.raw}」：${h.reason}`,
+        });
+      }
+      for (const w of warnings) {
         const dayPrefix = w.date && w.date !== day.date ? "前日 " : "";
         const hourLabel =
           w.hour != null ? `${dayPrefix}${String(w.hour).padStart(2, "0")} 点` : "时间轴";
@@ -1072,9 +1136,23 @@ class TimelineStatsView extends ItemView {
     // 2. 24-hour SVG timeline bar (two 12-hour rows for crisp mobile/sidebar legibility)
     const dayCoverage = buildCoverageDonut([day]);
     const barCard = container.createDiv({ cls: "tj-card tj-timeline-card" });
-    barCard.createDiv({
+    const barHead = barCard.createDiv({ cls: "tj-card-head" });
+    barHead.createDiv({
       cls: "tj-card-title",
       text: `24 小时时间轴（已记 ${formatDuration(dayCoverage.recordedMinutes)}）`,
+    });
+    const reconcileBtn = barHead.createEl("button", {
+      cls: "tj-link-btn tj-reconcile-trigger",
+      text: "一键收账",
+    });
+    reconcileBtn.setAttr("title", `依据双端屏幕底账预览并细化 ${day.date} 时间轴`);
+    reconcileBtn.addEventListener("click", async () => {
+      reconcileBtn.disabled = true;
+      try {
+        await this.plugin.openReconcilePreviewForDate(day.date);
+      } finally {
+        reconcileBtn.disabled = false;
+      }
     });
     const svgBox = barCard.createDiv({ cls: "tj-svg-wrap tj-timeline-control" });
     svgBox.innerHTML = renderDayTimelineSvg(day);
@@ -1772,7 +1850,7 @@ class TimelineStatsView extends ItemView {
         if (item.matchedEvents.length > 0) {
           head.createSpan({
             cls: "tj-mono tj-muted tj-search-entry-sum",
-            text: `${formatEffAndComp(item.matchedEventMinutes, item.matchedEffectiveMinutes, item.matchedCompanionMinutes)} (${item.matchedEvents.length}次)`,
+            text: `${formatEffAndComp(item.matchedEventMinutes, item.matchedEffectiveMinutes, item.matchedCompanionMinutes)} (${item.matchedEventCount}次)`,
           });
         }
         if (item.tags.length > 0) {
@@ -1862,18 +1940,41 @@ class TimelineStatsView extends ItemView {
         await this.render();
       });
 
+      const keywords = cat.keywords || [];
+      const catKey = cat.id || cat.name;
+      const hasOverflow = keywords.length > DICT_PREVIEW_LIMIT;
+      if (!hasOverflow) {
+        this._expandedDictCats.delete(catKey);
+      }
+
       titleWrap.createSpan({ cls: "tj-dict-cat-name", text: cat.name });
       titleWrap.createSpan({
         cls: "tj-muted tj-dict-count",
-        text: `${(cat.keywords || []).length} 项`,
+        text: `${keywords.length} 项`,
       });
 
+      const headCollapseBtn = hasOverflow
+        ? head.createEl("button", {
+            cls: "tj-dict-head-toggle",
+            text: "收起",
+            type: "button",
+          })
+        : null;
+
       const tagsWrap = card.createDiv({ cls: "tj-dict-tags" });
-      const keywords = cat.keywords || [];
-      if (keywords.length === 0) {
-        tagsWrap.createSpan({ cls: "tj-muted tj-dict-empty", text: "暂无绑定事项" });
-      } else {
-        for (const kw of keywords) {
+      const renderTags = () => {
+        tagsWrap.empty();
+        if (keywords.length === 0) {
+          tagsWrap.createSpan({ cls: "tj-muted tj-dict-empty", text: "暂无绑定事项" });
+          return;
+        }
+        const isExpanded = hasOverflow && this._expandedDictCats.has(catKey);
+        if (headCollapseBtn) {
+          headCollapseBtn.style.display = isExpanded ? "" : "none";
+          headCollapseBtn.setAttr("aria-expanded", isExpanded ? "true" : "false");
+        }
+        const visibleKeywords = isExpanded ? keywords : keywords.slice(0, DICT_PREVIEW_LIMIT);
+        for (const kw of visibleKeywords) {
           const tag = tagsWrap.createSpan({ cls: "tj-dict-tag" });
           tag.style.borderColor = cat.color;
           tag.createSpan({ text: kw });
@@ -1902,7 +2003,33 @@ class TimelineStatsView extends ItemView {
             );
           });
         }
+        if (hasOverflow) {
+          const hiddenCount = keywords.length - DICT_PREVIEW_LIMIT;
+          const toggleBtn = tagsWrap.createEl("button", {
+            cls: "tj-dict-toggle" + (isExpanded ? " is-expanded" : ""),
+            text: isExpanded ? "收起" : `展开其余 ${hiddenCount} 项`,
+            type: "button",
+          });
+          toggleBtn.setAttr("aria-expanded", isExpanded ? "true" : "false");
+          toggleBtn.addEventListener("click", () => {
+            if (this._expandedDictCats.has(catKey)) {
+              this._expandedDictCats.delete(catKey);
+            } else {
+              this._expandedDictCats.add(catKey);
+            }
+            renderTags();
+          });
+        }
+      };
+
+      if (headCollapseBtn) {
+        headCollapseBtn.addEventListener("click", () => {
+          this._expandedDictCats.delete(catKey);
+          renderTags();
+        });
       }
+
+      renderTags();
 
       const addRow = card.createDiv({ cls: "tj-dict-add-row" });
       const input = addRow.createEl("input", {
@@ -1915,7 +2042,7 @@ class TimelineStatsView extends ItemView {
         text: "+ 添加",
       });
       const doAdd = async () => {
-        const val = extractMainTitle(stripTrailingLinkMarker(input.value.trim()).cleanPrefix);
+        const val = normalizeHierarchyTitle(stripTrailingLinkMarker(input.value.trim()).cleanPrefix);
         if (!val) return;
         const { previousCategoryId } = await this.plugin.classifyTitlePermanently(
           cat.id,

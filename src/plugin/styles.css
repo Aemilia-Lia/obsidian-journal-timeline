@@ -1,3 +1,9 @@
+/* Keep comma-separated placeholder names editable in narrow settings panes. */
+.setting-item-control input.tj-rewritable-items {
+  width: min(20em, 100%);
+  min-width: 0;
+}
+
 /* === Editor & Reading View Timeline Styling === */
 .tj-timeline-line {
   padding-left: 2.35em !important;
@@ -657,6 +663,52 @@
   color: var(--text-error);
 }
 
+.tj-view-root button.tj-dict-toggle,
+.tj-dict-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: auto;
+  min-height: 28px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px dashed var(--background-modifier-border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.tj-view-root button.tj-dict-toggle:hover,
+.tj-dict-toggle:hover {
+  color: var(--text-normal);
+  border-color: var(--text-muted);
+  background: var(--background-modifier-hover);
+}
+
+.tj-view-root button.tj-dict-head-toggle,
+.tj-dict-head-toggle {
+  height: auto;
+  min-height: 22px;
+  padding: 1px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.tj-view-root button.tj-dict-head-toggle:hover,
+.tj-dict-head-toggle:hover {
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+}
+
 .tj-dict-empty {
   font-size: 12px;
 }
@@ -1214,6 +1266,15 @@
   color: #A66E2E;
 }
 
+.tj-hint-card {
+  border-color: var(--background-modifier-border);
+}
+
+.tj-hint-item {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .tj-week-table-wrap {
   overflow-x: auto;
 }
@@ -1395,6 +1456,18 @@
   width: 28px;
   height: 28px;
   font-size: 15px;
+}
+
+.is-mobile .tj-view-root button.tj-dict-toggle {
+  min-height: 32px;
+  padding: 4px 12px;
+  font-size: 12px;
+}
+
+.is-mobile .tj-view-root button.tj-dict-head-toggle {
+  min-height: 28px;
+  padding: 3px 10px;
+  font-size: 12px;
 }
 
 /* Fix Obsidian Android date property input where left calendar icon overlaps the first digit */
@@ -1733,4 +1806,219 @@
     stroke-width: 1px;
     fill: transparent;
   }
+}
+
+/* Reconcile trigger & preview modal */
+.tj-reconcile-trigger {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.modal.tj-reconcile-modal {
+  width: min(760px, 92vw);
+  max-width: 92vw;
+}
+
+.tj-reconcile-modal-content {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tj-reconcile-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.tj-reconcile-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.tj-reconcile-meta {
+  word-break: break-word;
+}
+
+.tj-reconcile-alert {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  border: 1px solid var(--background-modifier-border);
+}
+
+.tj-reconcile-alert.is-warn {
+  background: rgba(196, 154, 108, 0.14);
+  border-color: rgba(196, 154, 108, 0.55);
+}
+
+.tj-reconcile-alert.is-info {
+  background: var(--background-secondary);
+}
+
+.tj-reconcile-alert-title {
+  font-weight: 600;
+}
+
+.tj-reconcile-alert-item {
+  word-break: break-word;
+}
+
+.tj-reconcile-unbound-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.tj-reconcile-unbound-chip {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+}
+
+.tj-reconcile-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tj-reconcile-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tj-reconcile-toolbar-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.tj-reconcile-nochange {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.tj-reconcile-rows {
+  display: flex;
+  flex-direction: column;
+  max-height: min(48vh, 420px);
+  overflow-y: auto;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-primary);
+}
+
+.tj-reconcile-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.tj-reconcile-row:last-child {
+  border-bottom: none;
+}
+
+.tj-reconcile-row.is-changed {
+  background: rgba(59, 130, 184, 0.08);
+  box-shadow: inset 3px 0 0 var(--interactive-accent);
+}
+
+.tj-reconcile-hour {
+  flex: 0 0 auto;
+  width: 24px;
+  font-weight: 600;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.tj-reconcile-line {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tj-reconcile-before {
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.tj-reconcile-after {
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+mark.tj-reconcile-hl {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(59, 130, 184, 0.22);
+  color: var(--text-normal);
+  font-weight: 600;
+}
+
+.theme-dark mark.tj-reconcile-hl {
+  background: rgba(96, 165, 250, 0.28);
+}
+
+.tj-reconcile-empty {
+  padding: 12px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.tj-reconcile-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.is-mobile .modal.tj-reconcile-modal {
+  width: 96vw;
+  max-width: 96vw;
+}
+
+.is-mobile .tj-reconcile-rows {
+  max-height: 44vh;
+}
+
+.is-mobile .tj-reconcile-row {
+  padding: 7px 8px;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.is-mobile .tj-reconcile-actions {
+  gap: 10px;
+}
+
+.is-mobile .tj-reconcile-actions button {
+  min-height: 36px;
+  padding: 6px 14px;
 }

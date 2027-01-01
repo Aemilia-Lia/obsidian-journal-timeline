@@ -1,0 +1,40 @@
+<Window x:Class="PcScreenTime.Viewer.BindingWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="事项绑定" Width="540" Height="600" MinWidth="440" MinHeight="480"
+        Background="{StaticResource PageBgBrush}" WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False" TextOptions.TextFormattingMode="Ideal">
+    <DockPanel Margin="20">
+        <StackPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+            <TextBlock x:Name="Hint" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" Margin="0,0,0,10" />
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Content="取消" IsCancel="True" Style="{StaticResource SubtleButtonStyle}" Margin="0,0,8,0" />
+                <Button Content="保存绑定" IsDefault="True" Click="OnSave" Style="{StaticResource PrimaryButtonStyle}" />
+            </StackPanel>
+        </StackPanel>
+        <StackPanel DockPanel.Dock="Top">
+            <TextBlock Text="程序进程名" Margin="0,0,0,5" />
+            <TextBox x:Name="ProcessBox" Padding="8,5" />
+            <TextBlock Text="匹配范围" Margin="0,12,0,5" />
+            <DockPanel>
+                <ComboBox x:Name="ScopeBox" Width="136" Padding="7,5" Margin="0,0,8,0">
+                    <ComboBoxItem Content="整个程序" />
+                    <ComboBoxItem Content="按站点" />
+                    <ComboBoxItem Content="窗口标题包含" />
+                </ComboBox>
+                <TextBox x:Name="PatternBox" Padding="8,5" />
+            </DockPanel>
+            <TextBlock Text="绑定事项" Margin="0,12,0,5" />
+            <TextBox x:Name="ItemBox" Padding="8,5" FontSize="15" />
+            <TextBlock x:Name="CategoryLabel" Text="事项归类（同步至日记词典）" Margin="0,12,0,6" />
+            <ScrollViewer MaxHeight="104" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <WrapPanel x:Name="CategoryPanel" />
+            </ScrollViewer>
+            <TextBlock Text="或从日记词典点选已有事项" Margin="0,12,0,8"
+                       Foreground="{StaticResource TextMutedBrush}" />
+        </StackPanel>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel x:Name="Keywords" />
+        </ScrollViewer>
+    </DockPanel>
+</Window>

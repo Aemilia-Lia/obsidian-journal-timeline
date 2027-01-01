@@ -213,7 +213,11 @@ function searchDiaries(allDays, criteria = {}) {
     let dayMatchedEventMinutes = 0;
     let dayMatchedEffectiveMinutes = 0;
     let dayMatchedCompanionMinutes = 0;
+    // Coverage slices of one companion are one hit. Legacy dual halves
+    // still count individually, as do repeated equal names in a minute group.
+    const occurrences = new Map();
     for (const ev of matchedEvents) {
+      const owner = ev.fromCompanion && !ev.sourceTitle ? ev.sourceEvent : ev;
       const dur = ev.durationMin || 0;
       const eff =
         typeof ev.effectiveDurationMin === "number"
@@ -222,20 +226,19 @@ function searchDiaries(allDays, criteria = {}) {
             ? 0
             : dur;
       const comp = Math.max(0, dur - eff);
+      occurrences.set(owner, (occurrences.get(owner) || 0) + dur);
       dayMatchedEventMinutes += dur;
       dayMatchedEffectiveMinutes += eff;
       dayMatchedCompanionMinutes += comp;
     }
     if (matchedEvents.length > 0) {
       matchedEventDayCount += 1;
-      totalMatchedEventCount += matchedEvents.length;
+      totalMatchedEventCount += occurrences.size;
       totalMatchedEventMinutes += dayMatchedEventMinutes;
       totalMatchedEffectiveMinutes += dayMatchedEffectiveMinutes;
       totalMatchedCompanionMinutes += dayMatchedCompanionMinutes;
-      for (const ev of matchedEvents) {
-        if ((ev.durationMin || 0) > maxSingleEventMinutes) {
-          maxSingleEventMinutes = ev.durationMin || 0;
-        }
+      for (const minutes of occurrences.values()) {
+        maxSingleEventMinutes = Math.max(maxSingleEventMinutes, minutes);
       }
       const ym = day.date.slice(0, 7);
       const bucket = monthlyMap.get(ym) || {
@@ -246,7 +249,7 @@ function searchDiaries(allDays, criteria = {}) {
         companionMinutes: 0,
         days: 0,
       };
-      bucket.count += matchedEvents.length;
+      bucket.count += occurrences.size;
       bucket.minutes += dayMatchedEventMinutes;
       bucket.effectiveMinutes += dayMatchedEffectiveMinutes;
       bucket.companionMinutes += dayMatchedCompanionMinutes;
@@ -265,6 +268,7 @@ function searchDiaries(allDays, criteria = {}) {
       tags: dayTags,
       matchedTags,
       matchedEvents,
+      matchedEventCount: occurrences.size,
       matchedEventMinutes: dayMatchedEventMinutes,
       matchedEffectiveMinutes: dayMatchedEffectiveMinutes,
       matchedCompanionMinutes: dayMatchedCompanionMinutes,

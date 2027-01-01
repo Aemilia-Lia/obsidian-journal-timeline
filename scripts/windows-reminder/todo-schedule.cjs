@@ -25,6 +25,19 @@ const RE_ACTUAL_END_LEGACY = /^([0-5]\d)\.([^\d.].*)$/;
 const RE_ACTUAL_START = /^([0-5]\d)(.+)$/;
 const RE_INTERPOLATED_EVENT = /^int(.+)$/;
 const RE_TRAILING_LINK_MARKER = /([1-9]\d?)([)）])$/;
+const RE_TRAILING_VAR_MARKER = /([A-Z])([)）])$/;
+const RE_VAR_REF_PREFIX = /^([A-Z])([)）])(?:([:：])(.+))?$/;
+
+const RE_TASK_CLOCK = "(?:[01]\\d|2[0-3]):?[0-5]\\d";
+const RE_TASK_RANGE = new RegExp("(" + RE_TASK_CLOCK + ")[ \\t]*[-.][ \\t]*(" + RE_TASK_CLOCK + ")$");
+const RE_TASK_END_POINT = new RegExp("\\.(" + RE_TASK_CLOCK + ")$");
+const RE_TASK_POINT = new RegExp("(" + RE_TASK_CLOCK + ")$");
+const RE_TASK_EXACT_RANGE = new RegExp("^(" + RE_TASK_CLOCK + ")[ \\t]*[-.][ \\t]*(" + RE_TASK_CLOCK + ")$");
+const RE_TASK_EXACT_END_POINT = new RegExp("^\\.(" + RE_TASK_CLOCK + ")$");
+const RE_TASK_EXACT_POINT = new RegExp("^(" + RE_TASK_CLOCK + ")$");
+const RE_TASK_TAG = /^(?:\[([^\]]+)\]|【([^】]+)】)[ \t]*/;
+const RE_TRAILING_REMINDER = /([ \t]*)([(（][Tt](?:[=＝](\d+))?)$/;
+const MAX_REMINDER_LEAD_MINUTES = 720;
 
 const SLEEP_TITLE_SET = new Set(["睡觉", "上床", "入睡", "就寝", "睡眠"]);
 
@@ -54,6 +67,313 @@ function stripTrailingLinkMarker(text) {
     rawMarker,
     markerId: m[1],
   };
+}
+
+function stripTrailingVarMarker(text) {
+  const input = String(text || "");
+  const m = RE_TRAILING_VAR_MARKER.exec(input);
+  if (!m) {
+    return { cleanPrefix: input, varDef: null, rawVar: "" };
+  }
+  const rawVar = m[0];
+  const cleanPrefix = input.slice(0, input.length - rawVar.length);
+  if (!cleanPrefix.trim() || hasUnmatchedOpenParen(cleanPrefix)) {
+    return { cleanPrefix: input, varDef: null, rawVar: "" };
+  }
+  return {
+    cleanPrefix,
+    varDef: m[1],
+    rawVar,
+  };
+}
+
+function parseVarRefPrefix(text) {
+  const m = RE_VAR_REF_PREFIX.exec(String(text || ""));
+  if (!m) return null;
+  return {
+    varRef: m[1],
+    rawVarRef: m[1] + m[2],
+    varRefSep: m[3] || "",
+    varRefSub: m[4] || "",
+  };
+}
+
+function stripTitleVarAndQuote(rawText) {
+  let text = String(rawText || "").trim();
+  let varDef = null;
+  let varDefRaw = "";
+  const v = stripTrailingVarMarker(text);
+  if (v.varDef) {
+    text = v.cleanPrefix.trimEnd();
+    varDef = v.varDef;
+    varDefRaw = v.rawVar;
+  }
+  let disambigQuoteRaw = "";
+  if (/\d'$/.test(text)) {
+    text = text.slice(0, -1);
+    disambigQuoteRaw = "'";
+  }
+  const ref = parseVarRefPrefix(text);
+  return {
+    title: text,
+    varDef,
+    varDefRaw,
+    disambigQuoteRaw,
+    varRef: ref ? ref.varRef : null,
+    varRefRaw: ref ? ref.rawVarRef : "",
+    varRefSep: ref ? ref.varRefSep : "",
+    varRefSub: ref ? ref.varRefSub : "",
+  };
+}
+
+function stripTrailingReminder(text) {
+  const input = String(text || "").trimEnd();
+  const match = RE_TRAILING_REMINDER.exec(input);
+  if (!match) {
+    return { cleanBody: input, reminder: null, reminderSpan: null, rawReminderSuffix: "" };
+  }
+  const cleanBody = input.slice(0, match.index);
+  if (!cleanBody.trim()) {
+    return { cleanBody: input, reminder: null, reminderSpan: null, rawReminderSuffix: "" };
+  }
+  const leadMinutes = match[3] != null ? Number(match[3]) : 1;
+  if (!Number.isSafeInteger(leadMinutes) || leadMinutes < 0 || leadMinutes > MAX_REMINDER_LEAD_MINUTES) {
+    return { cleanBody: input, reminder: null, reminderSpan: null, rawReminderSuffix: "" };
+  }
+  const leadingWs = match[1] || "";
+  const tokenText = match[2];
+  const tokenStart = match.index + leadingWs.length;
+  return {
+    cleanBody,
+    reminder: { leadMinutes, raw: tokenText },
+    reminderSpan: { from: tokenStart, to: tokenStart + tokenText.length },
+    rawReminderSuffix: input.slice(match.index),
+  };
+}
+
+function parseClockPlanSpec(spec) {
+  const s = String(spec || "").trim();
+  if (!s) return null;
+  let m = RE_TASK_EXACT_RANGE.exec(s);
+  if (m) {
+    const start = parseClockMinutes(m[1]);
+    const end = parseClockMinutes(m[2]);
+    if (end <= start) return null;
+    return { start, end, raw: s };
+  }
+  m = RE_TASK_EXACT_END_POINT.exec(s);
+  if (m) {
+    return { start: null, end: parseClockMinutes(m[1]), raw: s };
+  }
+  m = RE_TASK_EXACT_POINT.exec(s);
+  if (m) {
+    return { start: parseClockMinutes(m[1]), end: null, raw: s };
+  }
+  return null;
+}
+
+function splitMultiBoundPlan(input) {
+  const eqMatch = /[=＝]([^=＝]*)$/.exec(input);
+  if (!eqMatch) return null;
+  const left = input.slice(0, eqMatch.index).trimEnd();
+  let cur = left;
+  const markers = [];
+  while (true) {
+    const stripped = stripTrailingLinkMarker(cur);
+    if (!stripped.marker) break;
+    markers.push({ marker: stripped.marker, rawMarker: stripped.rawMarker });
+    cur = stripped.cleanPrefix;
+  }
+  if (!markers.length) return null;
+  const baseTitle = cur.trimEnd();
+  if (!baseTitle.trim()) return null;
+
+  markers.reverse();
+  const suffixOffset = baseTitle.length;
+  const rawSuffix = input.slice(suffixOffset);
+  const right = eqMatch[1].trim();
+  const uniqueMarkers = new Set(markers.map((item) => item.marker));
+  const hasDuplicates = uniqueMarkers.size !== markers.length;
+
+  if (hasDuplicates || !right || !/[)）]$/.test(right)) {
+    return {
+      title: baseTitle,
+      plan: null,
+      plans: [],
+      planSpan: null,
+      rawSuffix,
+    };
+  }
+
+  const parts = right.slice(0, -1).split(/[)）]/);
+  if (parts.length !== markers.length) {
+    return {
+      title: baseTitle,
+      plan: null,
+      plans: [],
+      planSpan: null,
+      rawSuffix,
+    };
+  }
+
+  const plans = [];
+  for (let i = 0; i < parts.length; i++) {
+    const parsed = parseClockPlanSpec(parts[i]);
+    if (!parsed) {
+      return {
+        title: baseTitle,
+        plan: null,
+        plans: [],
+        planSpan: null,
+        rawSuffix,
+      };
+    }
+    plans.push({
+      linkMarker: markers[i].marker,
+      start: parsed.start,
+      end: parsed.end,
+      raw: parsed.raw,
+    });
+  }
+
+  return {
+    title: baseTitle,
+    plan: {
+      start: plans[0].start,
+      end: plans[0].end,
+      linkMarker: plans[0].linkMarker,
+      raw: rawSuffix,
+      offset: suffixOffset,
+    },
+    plans,
+    planSpan: { offset: suffixOffset, length: rawSuffix.length },
+    rawSuffix,
+  };
+}
+
+function splitTaskPlan(text) {
+  const input = String(text || "").trimEnd();
+  const multi = splitMultiBoundPlan(input);
+  if (multi) return multi;
+
+  const trySingleClock = (regex, extractTimes) => {
+    const match = regex.exec(input);
+    if (!match) return null;
+    const beforeClock = input.slice(0, match.index).trimEnd();
+    if (!beforeClock) return null;
+    const stripped = stripTrailingLinkMarker(beforeClock);
+    const titleCandidate = stripped.marker ? stripped.cleanPrefix.trimEnd() : beforeClock;
+    if (!titleCandidate || (!stripped.marker && /[\dVv.:：/\\-]$/.test(titleCandidate))) return null;
+    const times = extractTimes(match);
+    if (!times) return { title: input, plan: null, plans: [], planSpan: null, rawSuffix: "" };
+    const spanOffset = stripped.marker ? stripped.cleanPrefix.length : match.index;
+    const rawSuffix = input.slice(spanOffset);
+    const singlePlan = {
+      start: times.start,
+      end: times.end,
+      raw: match[0],
+      offset: spanOffset,
+    };
+    const planItem = {
+      linkMarker: stripped.marker || null,
+      start: times.start,
+      end: times.end,
+      raw: match[0],
+    };
+    return {
+      title: titleCandidate,
+      plan: singlePlan,
+      plans: [planItem],
+      planSpan: { offset: spanOffset, length: rawSuffix.length },
+      rawSuffix,
+    };
+  };
+
+  const rangeRes = trySingleClock(RE_TASK_RANGE, (m) => {
+    const start = parseClockMinutes(m[1]);
+    const end = parseClockMinutes(m[2]);
+    return end > start ? { start, end } : null;
+  });
+  if (rangeRes) return rangeRes;
+
+  const endRes = trySingleClock(RE_TASK_END_POINT, (m) => ({
+    start: null,
+    end: parseClockMinutes(m[1]),
+  }));
+  if (endRes) return endRes;
+
+  const pointRes = trySingleClock(RE_TASK_POINT, (m) => ({
+    start: parseClockMinutes(m[1]),
+    end: null,
+  }));
+  if (pointRes) return pointRes;
+
+  const bareMarker = stripTrailingLinkMarker(input);
+  if (bareMarker.marker) {
+    const titleCandidate = bareMarker.cleanPrefix.trimEnd();
+    if (titleCandidate) {
+      const spanOffset = bareMarker.cleanPrefix.length;
+      const rawSuffix = input.slice(spanOffset);
+      return {
+        title: titleCandidate,
+        plan: null,
+        plans: [],
+        planSpan: { offset: spanOffset, length: rawSuffix.length },
+        rawSuffix,
+      };
+    }
+  }
+
+  return { title: input, plan: null, plans: [], planSpan: null, rawSuffix: "" };
+}
+
+function isRecognizedTaskPrefixTag(tag) {
+  if (!tag) return false;
+  if (tag === "每日" || tag === "日") return true;
+  const fractionMatch = /^(\d+)\s*\/\s*(\d+)$/.exec(tag);
+  if (fractionMatch) {
+    const rem = Number(fractionMatch[1]);
+    const per = Number(fractionMatch[2]);
+    if (Number.isSafeInteger(per) && per >= 2 && Number.isSafeInteger(rem) && rem >= 1 && rem <= per) {
+      return true;
+    }
+  }
+  const countdownMatch = /^(\d+)$/.exec(tag);
+  if (countdownMatch) {
+    const num = Number(countdownMatch[1]);
+    if (Number.isSafeInteger(num) && num >= 1) return true;
+  }
+  if (dateKeyToDayIndex(tag) != null) return true;
+  if (/^\d{2}-\d{2}$/.test(tag) && dateKeyToDayIndex("2000-" + tag) != null) return true;
+  return false;
+}
+
+function extractTaskVarDefs(lines, section) {
+  if (!section || !section.found || !Array.isArray(section.taskLines) || !section.taskLines.length) {
+    return [];
+  }
+  const seeds = [];
+  for (const lineNumber of section.taskLines) {
+    const line = lines[lineNumber];
+    const match = RE_TASK_LINE.exec(line || "");
+    if (!match || !match[3].trim()) continue;
+    const text = match[3];
+    const tagMatch = RE_TASK_TAG.exec(text);
+    const tag = (tagMatch?.[1] ?? tagMatch?.[2] ?? "").trim();
+    const prefixLength = isRecognizedTaskPrefixTag(tag) ? tagMatch[0].length : 0;
+    const rawBody = text.slice(prefixLength);
+    const { cleanBody } = stripTrailingReminder(rawBody);
+    const { title: rawTitle } = splitTaskPlan(cleanBody);
+    if (!rawTitle || !rawTitle.trim()) continue;
+    const parsed = stripTitleVarAndQuote(rawTitle);
+    if (!parsed.varDef && !parsed.varRef) continue;
+    seeds.push({
+      lineNumber,
+      raw: rawTitle.trim(),
+      ...parsed,
+    });
+  }
+  return seeds;
 }
 
 function formatEventDisplayTitle(ev) {
@@ -259,8 +579,46 @@ function extractSubTitle(title) {
   return index > 0 ? text.slice(index + 1).trim() : "";
 }
 
+// Consume the whole minute group before interpreting any outer plan syntax.
+function minuteParts(title) {
+  if (!title.startsWith("{") || !title.endsWith("}")) return null;
+  const parts = [];
+  let offset = 1;
+  for (const raw of title.slice(1, -1).split("/")) {
+    const numMatch = /(\d+)m$/.exec(raw);
+    if (!numMatch || numMatch.index <= 0) return null;
+    const stem = raw.slice(0, numMatch.index);
+    if (stem.endsWith("-")) return null;
+    const labelMatch = /^([^\s#+/{}]+)(#[^\s#+/{}]+)?$/.exec(stem);
+    if (!labelMatch) return null;
+    const [, rawName, tag = ""] = labelMatch;
+    const vq = stripTitleVarAndQuote(rawName);
+    if (!vq.title || /^\d+$/.test(vq.title)) return null;
+    const minutes = Number(numMatch[1]);
+    if (!Number.isSafeInteger(minutes) || minutes < 1) return null;
+    parts.push({
+      title: vq.title,
+      varDef: vq.varDef,
+      varDefRaw: vq.varDefRaw,
+      disambigQuoteRaw: vq.disambigQuoteRaw,
+      varRef: vq.varRef,
+      varRefRaw: vq.varRefRaw,
+      varRefSep: vq.varRefSep,
+      varRefSub: vq.varRefSub,
+      inlineCategory: tag.slice(1) || null,
+      durationMin: minutes,
+      offset,
+      length: raw.length,
+      tagLength: tag.length,
+    });
+    offset += raw.length + 1;
+  }
+  return parts;
+}
+
 function splitDualSubProjectTitle(title) {
   const text = String(title || "").trim();
+  if (text.startsWith("{")) return null;
   const colonIdx = text.search(/[:：]/);
   if (colonIdx <= 0) return null;
   const mainPart = text.slice(0, colonIdx);
@@ -280,47 +638,88 @@ function logicalEvents(events) {
   return [...new Set(events.map((ev) => ev.sourceEvent || ev))];
 }
 
-function expandDualSubProjectEvents(events, dayBaseAbs) {
+function expandEvents(events, dayBaseAbs, warnings) {
   const expanded = [];
-  for (const ev of events || []) {
-    const pair = splitDualSubProjectTitle(ev.title);
-    if (!pair || !(ev.durationMin >= 2) || ev.startAbs == null || ev.endAbs == null) {
-      expanded.push(ev);
+  for (const ev of events) {
+    const parts = Array.isArray(ev.minuteParts) ? ev.minuteParts : minuteParts(ev.title);
+    const pair = parts ? null : splitDualSubProjectTitle(ev.title);
+    if (!parts && (!pair || ev.durationMin < 2)) {
+      if (ev.minuteParts !== undefined) {
+        const cleanEv = { ...ev };
+        delete cleanEv.minuteParts;
+        expanded.push(cleanEv);
+      } else {
+        expanded.push(ev);
+      }
       continue;
     }
-    const firstDur = Math.floor(ev.durationMin / 2);
-    const secondDur = ev.durationMin - firstDur;
-    const midAbs = ev.startAbs + firstDur;
-
-    const makeHalf = (title, hStartAbs, hEndAbs, dur, isFirst) => {
-      const startCrossDay = hStartAbs < dayBaseAbs;
-      const endCrossDay = hEndAbs < dayBaseAbs;
-      return {
-        ...ev,
-        title,
-        sourceTitle: ev.title,
-        sourceEvent: ev,
-        startAbs: hStartAbs,
-        endAbs: hEndAbs,
-        startMinOfDay: startCrossDay ? 0 : hStartAbs - dayBaseAbs,
-        endMinOfDay: hEndAbs <= dayBaseAbs ? 0 : hEndAbs - dayBaseAbs,
-        durationMin: dur,
-        crossDay: startCrossDay,
-        startLabel: (startCrossDay ? "前日 " : "") + formatHHmm(hStartAbs),
-        endLabel: (endCrossDay ? "前日 " : "") + formatHHmm(hEndAbs),
-        planStartMin: isFirst ? ev.planStartMin : null,
-        planStartAbs: isFirst ? ev.planStartAbs : null,
-        planStartDelta: isFirst ? ev.planStartDelta : null,
-        planEndMin: isFirst ? null : ev.planEndMin,
-        planEndAbs: isFirst ? null : ev.planEndAbs,
-        planEndDelta: isFirst ? null : ev.planEndDelta,
-      };
-    };
-
-    expanded.push(
-      makeHalf(pair[0], ev.startAbs, midAbs, firstDur, true),
-      makeHalf(pair[1], midAbs, ev.endAbs, secondDur, false)
-    );
+    const items = parts || [
+      { title: pair[0], durationMin: Math.floor(ev.durationMin / 2) },
+      { title: pair[1], durationMin: Math.ceil(ev.durationMin / 2) },
+    ];
+    const total = items.reduce((sum, item) => sum + item.durationMin, 0);
+    if (total > ev.durationMin) {
+      warnings.push({ date: ev.originDate, lineNumber: ev.lineNumber, raw: ev.raw,
+        hour: Math.floor(((ev.startAbs % 1440 + 1440) % 1440) / 60),
+        reason: "分钟构成合计 " + total + " 分钟，超过实际跨度 " + ev.durationMin + " 分钟，已截断至主段终点" });
+    }
+    const minuteGroup = parts
+      ? {
+          date: ev.date,
+          originDate: ev.originDate,
+          lineNumber: ev.lineNumber,
+          ...(ev.closeLineNumber != null ? { closeLineNumber: ev.closeLineNumber } : {}),
+          raw: ev.raw,
+          startAbs: ev.startAbs,
+          endAbs: ev.endAbs,
+          durationMin: ev.durationMin,
+          declaredTotalMin: total,
+          titles: parts.map((item) => item.title),
+          parts: parts.map((item) => ({ title: item.title, durationMin: item.durationMin })),
+          partCategories: parts
+            .filter((item) => item.inlineCategory)
+            .map((item) => ({ title: item.title, inlineCategory: item.inlineCategory })),
+          linkMarker: ev.linkMarker || null,
+          inlineCategory: ev.inlineCategory || null,
+          planStartMin: ev.planStartMin ?? null,
+          planStartAbs: ev.planStartAbs ?? null,
+          planStartDelta: ev.planStartDelta ?? null,
+          planEndMin: ev.planEndMin ?? null,
+          planEndAbs: ev.planEndAbs ?? null,
+          planEndDelta: ev.planEndDelta ?? null,
+          isInterpolated: Boolean(ev.isInterpolated),
+        }
+      : null;
+    const baseEv = ev.minuteParts !== undefined ? (() => { const copy = { ...ev }; delete copy.minuteParts; return copy; })() : ev;
+    let startAbs = ev.startAbs;
+    for (const item of items) {
+      if (startAbs >= ev.endAbs) break;
+      const endAbs = Math.min(ev.endAbs, startAbs + item.durationMin);
+      const first = startAbs === ev.startAbs;
+      const last = item === items[items.length - 1] || endAbs === ev.endAbs;
+      const crossDay = startAbs < dayBaseAbs;
+      expanded.push({
+        ...baseEv,
+        // Only legacy halves share the parent. Minute items own their coverage slices.
+        ...(pair ? { sourceTitle: ev.title, sourceEvent: baseEv } : { isMinutePart: true, minuteGroup }),
+        title: item.title,
+        inlineCategory: item.inlineCategory || ev.inlineCategory,
+        startAbs, endAbs, crossDay,
+        startMinOfDay: Math.max(0, startAbs - dayBaseAbs),
+        endMinOfDay: Math.max(0, endAbs - dayBaseAbs),
+        durationMin: endAbs - startAbs,
+        startLabel: (crossDay ? "前日 " : "") + formatHHmm(startAbs),
+        endLabel: (endAbs < dayBaseAbs ? "前日 " : "") + formatHHmm(endAbs),
+        // The plan belongs to the outer interval, including any trailing blank.
+        planStartMin: first ? ev.planStartMin : null,
+        planStartAbs: first ? ev.planStartAbs : null,
+        planStartDelta: first ? ev.planStartDelta : null,
+        planEndMin: last ? ev.planEndMin : null,
+        planEndAbs: last ? ev.planEndAbs : null,
+        planEndDelta: last ? ev.planEndDelta : null,
+      });
+      startAbs = endAbs;
+    }
   }
   return expanded;
 }
@@ -411,8 +810,17 @@ function splitPlanSuffix(body) {
     }
   }
 
+  const vq = stripTitleVarAndQuote(text);
+
   return {
-    title: text.trim(),
+    title: vq.title,
+    varDef: vq.varDef,
+    varDefRaw: vq.varDefRaw,
+    disambigQuoteRaw: vq.disambigQuoteRaw,
+    varRef: vq.varRef,
+    varRefRaw: vq.varRefRaw,
+    varRefSep: vq.varRefSep,
+    varRefSub: vq.varRefSub,
     inlineCategory,
     tagRaw,
     planStartMin,
@@ -425,6 +833,19 @@ function splitPlanSuffix(body) {
 }
 
 function splitActualSuffix(body) {
+  if (body.startsWith("{")) {
+    const end = body.indexOf("}");
+    const title = body.slice(0, end + 1);
+    const parts = minuteParts(title);
+    if (!parts) return { reason: "分钟构成格式有误，须写为 {事项名#分类正整数m/事项名正整数m}" };
+    // A single placeholder keeps internal tags, punctuation and numbers opaque.
+    const outer = splitActualSuffix("}" + body.slice(end + 1));
+    if (outer.reason) return outer;
+    if (outer.title !== "}" || outer.varDef || outer.varRef || outer.disambigQuoteRaw) {
+      return { reason: "分钟构成后缀格式有误" };
+    }
+    return { ...outer, title, minuteParts: parts };
+  }
   const suffix = splitPlanSuffix(body);
   const rawBody = String(body || "");
   const arrows = [];
@@ -447,14 +868,23 @@ function splitActualSuffix(body) {
   ) {
     return { reason: arrow + " 不能与绑定序号混用" };
   }
-  if (!suffix.title.endsWith(arrow) || suffix.title.includes("#")) {
+  if (!suffix.title.endsWith(arrow) || suffix.title.includes("#") || suffix.varDef || suffix.disambigQuoteRaw) {
     return { reason: arrow + " 须紧跟事项名称，位于计划时间和标签之前" };
   }
+  const beforeArrow = suffix.title.slice(0, -1);
+  const vq = stripTitleVarAndQuote(beforeArrow);
   return {
     ...suffix,
     upRef: arrow === "↑",
     downRef: arrow === "↓",
-    title: suffix.title.slice(0, -1),
+    title: vq.title,
+    varDef: vq.varDef,
+    varDefRaw: vq.varDefRaw,
+    disambigQuoteRaw: vq.disambigQuoteRaw,
+    varRef: vq.varRef,
+    varRefRaw: vq.varRefRaw,
+    varRefSep: vq.varRefSep,
+    varRefSub: vq.varRefSub,
   };
 }
 
@@ -484,6 +914,316 @@ function splitCompanionSegments(rest) {
   return { main, companions, isCompanionOnly };
 }
 
+function parseReconcileSpec(inner, innerOffset) {
+  if (typeof inner !== "string") return null;
+  if (/\s|[{}]/.test(inner)) return null;
+  if (inner === "") {
+    return {
+      items: [],
+      hintEntries: [],
+      transformEntries: [],
+      sepOffset: null,
+      varDefWarning: null,
+      specError: null,
+    };
+  }
+
+  let sepIdx = -1;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === ";" || ch === "；") {
+      if (sepIdx !== -1) {
+        return {
+          items: [],
+          hintEntries: [],
+          transformEntries: [],
+          sepOffset: null,
+          varDefWarning: null,
+          specError: "收账占位花括号内最多允许一个分号分隔优先级区与替换区",
+        };
+      }
+      sepIdx = i;
+    }
+  }
+
+  const sections =
+    sepIdx >= 0
+      ? [
+          { zone: "priority", text: inner.slice(0, sepIdx), offset: innerOffset },
+          { zone: "transform", text: inner.slice(sepIdx + 1), offset: innerOffset + sepIdx + 1 },
+        ]
+      : [{ zone: "mixed", text: inner, offset: innerOffset }];
+
+  const items = [];
+  const hintEntries = [];
+  const transformEntries = [];
+  let varDefWarning = null;
+  let specError = null;
+
+  const parseOperand = (rawOperand, opOffset) => {
+    if (!rawOperand || /^\d+m$/.test(rawOperand) || /(?:^|\D)0m$|-\d+m$/.test(rawOperand) || /[#{}↑↓/+]/.test(rawOperand)) {
+      return null;
+    }
+    const vq = stripTitleVarAndQuote(rawOperand);
+    if (!vq.title) return null;
+    if (vq.varDef && !varDefWarning) {
+      varDefWarning = "不允许在收账占位内定义变量 " + vq.varDefRaw;
+    }
+    return {
+      ...vq,
+      offset: opOffset,
+      length: rawOperand.length,
+    };
+  };
+
+  for (const sec of sections) {
+    if (!sec.text) continue;
+    const rawParts = sec.text.split(/[,，]/);
+    let cursor = sec.offset;
+    for (const part of rawParts) {
+      const partOffset = cursor;
+      cursor += part.length + 1;
+      if (!part) {
+        specError = specError || "收账占位花括号内存在空条目";
+        continue;
+      }
+      if (/^\d+m$/.test(part) || /(?:^|\D)0m$|-\d+m$/.test(part) || /[#{}↑↓/]/.test(part)) {
+        return null;
+      }
+
+      // Check rename / blank arrow (`A>B`, `A→B`, `A>+`, `A→+`)
+      let arrowIdx = -1;
+      let arrowCount = 0;
+      for (let i = 0; i < part.length; i++) {
+        if (part[i] === ">" || part[i] === "→") {
+          if (arrowIdx === -1) arrowIdx = i;
+          arrowCount++;
+        }
+      }
+      if (arrowCount > 1) {
+        specError = specError || `替换指令「${part}」格式有误`;
+        continue;
+      }
+      if (arrowIdx >= 0) {
+        const srcRaw = part.slice(0, arrowIdx);
+        const dstRaw = part.slice(arrowIdx + 1);
+        if (!srcRaw || !dstRaw || srcRaw.startsWith("-") || srcRaw.startsWith("=")) {
+          specError = specError || `替换指令「${part}」缺少源事项或目标事项`;
+          continue;
+        }
+        if (dstRaw === "+") {
+          const targetEntry = parseOperand(srcRaw, partOffset);
+          if (!targetEntry) {
+            specError = specError || `留空指令「${part}」事项名格式有误`;
+            continue;
+          }
+          transformEntries.push({
+            op: "blank",
+            raw: part,
+            offset: partOffset,
+            length: part.length,
+            opSpans: [{ from: partOffset + arrowIdx, to: partOffset + part.length }],
+            targetEntry,
+          });
+          continue;
+        }
+        if (dstRaw.startsWith("-") || dstRaw.startsWith("=")) {
+          specError = specError || `替换指令「${part}」目标事项格式有误`;
+          continue;
+        }
+        const sourceEntry = parseOperand(srcRaw, partOffset);
+        const targetEntry = parseOperand(dstRaw, partOffset + arrowIdx + 1);
+        if (!sourceEntry || !targetEntry) {
+          specError = specError || `替换指令「${part}」事项名格式有误`;
+          continue;
+        }
+        transformEntries.push({
+          op: "rename",
+          raw: part,
+          offset: partOffset,
+          length: part.length,
+          opSpans: [{ from: partOffset + arrowIdx, to: partOffset + arrowIdx + 1 }],
+          sourceEntry,
+          targetEntry,
+        });
+        continue;
+      }
+
+      // Check blank prefix `-A`
+      if (part.startsWith("-")) {
+        const dstRaw = part.slice(1);
+        if (!dstRaw || dstRaw.startsWith("-") || dstRaw.startsWith("=")) {
+          specError = specError || `留空指令「${part}」缺少事项名`;
+          continue;
+        }
+        const targetEntry = parseOperand(dstRaw, partOffset + 1);
+        if (!targetEntry) {
+          specError = specError || `留空指令「${part}」事项名格式有误`;
+          continue;
+        }
+        transformEntries.push({
+          op: "blank",
+          raw: part,
+          offset: partOffset,
+          length: part.length,
+          opSpans: [{ from: partOffset, to: partOffset + 1 }],
+          targetEntry,
+        });
+        continue;
+      }
+
+      // Check refine prefix `=A:子` or `=A:子:二级`
+      if (part.startsWith("=")) {
+        const dstRaw = part.slice(1);
+        if (!dstRaw || dstRaw.startsWith("-") || dstRaw.startsWith("=")) {
+          specError = specError || `细化指令「${part}」缺少目标事项`;
+          continue;
+        }
+        const targetEntry = parseOperand(dstRaw, partOffset + 1);
+        if (!targetEntry) {
+          specError = specError || `细化指令「${part}」目标事项格式有误`;
+          continue;
+        }
+        if (!/[:：]/.test(targetEntry.title)) {
+          specError = specError || `细化指令「${part}」须包含子事项冒号（如 =主事项:子事项）`;
+          continue;
+        }
+        transformEntries.push({
+          op: "refine",
+          raw: part,
+          offset: partOffset,
+          length: part.length,
+          opSpans: [{ from: partOffset, to: partOffset + 1 }],
+          targetEntry,
+        });
+        continue;
+      }
+
+      // Plain priority hint entry
+      if (sec.zone === "transform") {
+        specError = specError || `分号右侧「${part}」须使用替换或留空指令（-A、=A:子、A>B）`;
+        continue;
+      }
+      const entry = parseOperand(part, partOffset);
+      if (!entry) return null;
+      items.push(entry.title);
+      hintEntries.push(entry);
+    }
+  }
+
+  return {
+    items,
+    hintEntries,
+    transformEntries,
+    sepOffset: sepIdx >= 0 ? innerOffset + sepIdx : null,
+    varDefWarning,
+    specError,
+  };
+}
+
+function parseReconcilePlaceholder(raw, hour) {
+  let m = /^int\{([^{}\s]*)\}$/.exec(raw);
+  if (m) {
+    const spec = parseReconcileSpec(m[1], 4);
+    if (!spec) return null;
+    const err = spec.specError || spec.varDefWarning || null;
+    return {
+      kind: "warning",
+      isBareInt: true,
+      isReconcilePlaceholder: true,
+      placeholderKind: "bare-int",
+      placeholderInvalid: Boolean(err),
+      actualRaw: "int",
+      actualStartMin: null,
+      actualEndMin: null,
+      priorityHints: spec.items,
+      hintEntries: spec.hintEntries,
+      transformEntries: spec.transformEntries,
+      sepOffset: spec.sepOffset,
+      varDefWarning: err,
+      hour,
+      raw,
+      reason: err || "待收账优先级占位 int",
+    };
+  }
+  m = /^([0-5]\d)\.([0-5]\d)\{([^{}\s]*)\}$/.exec(raw);
+  if (m) {
+    const actualRaw = m[1] + "." + m[2];
+    const spec = parseReconcileSpec(m[3], actualRaw.length + 1);
+    if (!spec) return null;
+    const err = spec.specError || spec.varDefWarning || null;
+    return {
+      kind: "warning",
+      isBareInt: false,
+      isReconcilePlaceholder: true,
+      placeholderKind: "range",
+      placeholderInvalid: Boolean(err),
+      actualRaw,
+      actualStartMin: Number(m[1]),
+      actualEndMin: Number(m[2]),
+      priorityHints: spec.items,
+      hintEntries: spec.hintEntries,
+      transformEntries: spec.transformEntries,
+      sepOffset: spec.sepOffset,
+      varDefWarning: err,
+      hour,
+      raw,
+      reason: err || "待收账时段占位",
+    };
+  }
+  m = /^\.([0-5]\d)\{([^{}\s]*)\}$/.exec(raw);
+  if (m) {
+    const actualRaw = "." + m[1];
+    const spec = parseReconcileSpec(m[2], actualRaw.length + 1);
+    if (!spec) return null;
+    const err = spec.specError || spec.varDefWarning || null;
+    return {
+      kind: "warning",
+      isBareInt: false,
+      isReconcilePlaceholder: true,
+      placeholderKind: "end",
+      placeholderInvalid: Boolean(err),
+      actualRaw,
+      actualStartMin: null,
+      actualEndMin: Number(m[1]),
+      priorityHints: spec.items,
+      hintEntries: spec.hintEntries,
+      transformEntries: spec.transformEntries,
+      sepOffset: spec.sepOffset,
+      varDefWarning: err,
+      hour,
+      raw,
+      reason: err || "待收账时段占位",
+    };
+  }
+  m = /^([0-5]\d)\{([^{}\s]*)\}$/.exec(raw);
+  if (m) {
+    const actualRaw = m[1];
+    const spec = parseReconcileSpec(m[2], actualRaw.length + 1);
+    if (!spec) return null;
+    const err = spec.specError || spec.varDefWarning || null;
+    return {
+      kind: "warning",
+      isBareInt: false,
+      isReconcilePlaceholder: true,
+      placeholderKind: "open",
+      placeholderInvalid: Boolean(err),
+      actualRaw,
+      actualStartMin: Number(m[1]),
+      actualEndMin: null,
+      priorityHints: spec.items,
+      hintEntries: spec.hintEntries,
+      transformEntries: spec.transformEntries,
+      sepOffset: spec.sepOffset,
+      varDefWarning: err,
+      hour,
+      raw,
+      reason: err || "待收账时段占位",
+    };
+  }
+  return null;
+}
+
 function parseEventToken(token, hour) {
   const raw = String(token || "").trim();
   if (!raw) return null;
@@ -491,6 +1231,17 @@ function parseEventToken(token, hour) {
   if (raw === "int") {
     return {
       kind: "warning",
+      isBareInt: true,
+      isReconcilePlaceholder: true,
+      placeholderKind: "bare-int",
+      placeholderInvalid: false,
+      actualRaw: "int",
+      actualStartMin: null,
+      actualEndMin: null,
+      priorityHints: [],
+      hintEntries: [],
+      transformEntries: [],
+      sepOffset: null,
       hour,
       raw,
       reason: "空插值时间戳，缺少事项名称",
@@ -499,7 +1250,11 @@ function parseEventToken(token, hour) {
   const intMatch = RE_INTERPOLATED_EVENT.exec(raw);
   if (intMatch) {
     const split = splitCompanionSegments(intMatch[1]);
-    if (split.reason) return { kind: "warning", hour, raw, reason: split.reason };
+    if (split.reason) {
+      const placeholder = parseReconcilePlaceholder(raw, hour);
+      if (placeholder) return placeholder;
+      return { kind: "warning", hour, raw, reason: split.reason };
+    }
     if (split.isCompanionOnly) {
       return {
         kind: "companion-event",
@@ -526,8 +1281,24 @@ function parseEventToken(token, hour) {
   }
 
   if (!/^[\d.]/.test(raw) && !raw.includes("↑") && !raw.includes("↓") && !raw.includes("+")) {
-    const suffix = splitPlanSuffix(raw);
+    const suffix = raw.startsWith("{") ? splitActualSuffix(raw) : splitPlanSuffix(raw);
     if (suffix.title && suffix.planRaw) return { kind: "plan-only", hour, raw, ...suffix };
+  }
+
+  // Omitted-start minute group `{A10m/B5m}` (inherits previous closed event's end time, replacing `mm{...}` / `int{...}`)
+  if (raw.startsWith("{")) {
+    const split = splitCompanionSegments(raw);
+    if (!split.reason && !split.isCompanionOnly && split.main?.minuteParts?.length) {
+      return {
+        kind: "interpolated",
+        implicitBrace: true,
+        hour,
+        raw,
+        actualRaw: "",
+        ...split.main,
+        ...(split.companions.length ? { companions: split.companions } : {}),
+      };
+    }
   }
 
   // A8: intercept bare `mm.mm` and bare `mm` before legacy/prefix fallbacks
@@ -641,7 +1412,21 @@ function parseEventToken(token, hour) {
   }
 
   const split = splitCompanionSegments(rest);
-  if (split.reason) return { kind: "warning", hour, raw, reason: split.reason };
+  if (split.reason) {
+    if (!legacyDot && rest.startsWith("{")) {
+      const placeholder = parseReconcilePlaceholder(raw, hour);
+      if (placeholder) return placeholder;
+      // An unfinished mm{... still owns its closing point while the user types.
+      if (actualStartMin != null && actualEndMin == null) {
+        return {
+          kind: "warning", hour, raw, actualRaw, actualStartMin, actualEndMin,
+          isReconcilePlaceholder: true, placeholderKind: "open", placeholderInvalid: true,
+          reason: split.reason,
+        };
+      }
+    }
+    return { kind: "warning", hour, raw, reason: split.reason };
+  }
   if (split.isCompanionOnly) {
     return {
       kind: "companion-event",
@@ -682,19 +1467,49 @@ function validateProjectShortName(shortName) {
   if (s.includes("#")) return { valid: false, reason: "短名不能包含 # 标签符" };
   if (/^[.\d]/.test(s)) return { valid: false, reason: "短名不能以数字或小数点开头" };
   if (s.startsWith("int")) return { valid: false, reason: "短名不能以 int 开头" };
+  const expectedTitle = /\d'$/.test(s) ? s.slice(0, -1) : s;
   const parsed = parseEventToken("00" + s, 8);
   if (
     !parsed ||
     parsed.kind !== "event" ||
-    parsed.title !== s ||
+    parsed.title !== expectedTitle ||
     parsed.planStartMin != null ||
     parsed.planEndMin != null ||
     parsed.linkMarker != null ||
-    parsed.inlineCategory != null
+    parsed.inlineCategory != null ||
+    parsed.varDef != null ||
+    parsed.varRef != null
   ) {
     return { valid: false, reason: "短名结尾会触发规划时间或标签歧义" };
   }
   return { valid: true, reason: "" };
+}
+
+function formatTimelineShortName(name) {
+  const s = String(name || "").trim();
+  if (!s) return "";
+  const roundTrips = (candidate, expected) => {
+    const parsed = parseEventToken("00" + candidate, 8);
+    return Boolean(
+      parsed &&
+        parsed.kind === "event" &&
+        parsed.title === expected &&
+        parsed.planStartMin == null &&
+        parsed.planEndMin == null &&
+        parsed.linkMarker == null &&
+        parsed.inlineCategory == null &&
+        parsed.varDef == null &&
+        parsed.varRef == null
+    );
+  };
+  if (/\d$/.test(s)) {
+    const quoted = s + "'";
+    if (roundTrips(quoted, s)) return quoted;
+  }
+  if (roundTrips(s, s)) return s;
+  const quoted = s + "'";
+  if (roundTrips(quoted, s)) return quoted;
+  return s;
 }
 
 function formatClockHHmm(dt) {
@@ -798,6 +1613,17 @@ function buildSuffixSpans(part, startCursor) {
   const titleFrom = startCursor;
   const titleTo = titleFrom + (part.title || "").length;
   let cursor = titleTo;
+  const quoteLen = (part.disambigQuoteRaw || "").length;
+  if (quoteLen > 0) cursor += quoteLen;
+  let varDefSpan = null;
+  const varDefLen = (part.varDefRaw || "").length;
+  if (varDefLen > 0) {
+    varDefSpan = { from: cursor, to: cursor + varDefLen };
+    cursor += varDefLen;
+  }
+  const varRefLen = (part.varRefRaw || "").length;
+  const varRefSpan = varRefLen > 0 ? { from: titleFrom, to: titleFrom + varRefLen } : null;
+  const varSpan = varDefSpan || varRefSpan;
   let markerSpan = null;
   const markerTextLen = (part.linkMarkerRaw || part.linkMarker || "").length;
   if (markerTextLen > 0 && part.linkMarkerPos === "after-title") {
@@ -818,8 +1644,41 @@ function buildSuffixSpans(part, startCursor) {
     cursor += part.tagRaw.length;
   }
   return {
+    minuteSpans: part.minuteParts?.map((item) => {
+      const from = titleFrom + item.offset;
+      const itemTitleTo = from + item.title.length;
+      const itemQuoteLen = (item.disambigQuoteRaw || "").length;
+      const itemVarDefFrom = itemTitleTo + itemQuoteLen;
+      const itemVarDefLen = (item.varDefRaw || "").length;
+      const itemVarDefSpan = itemVarDefLen > 0 ? { from: itemVarDefFrom, to: itemVarDefFrom + itemVarDefLen } : null;
+      const itemVarRefLen = (item.varRefRaw || "").length;
+      const itemVarRefSpan = itemVarRefLen > 0 ? { from, to: from + itemVarRefLen } : null;
+      const tagFrom = itemVarDefFrom + itemVarDefLen;
+      const durationFrom = tagFrom + item.tagLength;
+      return {
+        item,
+        title: item.title,
+        varRef: item.varRef || null,
+        varRefRaw: item.varRefRaw || "",
+        varRefSep: item.varRefSep || "",
+        varRefSub: item.varRefSub || "",
+        varDef: item.varDef || null,
+        varDefRaw: item.varDefRaw || "",
+        inlineCategory: item.inlineCategory,
+        titleSpan: { from, to: itemTitleTo },
+        mainTitleSpan: { from, to: from + extractMainTitle(item.title).length },
+        varRefSpan: itemVarRefSpan,
+        varDefSpan: itemVarDefSpan,
+        varSpan: itemVarDefSpan || itemVarRefSpan,
+        tagSpan: item.tagLength ? { from: tagFrom, to: durationFrom } : null,
+        durationSpan: { from: durationFrom, to: from + item.length },
+      };
+    }),
     titleSpan: { from: titleFrom, to: titleTo },
     mainTitleSpan: { from: titleFrom, to: titleFrom + extractMainTitle(part.title).length },
+    varRefSpan,
+    varDefSpan,
+    varSpan,
     markerSpan,
     upRefSpan,
     downRefSpan,
@@ -841,8 +1700,12 @@ function buildCompanionSpans(companions, startCursor) {
     out.push({
       ...comp,
       plusSpan,
+      minuteSpans: spans.minuteSpans,
       titleSpan: spans.titleSpan,
       mainTitleSpan: spans.mainTitleSpan,
+      varRefSpan: spans.varRefSpan,
+      varDefSpan: spans.varDefSpan,
+      varSpan: spans.varSpan,
       markerSpan: spans.markerSpan,
       upRefSpan: spans.upRefSpan,
       downRefSpan: spans.downRefSpan,
@@ -883,7 +1746,7 @@ function tokenizeHourLineWithSpans(lineText) {
     if (!parsed) continue;
     const span = { from, to };
     if (parsed.kind === "plan-only") {
-      tokens.push({ ...parsed, span, planSpan: span });
+      tokens.push({ ...parsed, span, pairedSpans: buildSuffixSpans(parsed, from), planSpan: span });
     } else if (parsed.kind === "close-only") {
       tokens.push({
         ...parsed,
@@ -916,14 +1779,61 @@ function tokenizeHourLineWithSpans(lineText) {
         ...parsed,
         span,
         actualSpan: { from: actualFrom, to: actualTo },
+        minuteSpans: mainSpans.minuteSpans,
         titleSpan: mainSpans.titleSpan,
         mainTitleSpan: mainSpans.mainTitleSpan,
+        varRefSpan: mainSpans.varRefSpan,
+        varDefSpan: mainSpans.varDefSpan,
+        varSpan: mainSpans.varSpan,
         markerSpan: mainSpans.markerSpan,
         upRefSpan: mainSpans.upRefSpan,
         downRefSpan: mainSpans.downRefSpan,
         planSpan: mainSpans.planSpan,
         tagSpan: mainSpans.tagSpan,
         ...(companions.length ? { companions } : {}),
+      });
+    } else if (parsed.isReconcilePlaceholder || parsed.isBareInt) {
+      const makeHintSpan = (entry) => {
+        const hFrom = from + entry.offset;
+        const hTitleTo = hFrom + entry.title.length;
+        const hVarRefLen = (entry.varRefRaw || "").length;
+        const hVarDefFrom = hTitleTo + (entry.disambigQuoteRaw || "").length;
+        const hVarDefLen = (entry.varDefRaw || "").length;
+        return {
+          entry,
+          title: entry.title,
+          varRef: entry.varRef || null,
+          varRefRaw: entry.varRefRaw || "",
+          varRefSep: entry.varRefSep || "",
+          varRefSub: entry.varRefSub || "",
+          titleSpan: { from: hFrom, to: hTitleTo },
+          mainTitleSpan: { from: hFrom, to: hFrom + extractMainTitle(entry.title).length },
+          varRefSpan: hVarRefLen > 0 ? { from: hFrom, to: hFrom + hVarRefLen } : null,
+          varDefSpan: hVarDefLen > 0 ? { from: hVarDefFrom, to: hVarDefFrom + hVarDefLen } : null,
+        };
+      };
+      const hintSpans = [];
+      const opSpans = [];
+      if (parsed.sepOffset != null) {
+        opSpans.push({ from: from + parsed.sepOffset, to: from + parsed.sepOffset + 1 });
+      }
+      for (const entry of parsed.hintEntries || []) {
+        hintSpans.push(makeHintSpan(entry));
+      }
+      for (const tr of parsed.transformEntries || []) {
+        for (const os of tr.opSpans || []) {
+          opSpans.push({ from: from + os.from, to: from + os.to });
+        }
+        if (tr.sourceEntry) hintSpans.push(makeHintSpan(tr.sourceEntry));
+        if (tr.targetEntry) hintSpans.push(makeHintSpan(tr.targetEntry));
+      }
+      const actualLen = (parsed.actualRaw || "int").length;
+      tokens.push({
+        ...parsed,
+        span,
+        actualSpan: { from, to: from + actualLen },
+        ...(hintSpans.length ? { hintSpans } : {}),
+        ...(opSpans.length ? { opSpans } : {}),
       });
     } else {
       tokens.push({ ...parsed, span });
@@ -945,6 +1855,15 @@ function extractHourLines(lines, section) {
     if (!text || !text.trim()) continue;
     const parsed = tokenizeHourLineWithSpans(text);
     if (parsed) result.push({ lineNumber: i, text, ...parsed });
+  }
+  const taskVarDefs = extractTaskVarDefs(lines, section);
+  if (taskVarDefs.length) {
+    Object.defineProperty(result, "taskVarDefs", {
+      value: taskVarDefs,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
   }
   return result;
 }
@@ -1000,28 +1919,61 @@ function emptyTimelinePairs() {
       byPlanToken: new Map(),
     },
     claimedMarkedKeys: new Set(),
+    varMap: new Map(),
+    resolvedTitles: new Map(),
+    resolvedMinuteParts: new Map(),
   };
+}
+
+function hasVarAnnotation(part) {
+  if (!part) return false;
+  if (part.varDef || part.varRef) return true;
+  if (part.minuteParts?.some((mp) => mp.varDef || mp.varRef)) return true;
+  if (part.hintEntries?.some((he) => he.varDef || he.varRef)) return true;
+  if (
+    part.transformEntries?.some(
+      (te) =>
+        te.sourceEntry?.varDef ||
+        te.sourceEntry?.varRef ||
+        te.targetEntry?.varDef ||
+        te.targetEntry?.varRef
+    )
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function resolveTimelinePairs(hourLines, options = {}) {
   if (!Array.isArray(hourLines) || !hourLines.length) {
+    if (Array.isArray(hourLines?.taskVarDefs) && hourLines.taskVarDefs.length) {
+      const { date, dayIndex, prior } = resolvePriorContext(options);
+      const { upPairs, downPairs, claimedMarkedKeys, varMap, resolvedTitles, resolvedMinuteParts } =
+        parseTimelineRows({ date, dayIndex }, hourLines, null, prior);
+      return { upPairs, downPairs, claimedMarkedKeys, varMap, resolvedTitles, resolvedMinuteParts };
+    }
     return emptyTimelinePairs();
   }
-  const hasCandidate = hourLines.some((row) =>
-    row.tokens.some(
-      (tok) =>
-        tok.upRef ||
-        tok.downRef ||
-        tok.linkMarker ||
-        tok.kind === "close-only" ||
-        tok.companions?.some((c) => c.upRef || c.downRef || c.linkMarker) ||
-        (tok.kind === "warning" && (RE_BARE_RANGE.test(tok.raw) || RE_BARE_START.test(tok.raw)))
-    )
-  );
+  const hasCandidate =
+    Boolean(hourLines.taskVarDefs?.length) ||
+    hourLines.some((row) =>
+      row.tokens.some(
+        (tok) =>
+          tok.upRef ||
+          tok.downRef ||
+          tok.linkMarker ||
+          tok.kind === "close-only" ||
+          tok.isReconcilePlaceholder ||
+          hasVarAnnotation(tok) ||
+          tok.companions?.some((c) => c.upRef || c.downRef || c.linkMarker || hasVarAnnotation(c)) ||
+          (tok.kind === "warning" && (RE_BARE_RANGE.test(tok.raw) || RE_BARE_START.test(tok.raw)))
+      )
+    );
   if (!hasCandidate) return emptyTimelinePairs();
   const { date, dayIndex, prior } = resolvePriorContext(options);
-  const { upPairs, downPairs, claimedMarkedKeys } = parseTimelineRows({ date, dayIndex }, hourLines, null, prior);
-  return { upPairs, downPairs, claimedMarkedKeys };
+  const { upPairs, downPairs, claimedMarkedKeys, varMap, resolvedTitles, resolvedMinuteParts } =
+    parseTimelineRows({ date, dayIndex }, hourLines, null, prior);
+  return { upPairs, downPairs, claimedMarkedKeys, varMap, resolvedTitles, resolvedMinuteParts };
 }
 
 /**
@@ -1076,7 +2028,7 @@ function computePlanEndDelta(endAbs, planEndMin, sameHourBaseAbs = null) {
     : plannedEndDelta(endAbs, planEndMin);
 }
 
-const PROTECTED_FREE_DIRS = new Set(["自由笔记", "notes", "可能箱"]);
+const PROTECTED_FREE_DIRS = new Set(["自由笔记", "notes", "可能箱", "屏幕时间"]);
 
 function normalizeRelPath(relPath) {
   return String(relPath || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
@@ -1170,46 +2122,12 @@ function scanBodyStamps(lines, start, target = -1) {
   return { latest, unclosedAt: fence && target >= fenceStart ? fenceStart : null };
 }
 
-function applyBodyTimestamp(content, cursor, now) {
+function applyBodyTimestamp(content, _cursor, now) {
   const fm = extractFrontmatter(content);
   const section = findTimelineSection(fm.lines, fm.endLine);
   const stamp = formatClockHHmm(now);
   const lines = fm.lines;
   const lastIdx = Math.max(0, lines.length - 1);
-  let curLine = Math.max(0, Math.min(lastIdx, Number(cursor?.line) || 0));
-  const bodyStart = bodyStartLine(section, fm.endLine);
-  if (!fm.unclosed && bodyStart <= lastIdx) {
-    // A redirect from the header can also land inside an unfinished fence.
-    const target = curLine < bodyStart ? lastIdx : curLine;
-    const { fenceEnd, unclosedAt } = scanBodyStamps(lines, bodyStart, target);
-    if (unclosedAt != null) {
-      const pos = { line: unclosedAt, ch: 0 };
-      return {
-        blocked: false,
-        edits: [{ from: pos, to: pos, text: stamp + "\n" }],
-        cursorLine: unclosedAt,
-        cursorCh: stamp.length,
-      };
-    }
-    if (fenceEnd != null && curLine >= bodyStart) curLine = fenceEnd;
-  }
-
-  // Cursor already in normal body line: insert directly at cursor line
-  if (!isTimestampProtected(fm, section, curLine)) {
-    const line = lines[curLine];
-    const blank = !line.trim();
-    const end = { line: curLine, ch: line.length };
-    return {
-      blocked: false,
-      edits: [{
-        from: blank ? { line: curLine, ch: 0 } : end,
-        to: end,
-        text: blank ? stamp : "\n" + stamp,
-      }],
-      cursorLine: curLine + (blank ? 0 : 1),
-      cursorCh: stamp.length,
-    };
-  }
 
   // Unclosed frontmatter fallback: append to document end without blocking
   if (fm.unclosed) {
@@ -1228,23 +2146,22 @@ function applyBodyTimestamp(content, cursor, now) {
     };
   }
 
-  // Cursor is already in body region (e.g., on a body heading or horizontal rule): insert right below
-  if (curLine >= bodyStart) {
-    const line = lines[curLine];
-    const end = { line: curLine, ch: line.length };
-    return {
-      blocked: false,
-      edits: [{
-        from: end,
-        to: end,
-        text: "\n" + stamp,
-      }],
-      cursorLine: curLine + 1,
-      cursorCh: stamp.length,
-    };
+  const bodyStart = bodyStartLine(section, fm.endLine);
+  if (bodyStart <= lastIdx) {
+    // Always target the end of the body; if it ends inside an unfinished fence, insert before the fence.
+    const { unclosedAt } = scanBodyStamps(lines, bodyStart, lastIdx);
+    if (unclosedAt != null) {
+      const pos = { line: unclosedAt, ch: 0 };
+      return {
+        blocked: false,
+        edits: [{ from: pos, to: pos, text: stamp + "\n" }],
+        cursorLine: unclosedAt,
+        cursorCh: stamp.length,
+      };
+    }
   }
 
-  // Cursor is inside frontmatter, timeline, or timeline separator: redirect insertion into body
+  // Always append to the latest line in body (independent of cursor position)
   if (section.found && section.separatorLine === -1 && bodyStart >= lines.length) {
     const lastLine = lines[lastIdx];
     const lastBlank = !lastLine.trim();
@@ -1366,6 +2283,8 @@ function finalizePendingOpen(pendingOpen, endAbs, closeLineNumber, doc, dayBaseA
   // A4: preserve start-side category and plan unless closing side explicitly overrides
   const title =
     closingToken && closingToken.title ? closingToken.title : pendingOpen.title;
+  const resolvedMinuteParts =
+    (closingToken && closingToken.minuteParts) || pendingOpen.minuteParts || null;
   const linkMarker =
     (closingToken && closingToken.linkMarker) || pendingOpen.linkMarker || null;
   const inlineCategory =
@@ -1419,6 +2338,7 @@ function finalizePendingOpen(pendingOpen, endAbs, closeLineNumber, doc, dayBaseA
       lineNumber: pendingOpen.lineNumber,
       closeLineNumber,
       title,
+      ...(resolvedMinuteParts ? { minuteParts: resolvedMinuteParts } : {}),
       linkMarker,
       inlineCategory,
       startAbs: pendingOpen.startAbs,
@@ -1428,6 +2348,7 @@ function finalizePendingOpen(pendingOpen, endAbs, closeLineNumber, doc, dayBaseA
       durationMin: duration,
       crossDay,
       hasReliableStart: true,
+      ...(pendingOpen.isImplicitBrace ? { isInterpolated: true } : {}),
       startLabel: (crossDay ? "前日 " : "") + formatHHmm(pendingOpen.startAbs),
       endLabel: formatHHmm(endAbs),
       planStartMin,
@@ -1520,7 +2441,7 @@ function countBodyCharacters(lines, section, fmEndLine) {
 // Candidate order also determines the meaning of consecutive, unnamed ↑ references.
 // Keep a single chronological order for finding adjacent plan halves. Upward
 // references visit hours in reverse but still consume each hour left to right.
-function createPlanSlots(hourLines, dayBaseAbs) {
+function createPlanSlots(hourLines, dayBaseAbs, getTitle = (t) => t?.title || "", getMinuteParts = (t) => t?.minuteParts || null) {
   const slots = [];
   for (let rowIdx = 0; rowIdx < hourLines.length; rowIdx++) {
     const row = hourLines[rowIdx];
@@ -1531,6 +2452,8 @@ function createPlanSlots(hourLines, dayBaseAbs) {
       slots.push({
         planLine: row,
         planToken: tok,
+        title: getTitle(tok),
+        minuteParts: getMinuteParts(tok),
         rowIdx,
         tokIdx,
         hourBase,
@@ -1546,7 +2469,7 @@ function comparePlanSlots(a, b) {
   return a.hourBase - b.hourBase || a.rowIdx - b.rowIdx || a.tokIdx - b.tokIdx;
 }
 
-function createUpRefMatcher(slots, dayBaseAbs, previousNight, consumedPlans) {
+function createUpRefMatcher(slots, dayBaseAbs, previousNight, consumedPlans, getTitle = (t) => t?.title || "") {
   const byRefToken = new Map();
   const byPlanToken = new Map();
   const today = [...slots].sort((a, b) => b.hourBase - a.hourBase);
@@ -1554,15 +2477,15 @@ function createUpRefMatcher(slots, dayBaseAbs, previousNight, consumedPlans) {
   function match(pool, refLine, refToken) {
     const available = pool.filter((slot) =>
       slot.hourBase < dayBaseAbs + refLine.hour * 60 && !consumedPlans.has(slot.planToken));
-    const title = refToken.title;
-    let hit = title ? available.find((slot) => slot.planToken.title === title) : available[0];
+    const title = getTitle(refToken);
+    let hit = title ? available.find((slot) => slot.title === title) : available[0];
     if (!hit && title && !/[:：]/.test(title)) {
-      hit = available.find((slot) => extractMainTitle(slot.planToken.title) === title);
+      hit = available.find((slot) => extractMainTitle(slot.title) === title);
     }
     if (!hit) return null;
     let start = hit;
     if (hit.planStartAbs == null && hit.planEndAbs != null) {
-      const before = (slot) => slot.planToken.title === hit.planToken.title && comparePlanSlots(slot, hit) < 0;
+      const before = (slot) => slot.title === hit.title && comparePlanSlots(slot, hit) < 0;
       let earlier = available.filter(before);
       if (!earlier.length && pool === today && refLine.hour < 6) {
         earlier = previousNight.filter((slot) => !consumedPlans.has(slot.planToken) && before(slot));
@@ -1578,7 +2501,8 @@ function createUpRefMatcher(slots, dayBaseAbs, previousNight, consumedPlans) {
     }
     const plan = hit.planToken;
     return {
-      ...hit, refLine, refToken, title: plan.title,
+      ...hit, refLine, refToken, title: hit.title,
+      minuteParts: hit.minuteParts || start.minuteParts || null,
       planLines: start === hit ? [hit.planLine] : [start.planLine, hit.planLine],
       planTokens: start === hit ? [plan] : [start.planToken, plan],
       planStartAbs: start.planStartAbs, planStartMin: start.planToken.planStartMin,
@@ -1613,7 +2537,7 @@ function createUpRefMatcher(slots, dayBaseAbs, previousNight, consumedPlans) {
 
 // Forward/downward sequential matcher shared by bare timestamps (`mm.mm`, `mm`,
 // isolated `.mm`/`mm.`) and explicit `↓` references (unnamed or named).
-function createDownRefMatcher(slots, dayBaseAbs, consumedPlans) {
+function createDownRefMatcher(slots, dayBaseAbs, consumedPlans, getTitle = (t) => t?.title || "") {
   const byBareToken = new Map();
   const byDownToken = new Map();
   const byRefToken = new Map();
@@ -1626,10 +2550,10 @@ function createDownRefMatcher(slots, dayBaseAbs, consumedPlans) {
         !consumedPlans.has(slot.planToken) &&
         (slot.hourBase > refHourBase || (slot.planLine === refLine && slot.tokIdx > refTokIdx))
     );
-    const title = refToken?.title || "";
-    let hit = title ? available.find((slot) => slot.planToken.title === title) : available[0];
+    const title = isBare ? "" : getTitle(refToken);
+    let hit = title ? available.find((slot) => slot.title === title) : available[0];
     if (!hit && title && !/[:：]/.test(title)) {
-      hit = available.find((slot) => extractMainTitle(slot.planToken.title) === title);
+      hit = available.find((slot) => extractMainTitle(slot.title) === title);
     }
     if (!hit) return null;
 
@@ -1637,7 +2561,7 @@ function createDownRefMatcher(slots, dayBaseAbs, consumedPlans) {
     let end = hit;
     if (hit.planStartAbs != null && hit.planEndAbs == null) {
       const nextSameTitle = available.find(
-        (slot) => comparePlanSlots(slot, hit) > 0 && slot.planToken.title === plan.title
+        (slot) => comparePlanSlots(slot, hit) > 0 && slot.title === hit.title
       );
       if (nextSameTitle && nextSameTitle.planStartAbs == null && nextSameTitle.planEndAbs != null) {
         end = nextSameTitle;
@@ -1653,7 +2577,8 @@ function createDownRefMatcher(slots, dayBaseAbs, consumedPlans) {
       planToken: plan,
       planLines: end === hit ? [hit.planLine] : [hit.planLine, end.planLine],
       planTokens: end === hit ? [plan] : [plan, end.planToken],
-      title: plan.title,
+      title: hit.title,
+      minuteParts: hit.minuteParts || end.minuteParts || null,
       planStartAbs: hit.planStartAbs,
       planEndAbs: end.planEndAbs,
       planStartMin: plan.planStartMin,
@@ -1727,6 +2652,8 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
   let producedMainEndAbs = null;
   let producedOpen = null;
   let pendingInt = null;
+  let companionWriteSeq = Number.isSafeInteger(prior.companionWriteSeq) ? prior.companionWriteSeq : 0;
+  let openSeq = 0;
   const pendingCompanions = (prior.companions || []).map((item) => ({ ...item }));
 
   const dayBaseAbs = doc.dayIndex * 1440;
@@ -1742,6 +2669,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     if (
       !pendingOpen &&
       !pendingInt &&
+      activeBareIntHint?.placeholderKind !== "open" &&
       lastEndAbs != null &&
       lastEndSource != null &&
       lastEndSource.abs === lastEndAbs &&
@@ -1779,10 +2707,127 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     lastEndInterrupted = true;
     pendingBareInt = null;
   };
+  const events = [];
+  const closedByNextStart = new Set();
+  const warnings = [];
+  const intHints = [];
+  // Token identity distinguishes repeated placeholders on the same line.
+  const placeholderHints = new Map();
+  const skippedTokens = new Set();
+  const addPlaceholderHint = (token, hint) => {
+    // Even a rejected directive can delimit a neighboring slot. Keep that
+    // boundary internally without advertising it as a writable placeholder.
+    placeholderHints.set(token, hint);
+    if (!skippedTokens.has(token)) intHints.push(hint);
+  };
+  let lastMainWasToday = false;
+  let activeBareIntHint = null;
+  const closeActiveBareIntHint = (nextStartAbs) => {
+    if (!activeBareIntHint) return;
+    if (nextStartAbs != null && nextStartAbs >= activeBareIntHint.startAbs) {
+      const endLabel = (nextStartAbs < dayBaseAbs ? "前日 " : "") + formatHHmm(nextStartAbs);
+      const durationMin = nextStartAbs - activeBareIntHint.startAbs;
+      activeBareIntHint.endAbs = nextStartAbs;
+      activeBareIntHint.endLabel = endLabel;
+      activeBareIntHint.durationMin = durationMin;
+      activeBareIntHint.rangeLabel = `${activeBareIntHint.startLabel}–${endLabel}（${formatDuration(durationMin)}）`;
+      activeBareIntHint.reason = `对应时段 ${activeBareIntHint.rangeLabel}`;
+    }
+    activeBareIntHint = null;
+  };
+  const dropActiveBareIntHint = () => {
+    activeBareIntHint = null;
+  };
+
+  // Day-scoped variable symbol table: tasks (top-to-bottom) -> hour lines (top-to-bottom,
+  // left-to-right: main -> brace minuteParts left-to-right -> companions). Never inherited across days.
+  const varMap = new Map();
+  const resolvedTitles = new Map();
+  const resolvedMinuteParts = new Map();
+  const resolveSinglePartVars = (part, meta, allowDefine = true) => {
+    if (!part) return "";
+    let resolved = part.title || "";
+    if (part.varRef) {
+      if (varMap.has(part.varRef)) {
+        resolved = varMap.get(part.varRef) + (part.varRefSep ? part.varRefSep + part.varRefSub : "");
+      } else {
+        warnings.push({
+          date: doc.date,
+          lineNumber: meta.lineNumber,
+          hour: meta.hour,
+          raw: meta.raw,
+          reason: (meta.isTask ? "待办引用了未定义的当日变量 " : "引用了未定义的当日变量 ") + part.varRefRaw,
+        });
+      }
+    }
+    if (allowDefine && part.varDef) {
+      if (varMap.has(part.varDef)) {
+        warnings.push({
+          date: doc.date,
+          lineNumber: meta.lineNumber,
+          hour: meta.hour,
+          raw: meta.raw,
+          reason: "当日变量 " + part.varDefRaw + " 重复定义，已保留首次定义「" + varMap.get(part.varDef) + "」",
+        });
+      } else if (resolved) {
+        varMap.set(part.varDef, resolved);
+      }
+    }
+    resolvedTitles.set(part, resolved);
+    return resolved;
+  };
+  const resolvePartOrMinuteVars = (part, meta) => {
+    if (!part) return;
+    if (Array.isArray(part.minuteParts) && part.minuteParts.length) {
+      const nextParts = part.minuteParts.map((mp) => {
+        const title = resolveSinglePartVars(mp, meta, true);
+        return { ...mp, title };
+      });
+      resolvedMinuteParts.set(part, nextParts);
+      resolvedTitles.set(part, part.title);
+      return;
+    }
+    resolveSinglePartVars(part, meta, true);
+  };
+  for (const seed of hourLines?.taskVarDefs || []) {
+    resolveSinglePartVars(seed, { lineNumber: seed.lineNumber, hour: null, raw: seed.raw, isTask: true }, true);
+  }
+  for (const hl of hourLines) {
+    for (const tok of hl.tokens) {
+      const meta = { lineNumber: hl.lineNumber, hour: hl.hour, raw: tok.raw, isTask: false };
+      if (tok.kind === "event" || tok.kind === "interpolated" || tok.kind === "plan-only") {
+        resolvePartOrMinuteVars(tok, meta);
+        if (Array.isArray(tok.companions)) {
+          for (const comp of tok.companions) resolvePartOrMinuteVars(comp, meta);
+        }
+      } else if (tok.kind === "companion-event") {
+        if (Array.isArray(tok.companions)) {
+          for (const comp of tok.companions) resolvePartOrMinuteVars(comp, meta);
+        }
+      } else if (tok.isReconcilePlaceholder || tok.isBareInt) {
+        const warningCount = warnings.length;
+        if (Array.isArray(tok.hintEntries)) {
+          for (const entry of tok.hintEntries) {
+            resolveSinglePartVars(entry, meta, false);
+          }
+        }
+        if (Array.isArray(tok.transformEntries)) {
+          for (const tr of tok.transformEntries) {
+            if (tr.sourceEntry) resolveSinglePartVars(tr.sourceEntry, meta, false);
+            if (tr.targetEntry) resolveSinglePartVars(tr.targetEntry, meta, false);
+          }
+        }
+        if (warnings.length > warningCount) skippedTokens.add(tok);
+      }
+    }
+  }
+  const getTitle = (obj) => (obj ? (resolvedTitles.get(obj) ?? obj.title ?? "") : "");
+  const getMinuteParts = (obj) => (obj ? (resolvedMinuteParts.get(obj) ?? obj.minuteParts ?? null) : null);
+
   const consumedPlans = new Set();
-  const slots = createPlanSlots(hourLines, dayBaseAbs);
-  const up = createUpRefMatcher(slots, dayBaseAbs, prior.night || [], consumedPlans);
-  const down = createDownRefMatcher(slots, dayBaseAbs, consumedPlans);
+  const slots = createPlanSlots(hourLines, dayBaseAbs, getTitle, getMinuteParts);
+  const up = createUpRefMatcher(slots, dayBaseAbs, prior.night || [], consumedPlans, getTitle);
+  const down = createDownRefMatcher(slots, dayBaseAbs, consumedPlans, getTitle);
   const commitRefs = (upPair, downPair, markedPlan) => {
     up.commit(upPair);
     down.commit(downPair);
@@ -1799,9 +2844,6 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     down.release(entry.downPair);
     if (entry.markedPlan) consumedPlans.delete(entry.markedPlan);
   };
-  const events = [];
-  const closedByNextStart = new Set();
-  const warnings = [];
   const markedPlanCandidates = new Map();
   const todayMarkedMap = new Map();
   for (const [k, entry] of inheritedMarkedPlans) {
@@ -1827,14 +2869,15 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     const rowBaseAbs = dayBaseAbs + hl.hour * 60;
     for (const tok of hl.tokens) {
       if (tok.kind !== "plan-only" || !tok.linkMarker) continue;
-      const key = tok.title + "\0" + tok.linkMarker;
+      const tokTitle = getTitle(tok);
+      const key = tokTitle + "\0" + tok.linkMarker;
       let slot = todayMarkedMap.get(key);
       if (!slot) {
         slot = {
           date: doc.date,
           lineNumber: hl.lineNumber,
           hour: hl.hour,
-          title: tok.title,
+          title: tokTitle,
           linkMarker: tok.linkMarker,
           planStartMin: null,
           planStartAbs: null,
@@ -1909,6 +2952,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
   const advanceEndAnchorFromMain = (endAbs, hl, token) => {
     lastMainEndAbs = endAbs;
     producedMainEndAbs = endAbs;
+    lastMainWasToday = true;
     if (lastEndAbs == null || endAbs >= lastEndAbs) {
       lastEndAbs = endAbs;
       producedEndAbs = endAbs;
@@ -1917,19 +2961,13 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     recordTime(endAbs);
     firstEventSeen = true;
   };
-  const advanceEndAnchorFromCompanion = (endAbs, hl, token) => {
-    recordTime(endAbs);
-    if (!pendingOpen && !pendingInt && (lastEndAbs == null || endAbs > lastEndAbs)) {
-      lastEndAbs = endAbs;
-      producedEndAbs = endAbs;
-      setLastEndSource(endAbs, hl, token);
-      firstEventSeen = true;
-    }
-  };
   const resolveCompanionRefs = (compSpec, hl, tokIdx, refStartAbs, refEndAbs, closingOnly = false) => {
     const cUp = compSpec.upRef ? up.lookup(hl, compSpec) : null;
     const cDown = compSpec.downRef ? down.lookup(hl, tokIdx, compSpec, { isBare: false }) : null;
-    const resolvedTitle = cUp ? cUp.title : cDown ? cDown.title : compSpec.title;
+    const baseTitle = getTitle(compSpec);
+    const baseParts = getMinuteParts(compSpec);
+    const resolvedTitle = cUp ? cUp.title : cDown ? cDown.title : baseTitle;
+    const resolvedParts = cUp ? cUp.minuteParts : cDown ? cDown.minuteParts : baseParts;
     if (compSpec.upRef && !cUp) {
       warnings.push({
         date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: compSpec.rawPart || compSpec.title || "+",
@@ -1942,16 +2980,20 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         reason: "找不到更晚时段对应的未完成计划事项",
       });
     }
-    const effectiveSpec = resolvedTitle !== compSpec.title ? { ...compSpec, title: resolvedTitle } : compSpec;
+    const effectiveSpec =
+      resolvedTitle !== compSpec.title || resolvedParts !== compSpec.minuteParts
+        ? { ...compSpec, title: resolvedTitle, ...(resolvedParts ? { minuteParts: resolvedParts } : {}) }
+        : compSpec;
     const cMarked = cUp || cDown ? null : lookupMarkedPlan(effectiveSpec, refStartAbs, { refEndAbs, closingOnly });
     return { effectiveSpec, cUp, cDown, cMarked };
   };
-  const openCompanionItem = (compSpec, startAbs, hl, token, tokIdx) => {
+  const openCompanionItem = (compSpec, startAbs, hl, token, tokIdx, opts = {}) => {
     const rowBaseAbs = dayBaseAbs + hl.hour * 60;
     const { effectiveSpec, cUp, cDown, cMarked } = resolveCompanionRefs(compSpec, hl, tokIdx, startAbs, null, false);
     if (!effectiveSpec.title) return;
     commitRefs(cUp, cDown, cMarked);
     const linked = cUp || cDown || cMarked;
+    const writeSeq = opts.writeSeq ?? ++companionWriteSeq;
     pendingCompanions.push({
       upPair: cUp,
       downPair: cDown,
@@ -1961,12 +3003,15 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       lineNumber: hl.lineNumber,
       hour: hl.hour,
       title: effectiveSpec.title,
+      ...(effectiveSpec.minuteParts ? { minuteParts: effectiveSpec.minuteParts } : {}),
       linkMarker: effectiveSpec.linkMarker || null,
       ...resolvePlanFields(effectiveSpec, linked, rowBaseAbs),
       startAbs,
       planStartAbs: effectiveSpec.planStartMin != null
         ? rowBaseAbs + effectiveSpec.planStartMin
         : linked?.planStartAbs ?? null,
+      writeSeq,
+      attachedOpenId: opts.attachedOpenId || null,
       raw: token.raw,
     });
     recordTime(startAbs);
@@ -2001,11 +3046,13 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       : planEndDelta != null
       ? endAbs - planEndDelta
       : null;
+    const writeSeq = opts.writeSeq ?? ++companionWriteSeq;
     events.push({
       date: doc.date,
       originDate: crossDay ? inheritedPrevDate || doc.date : doc.date,
       lineNumber: opts.lineNumber ?? hl.lineNumber,
       title: effectiveSpec.title,
+      ...(effectiveSpec.minuteParts ? { minuteParts: effectiveSpec.minuteParts } : {}),
       linkMarker: effectiveSpec.linkMarker || null,
       inlineCategory: plan.inlineCategory,
       startAbs,
@@ -2017,6 +3064,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       hasReliableStart,
       ...(opts.isInterpolated ? { isInterpolated: true } : {}),
       isCompanion: true,
+      writeSeq,
       startLabel: (crossDay ? "前日 " : "") + formatHHmm(startAbs),
       endLabel: formatHHmm(endAbs),
       planStartMin: plan.planStartMin,
@@ -2028,9 +3076,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       isSleepInBed: false,
       raw: token.raw,
     });
-    if (!opts.skipAnchorAdvance) {
-      advanceEndAnchorFromCompanion(endAbs, hl, token);
-    }
+    recordTime(endAbs);
   };
   const closeCompanionAt = (idx, endAbs, hl, token, closingSpec = null, tokIdx = 0) => {
     const openComp = pendingCompanions[idx];
@@ -2072,21 +3118,41 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     markDownPairClosed(openComp.downPair, endAbs);
     markDownPairClosed(cDown, endAbs);
     pendingCompanions.splice(idx, 1);
-    events.push({ ...finalized.event, isCompanion: true });
-    advanceEndAnchorFromCompanion(endAbs, hl, token);
+    if (openComp.attachedOpenId && pendingOpen && openComp.attachedOpenId === pendingOpen.openId && hl) {
+      if (hl.lineNumber !== pendingOpen.lineNumber) {
+        pendingOpen._attachedCloseLine = Math.max(pendingOpen._attachedCloseLine ?? -1, hl.lineNumber);
+      } else if (token?.span?.to != null) {
+        pendingOpen.tokenSpanEnd = Math.max(pendingOpen.tokenSpanEnd ?? 0, token.span.to);
+      }
+    }
+    events.push({ ...finalized.event, isCompanion: true, writeSeq: openComp.writeSeq ?? ++companionWriteSeq });
+    recordTime(endAbs);
     return true;
   };
+  const closeAttachedCompanions = (openId, endAbs, hl, token) => {
+    if (!openId) return;
+    let i = 0;
+    while (i < pendingCompanions.length) {
+      if (pendingCompanions[i].attachedOpenId === openId) {
+        const closed = closeCompanionAt(i, endAbs, hl, token, null, 0);
+        if (!closed) i++;
+      } else {
+        i++;
+      }
+    }
+  };
   const findMatchingCompanionIndex = (compSpec) => {
+    const targetTitle = getTitle(compSpec);
     for (let i = pendingCompanions.length - 1; i >= 0; i--) {
       const c = pendingCompanions[i];
       const markerOk = !c.linkMarker || !compSpec.linkMarker || c.linkMarker === compSpec.linkMarker;
-      if (markerOk && c.title === compSpec.title) return i;
+      if (markerOk && c.title === targetTitle) return i;
     }
-    if (compSpec.title && !/[:：]/.test(compSpec.title)) {
+    if (targetTitle && !/[:：]/.test(targetTitle)) {
       for (let i = pendingCompanions.length - 1; i >= 0; i--) {
         const c = pendingCompanions[i];
         const markerOk = !c.linkMarker || !compSpec.linkMarker || c.linkMarker === compSpec.linkMarker;
-        if (markerOk && extractMainTitle(c.title) === compSpec.title) return i;
+        if (markerOk && extractMainTitle(c.title) === targetTitle) return i;
       }
     }
     return -1;
@@ -2140,6 +3206,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       originDate: crossDay ? inheritedPrevDate || doc.date : doc.date,
       lineNumber: pendingInt.lineNumber,
       title: pendingInt.title,
+      ...(pendingInt.minuteParts ? { minuteParts: pendingInt.minuteParts } : {}),
       linkMarker: pendingInt.linkMarker || null,
       inlineCategory: pendingInt.inlineCategory,
       startAbs: pendingInt.startAbs,
@@ -2162,15 +3229,15 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       raw: pendingInt.raw,
     });
     if (pendingInt.companions?.length) {
-      for (const comp of pendingInt.companions) {
+      for (const compEntry of pendingInt.companions) {
         emitClosedCompanionItem(
-          comp,
+          compEntry.spec,
           pendingInt.startAbs,
           nextStartAbs,
           { lineNumber: pendingInt.lineNumber, hour: pendingInt.hour },
           { raw: pendingInt.raw },
           pendingInt.tokIdx || 0,
-          { isInterpolated: true, skipAnchorAdvance: true, lineNumber: pendingInt.lineNumber }
+          { isInterpolated: true, lineNumber: pendingInt.lineNumber, writeSeq: compEntry.writeSeq }
         );
       }
     }
@@ -2179,8 +3246,11 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     pendingInt = null;
     return true;
   };
-  const closePendingOpenByNextStart = (nextStartAbs, nextLineNumber, fallbackWarnReason) => {
+  // Only warnings emitted while this open is pending interrupt its trailing gap.
+  let warningsAtOpen = warnings.length;
+  const closePendingOpenByNextStart = (nextStartAbs, nextLineNumber, fallbackWarnReason, hl = null, token = null) => {
     if (!pendingOpen) return;
+    const closedOpenId = pendingOpen.openId || null;
     const finalized = finalizePendingOpen(
       pendingOpen,
       nextStartAbs,
@@ -2205,6 +3275,85 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       events.push(finalized.event);
       closedByNextStart.add(finalized.event);
       advanceEndAnchorFromMain(nextStartAbs, null, null);
+      // If an open minute group (`{...}`) ends earlier than the next explicit start,
+      // its trailing blank is fillable by inserting a bare close `.mm` before `int`.
+      const openParts = Array.isArray(pendingOpen.minuteParts)
+        ? pendingOpen.minuteParts
+        : minuteParts(pendingOpen.title);
+      // A synthetic close would also end every still-attached companion early.
+      if (
+        openParts?.length &&
+        !pendingOpen._gapInterrupted &&
+        warnings.length === warningsAtOpen &&
+        !(closedOpenId && pendingCompanions.some((comp) => comp.attachedOpenId === closedOpenId))
+      ) {
+        const declaredTotal = openParts.reduce((sum, item) => sum + item.durationMin, 0);
+        const braceEndAbs = pendingOpen.startAbs + declaredTotal;
+        if (
+          declaredTotal > 0 &&
+          braceEndAbs < nextStartAbs &&
+          braceEndAbs >= dayBaseAbs &&
+          nextStartAbs <= dayBaseAbs + 1440
+        ) {
+          const braceEndMinOfDay = braceEndAbs - dayBaseAbs;
+          const braceEndHour = Math.floor(braceEndMinOfDay / 60);
+          const braceEndMinute = braceEndMinOfDay % 60;
+          const sameAsOpenHour =
+            pendingOpen.dayIndex === doc.dayIndex &&
+            pendingOpen.lineNumber != null &&
+            braceEndHour === pendingOpen.hour &&
+            !(pendingOpen._attachedCloseLine > pendingOpen.lineNumber);
+          const sameAsNextHour = Boolean(hl && token && braceEndHour === hl.hour);
+          if (sameAsOpenHour && sameAsNextHour) {
+            intGapAnchors.push({
+              startMin: braceEndMinOfDay,
+              endMin: nextStartAbs - dayBaseAbs,
+              prevLine: pendingOpen.lineNumber,
+              prevHour: pendingOpen.hour,
+              prevTokenEnd: pendingOpen.tokenSpanEnd ?? null,
+              nextLine: hl.lineNumber,
+              nextHour: hl.hour,
+              nextTokenFrom: token.span ? token.span.from : null,
+              existingBareInt: null,
+              closeMinute: braceEndMinute,
+            });
+          } else if (sameAsOpenHour) {
+            intGapAnchors.push({
+              startMin: braceEndMinOfDay,
+              endMin: nextStartAbs - dayBaseAbs,
+              prevLine: pendingOpen.lineNumber,
+              prevHour: pendingOpen.hour,
+              prevTokenEnd: pendingOpen.tokenSpanEnd ?? null,
+              nextLine: hl ? hl.lineNumber : null,
+              nextHour: hl ? hl.hour : null,
+              nextTokenFrom: token?.span ? token.span.from : null,
+              existingBareInt: null,
+              closeMinute: braceEndMinute,
+            });
+          } else if (sameAsNextHour) {
+            intGapAnchors.push({
+              startMin: braceEndMinOfDay,
+              endMin: nextStartAbs - dayBaseAbs,
+              prevLine: null,
+              prevHour: null,
+              prevTokenEnd: null,
+              nextLine: hl.lineNumber,
+              nextHour: hl.hour,
+              nextTokenFrom: token.span ? token.span.from : null,
+              existingBareInt: null,
+              closeMinute: braceEndMinute,
+            });
+          }
+        }
+      }
+      if (closedOpenId) {
+        closeAttachedCompanions(
+          closedOpenId,
+          nextStartAbs,
+          hl || { lineNumber: nextLineNumber, hour: Math.floor(((nextStartAbs - dayBaseAbs) % 1440 + 1440) % 1440 / 60) },
+          token || { raw: pendingOpen.raw }
+        );
+      }
     }
     pendingOpen = null;
     producedOpen = null;
@@ -2259,12 +3408,6 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             });
             continue;
           }
-          if (!pendingOpen) {
-            recordIntGapAnchor(startAbs, hl, token);
-            if (pendingInt && startAbs >= pendingInt.startAbs) {
-              resolvePendingInt(startAbs);
-            }
-          }
           for (const comp of comps) {
             emitClosedCompanionItem(comp, startAbs, endAbs, hl, token, tokIdx);
           }
@@ -2272,12 +3415,6 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         }
         if (token.actualStartMin != null && token.actualEndMin == null) {
           const startAbs = lineBaseAbs + token.actualStartMin;
-          if (!pendingOpen) {
-            recordIntGapAnchor(startAbs, hl, token);
-            if (pendingInt && startAbs >= pendingInt.startAbs) {
-              resolvePendingInt(startAbs);
-            }
-          }
           for (const comp of comps) {
             openCompanionItem(comp, startAbs, hl, token, tokIdx);
           }
@@ -2290,16 +3427,14 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             if (matchIdx !== -1) {
               closeCompanionAt(matchIdx, endAbs, hl, token, comp, tokIdx);
             } else {
-              const canInherit = !pendingOpen && !pendingInt && lastEndAbs != null && endAbs >= lastEndAbs && endAbs - lastEndAbs <= 1440;
-              emitClosedCompanionItem(
-                comp,
-                canInherit ? lastEndAbs : endAbs,
-                endAbs,
-                hl,
-                token,
-                tokIdx,
-                { hasReliableStart: canInherit }
-              );
+              recordTime(endAbs);
+              warnings.push({
+                date: doc.date,
+                lineNumber: hl.lineNumber,
+                hour: hl.hour,
+                raw: token.raw,
+                reason: "找不到对应的未闭合伴随事项",
+              });
             }
           }
           continue;
@@ -2307,13 +3442,42 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         continue;
       }
 
-      let parsed = token;
+      let parsed =
+        token.kind === "event" || token.kind === "interpolated"
+          ? {
+              ...token,
+              title: getTitle(token),
+              ...(getMinuteParts(token) ? { minuteParts: getMinuteParts(token) } : {}),
+            }
+          : token;
       let downPair = null;
 
-      // 1) Bare timestamps (`mm.mm` or `mm`) try sequential downward pairing after overlap guard.
+      // Every main start must pass this guard before pairing, closing or moving anchors.
+      const bareRange = parsed.kind === "warning" && RE_BARE_RANGE.exec(parsed.raw);
+      const bareStart = parsed.kind === "warning" && !bareRange && RE_BARE_START.exec(parsed.raw);
+      if (activeBareIntHint) {
+        const explicitStart = parsed.actualStartMin ?? (bareRange || bareStart)?.[1];
+        let conflict;
+        if (explicitStart != null && lineBaseAbs + Number(explicitStart) < activeBareIntHint.startAbs) {
+          conflict = "开始时间早于占位起点，存在时间重叠";
+        } else if (parsed.kind === "interpolated" ||
+            (parsed.kind === "event" && parsed.actualStartMin == null && parsed.actualEndMin != null)) {
+          conflict = "前一条待收账占位尚未闭合，请先闭合占位再省略事项起点";
+        } else if (parsed.kind === "close-only" && lineBaseAbs + parsed.endMin < activeBareIntHint.startAbs) {
+          conflict = "结束时间早于占位起点，存在时间重叠";
+        }
+        if (conflict) {
+          skippedTokens.add(token);
+          warnings.push({
+            date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+            reason: conflict + "（已跳过，未改写前序锚点）",
+          });
+          continue;
+        }
+      }
+
+      // 1) Bare timestamps try sequential downward pairing after overlap guard.
       if (parsed.kind === "warning") {
-        const bareRange = RE_BARE_RANGE.exec(parsed.raw);
-        const bareStart = !bareRange ? RE_BARE_START.exec(parsed.raw) : null;
         if (bareRange) {
           const sMin = Number(bareRange[1]);
           const eMin = Number(bareRange[2]);
@@ -2353,6 +3517,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
               ...token,
               kind: "event",
               title: downPair.title,
+              ...(downPair.minuteParts ? { minuteParts: downPair.minuteParts } : {}),
               actualStartMin: sMin,
               actualEndMin: eMin,
               actualRaw: parsed.raw,
@@ -2391,13 +3556,16 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
           const immediateClose = findImmediateNamedCloseForBareStart(hourLines, rowIdx, tokIdx, dayBaseAbs, sAbs);
           if (immediateClose) {
             const openedGapAnchor = recordIntGapAnchor(sAbs, hl, token);
+            closeActiveBareIntHint(sAbs);
             if (pendingInt) {
               resolvePendingInt(sAbs);
             }
             closePendingOpenByNextStart(
               sAbs,
               hl.lineNumber,
-              "前一条跨小时事项未写结束时间，已被新事项覆盖"
+              "前一条跨小时事项未写结束时间，已被新事项覆盖",
+              hl,
+              token
             );
             pendingOpen = {
               _gapAnchor: openedGapAnchor,
@@ -2433,6 +3601,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
               ...token,
               kind: "event",
               title: downPair.title,
+              ...(downPair.minuteParts ? { minuteParts: downPair.minuteParts } : {}),
               actualStartMin: sMin,
               actualEndMin: null,
               actualRaw: parsed.raw,
@@ -2452,19 +3621,221 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             continue;
           }
         } else {
-          if (
-            parsed.raw === "int" &&
-            !pendingOpen &&
-            !pendingInt &&
-            lastEndSource &&
-            lastEndSource.abs === lastEndAbs &&
-            !pendingBareInt &&
-            token.span
-          ) {
-            pendingBareInt = { lineNumber: hl.lineNumber, ch: token.span.to };
-          } else {
-            markLastEndInterrupted();
+          if (parsed.isReconcilePlaceholder || parsed.isBareInt) {
+            if (parsed.varDefWarning || parsed.placeholderInvalid) {
+              skippedTokens.add(token);
+              warnings.push({
+                date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                reason: parsed.varDefWarning || parsed.reason,
+              });
+              // An invalid open still consumes .mm, but never becomes a writable hint.
+              if (parsed.placeholderKind !== "open") continue;
+            }
+            const pKind = parsed.placeholderKind || "bare-int";
+            if (pKind === "range") {
+              const sAbs = lineBaseAbs + parsed.actualStartMin;
+              const eAbs = lineBaseAbs + parsed.actualEndMin;
+              if (eAbs <= sAbs) {
+                warnings.push({
+                  date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                  reason: "待收账时段结束时间须晚于开始时间（已跳过，未改写前序锚点）",
+                });
+                continue;
+              }
+              if (lastMainEndAbs != null && sAbs < lastMainEndAbs) {
+                warnings.push({
+                  date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                  reason: "开始时间早于上一条有效结束时间，存在时间重叠（已跳过，未改写前序锚点）",
+                });
+                continue;
+              }
+              if (pendingOpen && sAbs < pendingOpen.startAbs) {
+                warnings.push({
+                  date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                  reason: "时间早于前序事项，存在时间重叠（已跳过，未改写前序锚点）",
+                });
+                continue;
+              }
+              recordIntGapAnchor(sAbs, hl, token);
+              closeActiveBareIntHint(sAbs);
+              if (pendingInt) resolvePendingInt(sAbs);
+              closePendingOpenByNextStart(
+                sAbs,
+                hl.lineNumber,
+                "前一条跨小时事项未写结束时间，已被新事项覆盖",
+                hl,
+                token
+              );
+              const startLabel = formatHHmm(sAbs);
+              const endLabel = formatHHmm(eAbs);
+              const durationMin = eAbs - sAbs;
+              const rangeLabel = `${startLabel}–${endLabel}（${formatDuration(durationMin)}）`;
+              addPlaceholderHint(token, {
+                date: doc.date,
+                lineNumber: hl.lineNumber,
+                hour: hl.hour,
+                raw: parsed.raw,
+                placeholderKind: "range",
+                startAbs: sAbs,
+                endAbs: eAbs,
+                startLabel,
+                endLabel,
+                durationMin,
+                rangeLabel,
+                reason: `对应时段 ${rangeLabel}`,
+                priorityHints: Array.isArray(parsed.priorityHints) ? [...parsed.priorityHints] : [],
+              });
+              advanceEndAnchorFromMain(eAbs, hl, token);
+              recordTime(eAbs);
+              continue;
+            }
+            if (pKind === "open") {
+              const sAbs = lineBaseAbs + parsed.actualStartMin;
+              if (lastMainEndAbs != null && sAbs < lastMainEndAbs) {
+                warnings.push({
+                  date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                  reason: "开始时间早于上一条有效结束时间，存在时间重叠（已跳过，未改写前序锚点）",
+                });
+                continue;
+              }
+              if (pendingOpen && sAbs < pendingOpen.startAbs) {
+                warnings.push({
+                  date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                  reason: "时间早于前序事项，存在时间重叠（已跳过，未改写前序锚点）",
+                });
+                continue;
+              }
+              recordIntGapAnchor(sAbs, hl, token);
+              closeActiveBareIntHint(sAbs);
+              if (pendingInt) resolvePendingInt(sAbs);
+              closePendingOpenByNextStart(
+                sAbs,
+                hl.lineNumber,
+                "前一条跨小时事项未写结束时间，已被新事项覆盖",
+                hl,
+                token
+              );
+              markLastEndInterrupted();
+              const startLabel = formatHHmm(sAbs);
+              const hint = {
+                date: doc.date,
+                lineNumber: hl.lineNumber,
+                hour: hl.hour,
+                raw: parsed.raw,
+                placeholderKind: "open",
+                startAbs: sAbs,
+                endAbs: null,
+                startLabel,
+                endLabel: null,
+                durationMin: null,
+                rangeLabel: `${startLabel} 起`,
+                reason: `对应时段 ${startLabel} 起`,
+                priorityHints: Array.isArray(parsed.priorityHints) ? [...parsed.priorityHints] : [],
+              };
+              addPlaceholderHint(token, hint);
+              activeBareIntHint = hint;
+              recordTime(sAbs);
+              continue;
+            }
+            if (pKind === "end") {
+              if (pendingOpen || pendingInt || activeBareIntHint) {
+                markLastEndInterrupted();
+                warnings.push({
+                  date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                  reason: pendingOpen
+                    ? "待收账终点占位之前缺少已结束的前序事项"
+                    : "连续出现待收账占位，缺少带明确时间的后续事项",
+                });
+                continue;
+              }
+              let startAbs;
+              if (lastMainWasToday && lastMainEndAbs != null) {
+                startAbs = lastMainEndAbs;
+              } else if (!lastMainWasToday && hl.hour === 0 && lastMainEndAbs != null) {
+                startAbs = lastMainEndAbs;
+              } else {
+                startAbs = lineBaseAbs;
+              }
+              const eAbs = lineBaseAbs + parsed.actualEndMin;
+              if (eAbs <= startAbs) {
+                warnings.push({
+                  date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                  reason: "待收账终点时间早于或等于前序结束时间（已跳过，未改写前序锚点）",
+                });
+                continue;
+              }
+              const startLabel = (startAbs < dayBaseAbs ? "前日 " : "") + formatHHmm(startAbs);
+              const endLabel = formatHHmm(eAbs);
+              const durationMin = eAbs - startAbs;
+              const rangeLabel = `${startLabel}–${endLabel}（${formatDuration(durationMin)}）`;
+              addPlaceholderHint(token, {
+                date: doc.date,
+                lineNumber: hl.lineNumber,
+                hour: hl.hour,
+                raw: parsed.raw,
+                placeholderKind: "end",
+                startAbs,
+                endAbs: eAbs,
+                startLabel,
+                endLabel,
+                durationMin,
+                rangeLabel,
+                reason: `对应时段 ${rangeLabel}`,
+                priorityHints: Array.isArray(parsed.priorityHints) ? [...parsed.priorityHints] : [],
+              });
+              advanceEndAnchorFromMain(eAbs, hl, token);
+              recordTime(eAbs);
+              continue;
+            }
+            if (pendingOpen || pendingInt || activeBareIntHint) {
+              markLastEndInterrupted();
+              warnings.push({
+                date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
+                reason: pendingOpen
+                  ? "int 之前缺少已结束的前序事项"
+                  : "连续出现 int，缺少带明确开始时间的后续事项",
+              });
+              continue;
+            }
+            if (
+              lastEndSource &&
+              lastEndSource.abs === lastEndAbs &&
+              !pendingBareInt &&
+              token.span
+            ) {
+              pendingBareInt = { lineNumber: hl.lineNumber, ch: token.span.to };
+            } else {
+              markLastEndInterrupted();
+            }
+            let startAbs;
+            if (lastMainWasToday && lastMainEndAbs != null) {
+              startAbs = lastMainEndAbs;
+            } else if (!lastMainWasToday && hl.hour === 0 && lastMainEndAbs != null) {
+              startAbs = lastMainEndAbs;
+            } else {
+              startAbs = lineBaseAbs;
+            }
+            const startLabel = (startAbs < dayBaseAbs ? "前日 " : "") + formatHHmm(startAbs);
+            const hint = {
+              date: doc.date,
+              lineNumber: hl.lineNumber,
+              hour: hl.hour,
+              raw: parsed.raw,
+              placeholderKind: "bare-int",
+              startAbs,
+              endAbs: null,
+              startLabel,
+              endLabel: null,
+              durationMin: null,
+              rangeLabel: `${startLabel} 起`,
+              reason: `对应时段 ${startLabel} 起`,
+              priorityHints: Array.isArray(parsed.priorityHints) ? [...parsed.priorityHints] : [],
+            };
+            addPlaceholderHint(token, hint);
+            activeBareIntHint = hint;
+            continue;
           }
+          markLastEndInterrupted();
           warnings.push({
             date: doc.date, lineNumber: hl.lineNumber, hour: hl.hour, raw: parsed.raw,
             reason: parsed.reason,
@@ -2494,8 +3865,16 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         continue;
       }
 
-      // 2) Isolated bare close (`.mm` / `mm.`) pairs downward ONLY when no `pendingOpen` awaits closure.
+      // 2) Isolated bare close (`.mm` / `mm.`) closes an active open placeholder (`mm{...}`)
+      //    first (preventing false downward plan claiming), otherwise pairs downward ONLY when no `pendingOpen` awaits closure.
       if (parsed.kind === "close-only" && !pendingOpen) {
+        if (activeBareIntHint?.placeholderKind === "open") {
+          const endAbs = dayBaseAbs + hl.hour * 60 + parsed.endMin;
+          closeActiveBareIntHint(endAbs);
+          advanceEndAnchorFromMain(endAbs, hl, token);
+          recordTime(endAbs);
+          continue;
+        }
         // A valid bare close invalidates a preceding `int`; release its reserved
         // plan before choosing the nearest downward plan (keep `pendingInt` so
         // the failure warning and `blockedByPending` guard still run below).
@@ -2510,6 +3889,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             ...token,
             kind: "event",
             title: downPair.title,
+            ...(downPair.minuteParts ? { minuteParts: downPair.minuteParts } : {}),
             actualStartMin: null,
             actualEndMin: parsed.endMin,
             actualRaw: parsed.raw,
@@ -2536,7 +3916,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         releaseRefs(pendingInt);
         const retryUp = token.upRef ? up.lookup(hl, token) : null;
         const retryDown = token.downRef ? down.lookup(hl, tokIdx, token, { isBare: false }) : null;
-        if (token.title || retryUp || retryDown) {
+        if (parsed.title || retryUp || retryDown) {
           pendingInt.upPair = null;
           pendingInt.downPair = null;
           upPair = retryUp;
@@ -2546,8 +3926,11 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
           down.commit(savedDown);
         }
       }
-      if (upPair) parsed = { ...token, title: upPair.title };
-      else if (downPair && token.downRef) parsed = { ...token, title: downPair.title };
+      if (upPair) {
+        parsed = { ...parsed, title: upPair.title, ...(upPair.minuteParts ? { minuteParts: upPair.minuteParts } : {}) };
+      } else if (downPair && token.downRef) {
+        parsed = { ...parsed, title: downPair.title, ...(downPair.minuteParts ? { minuteParts: downPair.minuteParts } : {}) };
+      }
 
       if (parsed.upRef && !upPair) {
         warnings.push({
@@ -2571,6 +3954,78 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       }
 
       if (parsed.kind === "interpolated") {
+        dropActiveBareIntHint();
+        if (parsed.implicitBrace) {
+          if (pendingInt) {
+            failPendingInt("连续出现省略起点的事项，缺少带明确开始时间的后续事项");
+            markLastEndInterrupted();
+            warnings.push({
+              date: doc.date,
+              lineNumber: hl.lineNumber,
+              hour: hl.hour,
+              raw: parsed.raw,
+              reason: "省略开始时间的分钟构成之前缺少已结束的前序事项",
+            });
+            continue;
+          }
+          if (pendingOpen || lastEndAbs == null) {
+            warnings.push({
+              date: doc.date,
+              lineNumber: hl.lineNumber,
+              hour: hl.hour,
+              raw: parsed.raw,
+              reason: "省略开始时间的分钟构成之前缺少已结束的前序事项",
+            });
+            if (pendingOpen && !parsed.upRef && !parsed.downRef) {
+              releaseRefs(pendingOpen);
+              dropGapAnchor(pendingOpen._gapAnchor);
+              pendingOpen = null;
+              producedOpen = null;
+            }
+            markLastEndInterrupted();
+            continue;
+          }
+          const startAbs = lastEndAbs;
+          const crossDayStart = startAbs < dayBaseAbs;
+          const markedPlan = upPair || downPair ? null : lookupMarkedPlan(parsed, startAbs);
+          commitRefs(upPair, downPair, markedPlan);
+          const linkedOpenPlan = upPair || downPair || markedPlan;
+          const openId = `${doc.date || doc.dayIndex}#${++openSeq}`;
+          const openObj = {
+            openId,
+            _gapAnchor: null,
+            isImplicitBrace: true,
+            tokenSpanEnd: token.span ? token.span.to : null,
+            upPair,
+            downPair,
+            markedPlan,
+            date: crossDayStart ? (inheritedPrevDate || doc.date) : doc.date,
+            dayIndex: crossDayStart ? Math.floor(startAbs / 1440) : doc.dayIndex,
+            lineNumber: hl.lineNumber,
+            hour: hl.hour,
+            title: parsed.title,
+            ...(parsed.minuteParts ? { minuteParts: parsed.minuteParts } : {}),
+            linkMarker: parsed.linkMarker || null,
+            ...resolvePlanFields(parsed, linkedOpenPlan, lineBaseAbs),
+            startAbs,
+            planStartAbs: parsed.planStartMin != null
+              ? lineBaseAbs + parsed.planStartMin
+              : linkedOpenPlan?.planStartAbs ?? null,
+            raw: parsed.raw,
+          };
+          pendingOpen = openObj;
+          producedOpen = openObj;
+          warningsAtOpen = warnings.length;
+          markLastEndInterrupted();
+          recordTime(startAbs);
+          firstEventSeen = true;
+          if (parsed.companions?.length) {
+            for (const comp of parsed.companions) {
+              openCompanionItem(comp, startAbs, hl, token, tokIdx, { attachedOpenId: openId });
+            }
+          }
+          continue;
+        }
         if (pendingInt) {
           failPendingInt("连续出现 int，缺少带明确开始时间的后续事项");
           markLastEndInterrupted();
@@ -2615,8 +4070,11 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
           tokIdx,
           startAbs: lastEndAbs,
           title: parsed.title,
+          ...(parsed.minuteParts ? { minuteParts: parsed.minuteParts } : {}),
           linkMarker: parsed.linkMarker || null,
-          companions: parsed.companions || null,
+          companions: parsed.companions
+            ? parsed.companions.map((spec) => ({ spec, writeSeq: ++companionWriteSeq }))
+            : null,
           ...resolvePlanFields(parsed, linkedIntPlan, lineBaseAbs),
           raw: parsed.raw,
         };
@@ -2624,11 +4082,13 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       }
 
       if (parsed.kind === "close-only") {
+        dropActiveBareIntHint();
         if (pendingInt) {
           failPendingInt("int 之后必须是带明确开始时间的事项");
         }
         const endAbs = dayBaseAbs + hl.hour * 60 + parsed.endMin;
         if (pendingOpen) {
+          const closedOpenId = pendingOpen.openId || null;
           const finalized = finalizePendingOpen(
             pendingOpen,
             endAbs,
@@ -2651,6 +4111,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             advanceEndAnchorFromMain(endAbs, hl, token);
             pendingOpen = null;
             producedOpen = null;
+            if (closedOpenId) closeAttachedCompanions(closedOpenId, endAbs, hl, token);
           }
         } else {
           recordTime(endAbs);
@@ -2670,19 +4131,25 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
       if (parsed.actualStartMin != null && parsed.actualEndMin == null) {
         const nextStartAbs = lineBaseAbs + parsed.actualStartMin;
         const openedGapAnchor = recordIntGapAnchor(nextStartAbs, hl, token);
+        closeActiveBareIntHint(nextStartAbs);
         if (pendingInt) {
           resolvePendingInt(nextStartAbs);
         }
         closePendingOpenByNextStart(
           nextStartAbs,
           hl.lineNumber,
-          "前一条跨小时事项未写结束时间，已被新事项覆盖"
+          "前一条跨小时事项未写结束时间，已被新事项覆盖",
+          hl,
+          token
         );
         const markedPlan = upPair || downPair ? null : lookupMarkedPlan(parsed, nextStartAbs);
         commitRefs(upPair, downPair, markedPlan);
         const linkedOpenPlan = upPair || downPair || markedPlan;
+        const openId = `${doc.date || doc.dayIndex}#${++openSeq}`;
         const openObj = {
+          openId,
           _gapAnchor: openedGapAnchor,
+          tokenSpanEnd: token.span ? token.span.to : null,
           upPair,
           downPair,
           markedPlan,
@@ -2691,6 +4158,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
           lineNumber: hl.lineNumber,
           hour: hl.hour,
           title: parsed.title,
+          ...(parsed.minuteParts ? { minuteParts: parsed.minuteParts } : {}),
           linkMarker: parsed.linkMarker || null,
           ...resolvePlanFields(parsed, linkedOpenPlan, lineBaseAbs),
           startAbs: nextStartAbs,
@@ -2701,12 +4169,13 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         };
         pendingOpen = openObj;
         producedOpen = openObj;
+        warningsAtOpen = warnings.length;
         markLastEndInterrupted();
         recordTime(openObj.startAbs);
         firstEventSeen = true;
         if (parsed.companions?.length) {
           for (const comp of parsed.companions) {
-            openCompanionItem(comp, nextStartAbs, hl, token, tokIdx);
+            openCompanionItem(comp, nextStartAbs, hl, token, tokIdx, { attachedOpenId: openId });
           }
         }
         continue;
@@ -2718,12 +4187,13 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         const endAbs = lineBaseAbs + parsed.actualEndMin;
         const duration = endAbs - startAbs;
         recordIntGapAnchor(startAbs, hl, token);
+        closeActiveBareIntHint(startAbs);
         if (pendingInt) {
           resolvePendingInt(startAbs);
         }
 
         // A3: only close/invalidate pendingOpen after validation succeeds
-        closePendingOpenByNextStart(startAbs, hl.lineNumber, "未写结束时间，已被后续闭合事项中止");
+        closePendingOpenByNextStart(startAbs, hl.lineNumber, "未写结束时间，已被后续闭合事项中止", hl, token);
 
         const markedPlan = upPair || downPair ? null : lookupMarkedPlan(parsed, startAbs, { refEndAbs: endAbs });
         commitRefs(upPair, downPair, markedPlan);
@@ -2749,6 +4219,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
           lineNumber: hl.lineNumber,
           ...(downPair?.isBare ? { closeLineNumber: downPair.planLine.lineNumber } : {}),
           title: parsed.title,
+          ...(parsed.minuteParts ? { minuteParts: parsed.minuteParts } : {}),
           linkMarker: parsed.linkMarker || null,
           inlineCategory: plan.inlineCategory,
           startAbs,
@@ -2772,9 +4243,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         advanceEndAnchorFromMain(endAbs, hl, token);
         if (parsed.companions?.length) {
           for (const comp of parsed.companions) {
-            emitClosedCompanionItem(comp, startAbs, endAbs, hl, token, tokIdx, {
-              skipAnchorAdvance: true,
-            });
+            emitClosedCompanionItem(comp, startAbs, endAbs, hl, token, tokIdx);
           }
         }
         continue;
@@ -2849,6 +4318,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             title: finalized.event.title,
           });
         }
+        const closedOpenId = pendingOpen.openId || null;
         pendingOpen = null;
         producedOpen = null;
         events.push(finalized.event);
@@ -2859,16 +4329,16 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
             if (matchIdx !== -1) {
               closeCompanionAt(matchIdx, endAbs, hl, token, comp, tokIdx);
             } else {
-              emitClosedCompanionItem(comp, finalized.event.startAbs, endAbs, hl, token, tokIdx, {
-                skipAnchorAdvance: true,
-              });
+              emitClosedCompanionItem(comp, finalized.event.startAbs, endAbs, hl, token, tokIdx);
             }
           }
         }
+        if (closedOpenId) closeAttachedCompanions(closedOpenId, endAbs, hl, token);
         continue;
       }
 
       const hadPendingInt = Boolean(pendingInt);
+      dropActiveBareIntHint();
       if (pendingInt) {
         failPendingInt("int 之后必须是带明确开始时间的事项");
       }
@@ -2962,6 +4432,7 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
         originDate: crossDay ? inheritedPrevDate || doc.date : doc.date,
         lineNumber: hl.lineNumber,
         title: parsed.title,
+        ...(parsed.minuteParts ? { minuteParts: parsed.minuteParts } : {}),
         linkMarker: parsed.linkMarker || null,
         inlineCategory: plan.inlineCategory,
         startAbs,
@@ -2992,7 +4463,6 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
           } else {
             emitClosedCompanionItem(comp, startAbs, endAbs, hl, token, tokIdx, {
               hasReliableStart,
-              skipAnchorAdvance: true,
             });
           }
         }
@@ -3000,16 +4470,22 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     }
   }
 
+  dropActiveBareIntHint();
   if (pendingInt) {
     failPendingInt("int 之后缺少带开始时间的后续事项");
   }
 
-  const expandedEvents = expandDualSubProjectEvents(events, dayBaseAbs);
+  // The next day starts a fresh warning list. Preserve interruptions across midnight.
+  if (producedOpen && warnings.length > warningsAtOpen) producedOpen._gapInterrupted = true;
+  const expandedEvents = expandEvents(events, dayBaseAbs, warnings);
+  // Keep source order for simultaneous companions, before sorting into
+  // canonical start-time order (matching parseMultiDayLogs).
+  const companionOrigins = logicalEvents(expandedEvents.filter((ev) => ev.isCompanion));
   expandedEvents.sort(
     (a, b) =>
-      a.endAbs - b.endAbs ||
+      a.startAbs - b.startAbs ||
       Number(Boolean(a.isCompanion)) - Number(Boolean(b.isCompanion)) ||
-      a.startAbs - b.startAbs
+      a.endAbs - b.endAbs
   );
 
   const markedPlans = new Map();
@@ -3019,20 +4495,22 @@ function parseTimelineRows(doc, hourLines, _unusedPairs, prior = {}) {
     else markedPlans.set(key, entry);
   }
   return {
-    events: expandedEvents, sourceEvents: events, closedByNextStart, warnings, latestTimelineMin, intGapAnchors, upPairs: up.pairs, downPairs: down.pairs,
-    claimedMarkedKeys,
+    events: expandedEvents, sourceEvents: events, companionOrigins, closedByNextStart, warnings, intHints, latestTimelineMin, intGapAnchors, upPairs: up.pairs, downPairs: down.pairs,
+    claimedMarkedKeys, varMap, resolvedTitles, resolvedMinuteParts, placeholderHints, skippedTokens,
     carry: {
       dayIndex: doc.dayIndex, date: doc.date, endAbs: producedEndAbs,
       mainEndAbs: producedMainEndAbs,
       open: producedOpen,
       companions: pendingCompanions.map((item) => ({ ...item })),
+      companionWriteSeq,
       markedPlans, night: up.remainingNight(),
     },
   };
 }
 
-function parseMultiDayLogs(dayFiles) {
+function parseMultiDayLogs(dayFiles, options = {}) {
   const normalized = (dayFiles || [])
+    .filter((f) => !isProtectedFreeZonePath(f.path))
     .map((f) => {
       const fm = extractFrontmatter(f.content);
       const dateStr = f.date || fm.props.date || "";
@@ -3050,17 +4528,17 @@ function parseMultiDayLogs(dayFiles) {
     .sort((a, b) => a.dayIndex - b.dayIndex);
 
   const days = [];
-  const companionOrder = new Map();
   let previous;
+  let globalCompanionWriteSeq = 0;
   for (const doc of normalized) {
     const section = findTimelineSection(doc.lines, doc.fmEndLine);
     const hourLines = extractHourLines(doc.lines, section);
-    const prior = previous?.dayIndex === doc.dayIndex - 1 ? previous : undefined;
-    const { events, sourceEvents, warnings, latestTimelineMin, intGapAnchors, carry } =
+    const prior = previous?.dayIndex === doc.dayIndex - 1
+      ? { ...previous, companionWriteSeq: Math.max(previous.companionWriteSeq ?? 0, globalCompanionWriteSeq) }
+      : { companionWriteSeq: globalCompanionWriteSeq };
+    const { events, warnings, intHints, latestTimelineMin, intGapAnchors, carry } =
       parseTimelineRows(doc, hourLines, null, prior);
-    for (const ev of sourceEvents) {
-      if (ev.isCompanion) companionOrder.set(ev, companionOrder.size);
-    }
+    globalCompanionWriteSeq = carry.companionWriteSeq ?? globalCompanionWriteSeq;
     previous = carry;
     if (section.truncatedByStampLine !== -1) {
       const stampRaw = doc.lines[section.truncatedByStampLine].trim();
@@ -3140,9 +4618,17 @@ function parseMultiDayLogs(dayFiles) {
       hasTimeline: section.found,
       events,
       warnings,
+      intHints,
       intGapAnchors,
       openAtDayEnd: carry.open,
     });
+  }
+
+  if (typeof options?.transformDayEvents === "function") {
+    for (const day of days) {
+      const transformed = options.transformDayEvents(day);
+      if (Array.isArray(transformed)) day.events = transformed;
+    }
   }
 
   // A7: enforce main-over-companion priority on the global absolute-minute axis
@@ -3253,11 +4739,10 @@ function parseMultiDayLogs(dayFiles) {
   }
 
   pendingCompanionEntries.sort(
-    // Both halves of a dual companion keep the priority of the original unsplit occurrence.
+    // Stack layer order: later-written companion sits on top and covers earlier-written ones.
+    // Both halves of a dual companion share the owner's writeSeq.
     (a, b) =>
-      a.owner.startAbs - b.owner.startAbs ||
-      a.owner.endAbs - b.owner.endAbs ||
-      (companionOrder.get(a.owner) ?? 0) - (companionOrder.get(b.owner) ?? 0) ||
+      (b.owner.writeSeq ?? 0) - (a.owner.writeSeq ?? 0) ||
       a.ev.startAbs - b.ev.startAbs ||
       a.ev.endAbs - b.ev.endAbs ||
       a.origSeq - b.origSeq
@@ -3404,7 +4889,7 @@ function applyQuickTimeInsert(content, nowDate, mode, optionalTitle, options = {
     cursorCh = block[1 + targetHour].length;
   } else {
     const hourLines = extractHourLines(lines, section);
-    const { downPairs: crossHourPairs, upPairs, claimedMarkedKeys } = resolveTimelinePairs(hourLines, {
+    const { downPairs: crossHourPairs, upPairs, claimedMarkedKeys, resolvedTitles } = resolveTimelinePairs(hourLines, {
       date: formatDateKey(dt),
       prior: options.prior,
       prevDays: options.prevDays,
@@ -3414,7 +4899,7 @@ function applyQuickTimeInsert(content, nowDate, mode, optionalTitle, options = {
     const isLinkedMarkerPlan = (item) =>
       item.kind === "plan-only" &&
       Boolean(item.linkMarker) &&
-      claimedMarkedKeys.has(item.title + "\0" + item.linkMarker);
+      claimedMarkedKeys.has((resolvedTitles?.get(item) || item.title) + "\0" + item.linkMarker);
     const isUnexecutedPlan = (item) =>
       item.kind === "plan-only" && !crossHourPairs.byPlanToken.has(item);
     const isUntimestampedDraft = (item) =>
@@ -3609,15 +5094,22 @@ function applyGapIntInsert(content, dateStr, gap, options = {}) {
   const hourLines = extractHourLines(lines, section);
   const doc = { date: dateStr, dayIndex, lines, fmEndLine: fm.endLine };
   const parsed = parseTimelineRows(doc, hourLines, null, options.prior || {});
-  const anchor = (parsed.intGapAnchors || []).find(
-    (item) => item.startMin === gap.startMin && item.endMin === gap.endMin
-  );
+  const anchor =
+    (parsed.intGapAnchors || []).find(
+      (item) => item.startMin === gap.startMin && item.endMin === gap.endMin
+    ) ||
+    (parsed.intGapAnchors || []).find(
+      (item) => item.startMin <= gap.startMin && item.endMin >= gap.endMin
+    );
   if (!anchor) {
+    const isMiddleGap = gap.startMin > 0 && gap.endMin < 1440;
     return {
       content,
       edits: [],
       blocked: true,
-      reason: "该空白时段缺少前后相邻事项，无法插入 int 时间戳。",
+      reason: isMiddleGap
+        ? "该空白时段位于已闭合花括号或不可直接切分的区间内，无法自动插入 int。"
+        : "该空白时段缺少前后相邻事项，无法插入 int 时间戳。",
     };
   }
   if (anchor.existingBareInt) {
@@ -3631,6 +5123,10 @@ function applyGapIntInsert(content, dateStr, gap, options = {}) {
     };
   }
 
+  const insertToken =
+    anchor.closeMinute != null
+      ? `.${String(anchor.closeMinute).padStart(2, "0")}  int`
+      : "int";
   let cursorLine;
   let cursorCh;
   let before;
@@ -3641,7 +5137,7 @@ function applyGapIntInsert(content, dateStr, gap, options = {}) {
     before = lines[cursorLine];
     const leftTrimmed = before.slice(0, anchor.nextTokenFrom).trimEnd();
     const rightPart = before.slice(anchor.nextTokenFrom);
-    const leftWithInt = leftTrimmed + "  int";
+    const leftWithInt = leftTrimmed + "  " + insertToken;
     after = leftWithInt + "  " + rightPart;
     cursorCh = leftWithInt.length;
   } else if (anchor.prevLine != null) {
@@ -3656,12 +5152,12 @@ function applyGapIntInsert(content, dateStr, gap, options = {}) {
     if (firstTrailingPlan) {
       const leftTrimmed = before.slice(0, firstTrailingPlan.span.from).trimEnd();
       const rightPart = before.slice(firstTrailingPlan.span.from);
-      const leftWithInt = leftTrimmed + "  int";
+      const leftWithInt = leftTrimmed + "  " + insertToken;
       after = leftWithInt + "  " + rightPart;
       cursorCh = leftWithInt.length;
     } else {
       const leftTrimmed = before.trimEnd();
-      after = leftTrimmed + "  int";
+      after = leftTrimmed + "  " + insertToken;
       cursorCh = after.length;
     }
   } else if (anchor.nextLine != null && anchor.nextTokenFrom != null) {
@@ -3671,7 +5167,7 @@ function applyGapIntInsert(content, dateStr, gap, options = {}) {
     const leftTrimmed = before.slice(0, anchor.nextTokenFrom).trimEnd();
     const rightPart = before.slice(anchor.nextTokenFrom);
     const sep = nextHl && leftTrimmed.length <= nextHl.hourSpan.to ? " " : "  ";
-    const leftWithInt = leftTrimmed + sep + "int";
+    const leftWithInt = leftTrimmed + sep + insertToken;
     after = leftWithInt + "  " + rightPart;
     cursorCh = leftWithInt.length;
   } else {
@@ -3774,8 +5270,15 @@ module.exports = {
   logicalEvents,
   resolvePriorContext,
   stripTrailingLinkMarker,
+  stripTrailingVarMarker,
+  parseVarRefPrefix,
+  stripTitleVarAndQuote,
+  stripTrailingReminder,
+  splitTaskPlan,
+  extractTaskVarDefs,
   formatEventDisplayTitle,
   validateProjectShortName,
+  formatTimelineShortName,
   tokenizeHourLineWithSpans,
   parseTimelineRows,
   parseMultiDayLogs,
@@ -3800,223 +5303,14 @@ module.exports = {
 
 const {
   RE_TASK_LINE, extractFrontmatter, findTimelineSection, extractHourLines,
-  resolveTimelinePairs, stripTrailingLinkMarker,
-  dateKeyToDayIndex, parseClockMinutes, parseEventToken, validateProjectShortName,
+  resolveTimelinePairs, stripTrailingLinkMarker, stripTitleVarAndQuote,
+  stripTrailingReminder, splitTaskPlan,
+  dateKeyToDayIndex, parseEventToken, validateProjectShortName, formatTimelineShortName,
   applyTextEdits, insertLinesEdit, lineEdit, buildTimelineSectionLines,
   parseTimelineRows, parseMultiDayLogs, logicalEvents, resolvePriorContext, formatHHmm,
 } = __localRequire("./core/parser.js");
 
-const RE_CLOCK = "(?:[01]\\d|2[0-3]):?[0-5]\\d";
-const RE_RANGE = new RegExp("(" + RE_CLOCK + ")[ \\t]*[-.][ \\t]*(" + RE_CLOCK + ")$");
-const RE_END_POINT = new RegExp("\\.(" + RE_CLOCK + ")$");
-const RE_POINT = new RegExp("(" + RE_CLOCK + ")$");
-const RE_EXACT_RANGE = new RegExp("^(" + RE_CLOCK + ")[ \\t]*[-.][ \\t]*(" + RE_CLOCK + ")$");
-const RE_EXACT_END_POINT = new RegExp("^\\.(" + RE_CLOCK + ")$");
-const RE_EXACT_POINT = new RegExp("^(" + RE_CLOCK + ")$");
 const RE_TAG = /^(?:\[([^\]]+)\]|【([^】]+)】)[ \t]*/;
-const RE_TRAILING_REMINDER = /([ \t]*)([(（][Tt](?:[=＝](\d+))?)$/;
-const MAX_REMINDER_LEAD_MINUTES = 720;
-
-function stripTrailingReminder(text) {
-  const input = String(text || "").trimEnd();
-  const match = RE_TRAILING_REMINDER.exec(input);
-  if (!match) {
-    return { cleanBody: input, reminder: null, reminderSpan: null, rawReminderSuffix: "" };
-  }
-  const cleanBody = input.slice(0, match.index);
-  if (!cleanBody.trim()) {
-    return { cleanBody: input, reminder: null, reminderSpan: null, rawReminderSuffix: "" };
-  }
-  const leadMinutes = match[3] != null ? Number(match[3]) : 1;
-  if (!Number.isSafeInteger(leadMinutes) || leadMinutes < 0 || leadMinutes > MAX_REMINDER_LEAD_MINUTES) {
-    return { cleanBody: input, reminder: null, reminderSpan: null, rawReminderSuffix: "" };
-  }
-  const leadingWs = match[1] || "";
-  const tokenText = match[2];
-  const tokenStart = match.index + leadingWs.length;
-  return {
-    cleanBody,
-    reminder: { leadMinutes, raw: tokenText },
-    reminderSpan: { from: tokenStart, to: tokenStart + tokenText.length },
-    rawReminderSuffix: input.slice(match.index),
-  };
-}
-
-function parseClockPlanSpec(spec) {
-  const s = String(spec || "").trim();
-  if (!s) return null;
-  let m = RE_EXACT_RANGE.exec(s);
-  if (m) {
-    const start = parseClockMinutes(m[1]);
-    const end = parseClockMinutes(m[2]);
-    if (end <= start) return null;
-    return { start, end, raw: s };
-  }
-  m = RE_EXACT_END_POINT.exec(s);
-  if (m) {
-    return { start: null, end: parseClockMinutes(m[1]), raw: s };
-  }
-  m = RE_EXACT_POINT.exec(s);
-  if (m) {
-    return { start: parseClockMinutes(m[1]), end: null, raw: s };
-  }
-  return null;
-}
-
-function splitMultiBoundPlan(input) {
-  const eqMatch = /[=＝]([^=＝]*)$/.exec(input);
-  if (!eqMatch) return null;
-  const left = input.slice(0, eqMatch.index).trimEnd();
-  let cur = left;
-  const markers = [];
-  while (true) {
-    const stripped = stripTrailingLinkMarker(cur);
-    if (!stripped.marker) break;
-    markers.push({ marker: stripped.marker, rawMarker: stripped.rawMarker });
-    cur = stripped.cleanPrefix;
-  }
-  if (!markers.length) return null;
-  const baseTitle = cur.trimEnd();
-  if (!baseTitle.trim()) return null;
-
-  markers.reverse();
-  const suffixOffset = baseTitle.length;
-  const rawSuffix = input.slice(suffixOffset);
-  const right = eqMatch[1].trim();
-  const uniqueMarkers = new Set(markers.map((item) => item.marker));
-  const hasDuplicates = uniqueMarkers.size !== markers.length;
-
-  if (hasDuplicates || !right || !/[)）]$/.test(right)) {
-    return {
-      title: baseTitle,
-      plan: null,
-      plans: [],
-      planSpan: null,
-      rawSuffix,
-    };
-  }
-
-  const parts = right.slice(0, -1).split(/[)）]/);
-  if (parts.length !== markers.length) {
-    return {
-      title: baseTitle,
-      plan: null,
-      plans: [],
-      planSpan: null,
-      rawSuffix,
-    };
-  }
-
-  const plans = [];
-  for (let i = 0; i < parts.length; i++) {
-    const parsed = parseClockPlanSpec(parts[i]);
-    if (!parsed) {
-      return {
-        title: baseTitle,
-        plan: null,
-        plans: [],
-        planSpan: null,
-        rawSuffix,
-      };
-    }
-    plans.push({
-      linkMarker: markers[i].marker,
-      start: parsed.start,
-      end: parsed.end,
-      raw: parsed.raw,
-    });
-  }
-
-  return {
-    title: baseTitle,
-    plan: {
-      start: plans[0].start,
-      end: plans[0].end,
-      linkMarker: plans[0].linkMarker,
-      raw: rawSuffix,
-      offset: suffixOffset,
-    },
-    plans,
-    planSpan: { offset: suffixOffset, length: rawSuffix.length },
-    rawSuffix,
-  };
-}
-
-function splitTaskPlan(text) {
-  const input = text.trimEnd();
-  const multi = splitMultiBoundPlan(input);
-  if (multi) return multi;
-
-  const trySingleClock = (regex, extractTimes) => {
-    const match = regex.exec(input);
-    if (!match) return null;
-    const beforeClock = input.slice(0, match.index).trimEnd();
-    if (!beforeClock) return null;
-    const stripped = stripTrailingLinkMarker(beforeClock);
-    const titleCandidate = stripped.marker ? stripped.cleanPrefix.trimEnd() : beforeClock;
-    if (!titleCandidate || (!stripped.marker && /[\dVv.:：/\\-]$/.test(titleCandidate))) return null;
-    const times = extractTimes(match);
-    if (!times) return { title: input, plan: null, plans: [], planSpan: null, rawSuffix: "" };
-    const spanOffset = stripped.marker ? stripped.cleanPrefix.length : match.index;
-    const rawSuffix = input.slice(spanOffset);
-    const singlePlan = {
-      start: times.start,
-      end: times.end,
-      raw: match[0],
-      offset: spanOffset,
-    };
-    const planItem = {
-      linkMarker: stripped.marker || null,
-      start: times.start,
-      end: times.end,
-      raw: match[0],
-    };
-    return {
-      title: titleCandidate,
-      plan: singlePlan,
-      plans: [planItem],
-      planSpan: { offset: spanOffset, length: rawSuffix.length },
-      rawSuffix,
-    };
-  };
-
-  const rangeRes = trySingleClock(RE_RANGE, (m) => {
-    const start = parseClockMinutes(m[1]);
-    const end = parseClockMinutes(m[2]);
-    return end > start ? { start, end } : null;
-  });
-  if (rangeRes) return rangeRes;
-
-  const endRes = trySingleClock(RE_END_POINT, (m) => ({
-    start: null,
-    end: parseClockMinutes(m[1]),
-  }));
-  if (endRes) return endRes;
-
-  const pointRes = trySingleClock(RE_POINT, (m) => ({
-    start: parseClockMinutes(m[1]),
-    end: null,
-  }));
-  if (pointRes) return pointRes;
-
-  const bareMarker = stripTrailingLinkMarker(input);
-  if (bareMarker.marker) {
-    const titleCandidate = bareMarker.cleanPrefix.trimEnd();
-    if (titleCandidate) {
-      const spanOffset = bareMarker.cleanPrefix.length;
-      const rawSuffix = input.slice(spanOffset);
-      return {
-        title: titleCandidate,
-        plan: null,
-        plans: [],
-        planSpan: { offset: spanOffset, length: rawSuffix.length },
-        rawSuffix,
-      };
-    }
-  }
-
-  return { title: input, plan: null, plans: [], planSpan: null, rawSuffix: "" };
-}
 
 function lockTargetDate(tag, diaryDate) {
   if (dateKeyToDayIndex(tag) != null) return tag;
@@ -4035,7 +5329,7 @@ function normalizeTaskTitle(title) {
   return title.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-function parseTaskLine(line, date, lineNumber = -1) {
+function parseTaskLine(line, date, lineNumber = -1, varMap = null) {
   const match = RE_TASK_LINE.exec(line);
   if (!match || !match[3].trim()) return null;
   const [, indent, status, text] = match;
@@ -4062,9 +5356,28 @@ function parseTaskLine(line, date, lineNumber = -1) {
   const prefixLength = kind === "once" ? 0 : tagMatch[0].length;
   const rawBody = text.slice(prefixLength);
   const { cleanBody, reminder, reminderSpan: relReminderSpan, rawReminderSuffix } = stripTrailingReminder(rawBody);
-  const { title, plan, plans, planSpan: relPlanSpan, rawSuffix } = splitTaskPlan(cleanBody);
-  if (!title.trim()) return null;
+  const { title: rawTitle, plan, plans, planSpan: relPlanSpan, rawSuffix } = splitTaskPlan(cleanBody);
+  if (!rawTitle.trim()) return null;
   const textOffset = line.length - text.length;
+  const titleLeadWs = rawTitle.length - rawTitle.trimStart().length;
+  const rawTitleTrimmed = rawTitle.trim();
+  const rawTitleStart = textOffset + prefixLength + titleLeadWs;
+  const rawTitleEnd = rawTitleStart + rawTitleTrimmed.length;
+  const vq = stripTitleVarAndQuote(rawTitleTrimmed);
+  if (!vq.title) return null;
+  let resolvedTitle = vq.title;
+  if (vq.varRef && varMap instanceof Map && varMap.has(vq.varRef)) {
+    resolvedTitle = varMap.get(vq.varRef) + (vq.varRefSep ? vq.varRefSep + vq.varRefSub : "");
+  }
+  if (vq.varDef && varMap instanceof Map && !varMap.has(vq.varDef) && resolvedTitle) {
+    varMap.set(vq.varDef, resolvedTitle);
+  }
+  const varDefSpan = vq.varDefRaw
+    ? { from: rawTitleEnd - vq.varDefRaw.length, to: rawTitleEnd }
+    : null;
+  const varRefSpan = vq.varRefRaw
+    ? { from: rawTitleStart, to: rawTitleStart + vq.varRefRaw.length }
+    : null;
   const period = kind === "interval" ? fractionPeriod : null;
   const remaining = kind === "interval" ? fractionRemaining : null;
   const countdown = kind === "countdown" ? countdownNum : null;
@@ -4072,7 +5385,11 @@ function parseTaskLine(line, date, lineNumber = -1) {
   return {
     lineNumber, status: status.toLowerCase(), statusOffset: indent.length + 3,
     kind, tag: kind === "once" ? "" : tag, period, remaining, countdown, inactive, targetDate,
-    title: title.trim(), name: normalizeTaskTitle(title), plan, plans, rawSuffix,
+    title: resolvedTitle, name: normalizeTaskTitle(resolvedTitle),
+    varDef: vq.varDef, rawVarSuffix: vq.varDefRaw, disambigQuoteRaw: vq.disambigQuoteRaw,
+    varRef: vq.varRef, varRefRaw: vq.varRefRaw,
+    varDefSpan, varRefSpan, varSpan: varDefSpan || varRefSpan,
+    plan, plans, rawSuffix,
     reminder, rawReminderSuffix,
     tagSpan: prefixLength ? { from: textOffset, to: textOffset + tagMatch[0].trimEnd().length } : null,
     planSpan: relPlanSpan ? { from: textOffset + prefixLength + relPlanSpan.offset,
@@ -4085,16 +5402,29 @@ function parseTaskLine(line, date, lineNumber = -1) {
 function readDiaryTodos(content, date) {
   const fm = extractFrontmatter(content);
   const section = findTimelineSection(fm.lines, fm.unclosed ? fm.lines.length - 1 : fm.endLine);
-  const tasks = section.taskLines.map((line) => parseTaskLine(fm.lines[line], date, line)).filter(Boolean);
+  const varMap = new Map();
+  const tasks = section.taskLines.map((line) => parseTaskLine(fm.lines[line], date, line, varMap)).filter(Boolean);
   return { fm, section, tasks };
 }
 
 function makeTaskLine(task, { keepPlan = true, title = task.title, tag } = {}) {
   const resolvedTag = tag !== undefined ? tag : (task.targetDate || task.tag);
+  let quote = task.disambigQuoteRaw || "";
+  const varSuffix = task.rawVarSuffix || "";
   const plan = keepPlan
     ? (task.rawSuffix || (task.plan ? task.plan.raw : "")) + (task.rawReminderSuffix || "")
     : "";
-  return "- [ ] " + (resolvedTag ? "[" + resolvedTag + "] " : "") + title + plan;
+  if (
+    keepPlan &&
+    plan &&
+    !quote &&
+    !varSuffix &&
+    /\d$/.test(title) &&
+    /^\s*(?:[1-9]\d?[)）]|[\d.])/.test(plan)
+  ) {
+    quote = "'";
+  }
+  return "- [ ] " + (resolvedTag ? "[" + resolvedTag + "] " : "") + title + quote + varSuffix + plan;
 }
 
 function taskKey(task) {
@@ -4262,14 +5592,15 @@ function plannedTokens(tasks, date) {
   for (const task of tasks) {
     const plans = task.plans || (task.plan ? [task.plan] : []);
     if (!plans.length || task.inactive || (task.status !== " " && task.status !== "x") || (task.targetDate && task.targetDate !== date)) continue;
-    if (!validateProjectShortName(task.title).valid) {
+    const formattedTitle = formatTimelineShortName(task.title);
+    if (!validateProjectShortName(formattedTitle).valid) {
       if (task.status === " ") invalid.add(task.title);
       continue;
     }
     const add = task.status === " " ? addDesired : addCompleted;
     for (const seg of plans) {
       const marker = seg.linkMarker || "";
-      const prefix = task.title + marker;
+      const prefix = formattedTitle + marker;
       const meta = { title: task.title, linkMarker: marker || null };
       const { start, end } = seg;
       if (start != null && end != null && Math.floor(start / 60) === Math.floor(end / 60)) {
@@ -4307,16 +5638,23 @@ function normalizeSlotMeta(meta) {
   return { title: String(meta || ""), linkMarker: null };
 }
 
+function normalizePlanTitle(title) {
+  return String(title || "").replace(/：/g, ":");
+}
+
 function planSlotSuffix(raw, meta) {
-  const prefix = meta.title + (meta.linkMarker || "");
-  return raw.startsWith(prefix) ? raw.slice(prefix.length) : raw.slice(meta.title.length);
+  const formattedPrefix = formatTimelineShortName(meta.title) + (meta.linkMarker || "");
+  if (raw.startsWith(formattedPrefix)) return raw.slice(formattedPrefix.length);
+  const plainPrefix = meta.title + (meta.linkMarker || "");
+  if (raw.startsWith(plainPrefix)) return raw.slice(plainPrefix.length);
+  return raw.slice(meta.title.length);
 }
 
 function planSnapshot(content, date, options = {}) {
   const { fm, section, tasks } = readDiaryTodos(content, date);
   const { hours } = plannedTokens(tasks, date);
   const hourLines = extractHourLines(fm.lines, section);
-  const { downPairs: crossHourPairs, upPairs } = resolveTimelinePairs(hourLines, {
+  const { downPairs: crossHourPairs, upPairs, resolvedTitles } = resolveTimelinePairs(hourLines, {
     date,
     prior: options.prior,
     prevContent: options.prevContent,
@@ -4331,12 +5669,15 @@ function planSnapshot(content, date, options = {}) {
     const existing = new Map();
     for (const token of row.tokens) {
       if (token.kind !== "plan-only" || pairedPlanTokens.has(token) || upPlans.has(token)) continue;
+      const tokTitle = normalizePlanTitle(resolvedTitles?.get(token) || token.title);
       for (const [raw, rawMeta] of expected) {
         const meta = normalizeSlotMeta(rawMeta);
         const slot = planSlotSuffix(raw, meta);
         if (
           token.raw === raw ||
-          (token.title === meta.title && (token.linkMarker || "") === (meta.linkMarker || "") && token.planRaw === slot)
+          (tokTitle === normalizePlanTitle(meta.title) &&
+            (token.linkMarker || "") === (meta.linkMarker || "") &&
+            token.planRaw === slot)
         ) {
           existing.set(raw, meta);
           break;
@@ -4367,6 +5708,11 @@ function getActualTokenTiming(token) {
     return null;
   }
   if (token.kind === "warning") {
+    if (token.isReconcilePlaceholder) {
+      if (token.actualStartMin != null) return { minute: token.actualStartMin, isClose: false };
+      if (token.actualEndMin != null) return { minute: token.actualEndMin, isClose: true };
+      return null;
+    }
     let m = RE_BARE_RANGE_SORT.exec(token.raw);
     if (m) return { minute: Number(m[1]), isClose: false };
     m = RE_BARE_START_SORT.exec(token.raw);
@@ -4380,7 +5726,8 @@ function isInterpolatedActualToken(token) {
   return (
     token.kind === "interpolated" ||
     (token.kind === "companion-event" && Boolean(token.isInterpolated)) ||
-    (token.kind === "warning" && token.raw === "int")
+    Boolean(token.isBareInt) ||
+    (Boolean(token.isReconcilePlaceholder) && token.placeholderKind === "end")
   );
 }
 
@@ -4521,6 +5868,10 @@ function keepsReferenceTargets(before, after) {
   return true;
 }
 
+function intHintMeaning(h) {
+  return [h.date, h.lineNumber, h.hour, h.raw, h.placeholderKind || "bare-int", h.startAbs ?? null, h.endAbs ?? null];
+}
+
 function timelineMeaning(parsed) {
   const { endAbs, mainEndAbs, open, companions } = parsed.carry;
   // Omit source positions and parser back-references on unfinished items.
@@ -4528,7 +5879,19 @@ function timelineMeaning(parsed) {
     item.title, item.startAbs, item.linkMarker, item.inlineCategory, item.planStartMin,
     item.planEndMin, item.linkedPlanStartAbs, item.linkedPlanEndAbs, item.raw,
   ];
-  return JSON.stringify([parsed.events, endAbs, mainEndAbs, pending(open), companions.map(pending)]);
+  // Include writeSeq-ordered companion stack so auto-sort never flips overlapping companion layers.
+  const companionStack = [...parsed.sourceEvents]
+    .filter((ev) => ev.isCompanion)
+    .sort((a, b) => (a.writeSeq ?? 0) - (b.writeSeq ?? 0))
+    .map((ev) => [ev.originDate, ev.lineNumber, ev.title, ev.startAbs, ev.endAbs, ev.linkMarker, ev.raw]);
+  const pendingCompanionStack = [...companions]
+    .sort((a, b) => (a.writeSeq ?? 0) - (b.writeSeq ?? 0))
+    .map(pending);
+  // The last minute item may end before its enclosing interval. Preserve
+  // that original boundary even when every visible item is unchanged.
+  const groups = parsed.sourceEvents.filter((ev) => ev.title.startsWith("{"));
+  const hints = (parsed.intHints || []).map(intHintMeaning);
+  return JSON.stringify([parsed.events, groups, companionStack, endAbs, mainEndAbs, pending(open), pendingCompanionStack, hints]);
 }
 
 function containsAll(items, subset, key) {
@@ -4559,6 +5922,9 @@ function keepsHourMeaning(before, after, original, row) {
   const recovered = before.sourceEvents.filter((ev) => before.closedByNextStart.has(ev) &&
     ev.closeLineNumber === row.lineNumber && fixedStart(ev));
   if (after.warnings.length === before.warnings.length && !recovered.length) return false;
+
+  // Repairs can recover a rejected hint, but must preserve every existing window.
+  if (!containsAll(after.intHints || [], before.intHints || [], (h) => JSON.stringify(intHintMeaning(h)))) return false;
 
   const required = before.sourceEvents.filter((ev) => {
     // Inserting a previously rejected start can move a provisional end.
@@ -4591,6 +5957,14 @@ function keepsHourMeaning(before, after, original, row) {
 function planHourLayout(rows, options, busy = new Set()) {
   const { date, dayIndex, prior } = resolvePriorContext(options);
   const draft = rows.slice();
+  if (rows?.taskVarDefs) {
+    Object.defineProperty(draft, "taskVarDefs", {
+      value: rows.taskVarDefs,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+  }
   const parse = () => parseTimelineRows({ date, dayIndex }, draft, null, prior);
   const counts = new Map();
   for (const row of rows) counts.set(row.hour, (counts.get(row.hour) || 0) + 1);
@@ -4605,9 +5979,11 @@ function planHourLayout(rows, options, busy = new Set()) {
       if (row.tokens.length < 2 || counts.get(row.hour) > 1) continue;
       let tokens, next;
       const hasCompanion = row.tokens.some((token) => token.kind.startsWith("companion-"));
-      for (const keepCompanions of hasCompanion ? [false, true] : [false]) {
+      const preferLocal = hasCompanion && parsed.intHints.some((h) => h.lineNumber === row.lineNumber) &&
+        parsed.warnings.some((w) => w.lineNumber === row.lineNumber);
+      for (const keepCompanions of preferLocal ? [true, false] : hasCompanion ? [false, true] : [false]) {
         const candidate = orderHourTokens(row, parsed, keepCompanions);
-        if (candidate.every((t, idx) => t === row.tokens[idx])) break;
+        if (candidate.every((t, idx) => t === row.tokens[idx])) continue;
         draft[i] = { ...row, tokens: candidate };
         next = parse();
         if (keepsHourMeaning(parsed, next, original, row)) {
@@ -4656,7 +6032,17 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     const { original, sorted } = cleanupOnly
       ? { original: resolveTimelinePairs(rows, pairOptions), sorted: new Map() }
       : planHourLayout(rows, pairOptions, busyLines);
-    const { downPairs, upPairs, claimedMarkedKeys } = original;
+    const { downPairs, upPairs, claimedMarkedKeys, resolvedTitles } = original;
+    // Reuse one-to-one completion matching. A checked occurrence cannot
+    // also absorb a later same-name plan, nor can a clipped-away tail.
+    let minuteSlots;
+    if (original.events?.some((ev) => ev.isMinutePart)) {
+      const { records } = buildActiveTaskCompletionRecords(content, date, options, original.events);
+      const matchedTasks = records.filter((rec) => rec.task.status === " ").map(({ task, segments }) => ({
+        ...task, plan: null, plans: segments.filter((seg) => seg.hasPlan && seg.matchedMinutePart),
+      }));
+      minuteSlots = plannedTokens(matchedTasks, date).hours;
+    }
     const pairedPlanTokens = downPairs.byPlanToken;
     const upPlans = upPairs.byPlanToken;
     const pairedHours = [
@@ -4669,15 +6055,16 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     const isLinkedMarkerPlan = (token) =>
       token.kind === "plan-only" &&
       Boolean(token.linkMarker) &&
-      claimedMarkedKeys.has(token.title + "\0" + token.linkMarker);
+      claimedMarkedKeys.has((resolvedTitles?.get(token) || token.title) + "\0" + token.linkMarker);
     const isUnexecutedPlan = (token) => token.kind === "plan-only" && !pairedPlanTokens.has(token);
     const matchesPlanSlot = (token, raw, rawMeta) => {
       if (!isUnexecutedPlan(token) || upPlans.has(token)) return false;
       const meta = normalizeSlotMeta(rawMeta);
       const slot = planSlotSuffix(raw, meta);
+      const tokTitle = normalizePlanTitle(resolvedTitles?.get(token) || token.title);
       return (
         token.raw === raw ||
-        (token.title === meta.title &&
+        (tokTitle === normalizePlanTitle(meta.title) &&
           (token.linkMarker || "") === (meta.linkMarker || "") &&
           token.planRaw === slot)
       );
@@ -4685,9 +6072,11 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     return {
       downPairs,
       upPairs,
+      resolvedTitles,
       pairedPlanTokens,
       upPlans,
       pairedHours,
+      minuteSlots,
       sorted,
       isLinkedMarkerPlan,
       matchesPlanSlot,
@@ -4701,6 +6090,7 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     const {
       downPairs,
       upPairs,
+      resolvedTitles,
       pairedPlanTokens,
       upPlans,
       isLinkedMarkerPlan,
@@ -4716,9 +6106,10 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
         const compTitle =
           upPairs.byRefToken.get(comp)?.title ||
           downPairs.byRefToken?.get(comp)?.title ||
+          resolvedTitles?.get(comp) ||
           comp.title;
         if ((comp.upRef || comp.downRef) && !compTitle) continue;
-        actualEvents.push(compTitle === comp.title ? comp : { ...comp, title: compTitle });
+        if (!comp.minuteParts) actualEvents.push(compTitle === comp.title ? comp : { ...comp, title: compTitle });
       }
     };
     for (const token of row?.tokens ?? []) {
@@ -4727,15 +6118,17 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
         const title =
           upPairs.byRefToken.get(token)?.title ||
           downPairs.byRefToken?.get(token)?.title ||
+          resolvedTitles?.get(token) ||
           token.title;
         if ((token.upRef || token.downRef) && !title) continue;
-        actualEvents.push(title === token.title ? token : { ...token, title });
+        if (!token.minuteParts) actualEvents.push(title === token.title ? token : { ...token, title });
         if (token.companions?.length) pushCompanionActuals(token.companions);
       } else if (token.kind === "companion-event") {
         if (isReversed(token)) continue;
         pushCompanionActuals(token.companions);
       } else if (pairedPlanTokens.has(token) || upPlans.has(token) || isLinkedMarkerPlan(token)) {
-        actualEvents.push(token);
+        const tokTitle = resolvedTitles?.get(token) || token.title;
+        actualEvents.push(tokTitle === token.title ? token : { ...token, title: tokTitle });
       }
     }
     const desiredMarkerKeys = new Set(
@@ -4754,15 +6147,17 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
       );
     };
     const consumedActuals = new Set();
-    const matchedDesired = new Set();
+    const matchedDesired = new Set(ctx.minuteSlots?.get(hour)?.keys());
 
     // Pass 1: exact (title + linkMarker + planRaw) match against actual events on this hour row
     for (const [raw, rawMeta] of desired) {
+      if (matchedDesired.has(raw)) continue;
       const meta = normalizeSlotMeta(rawMeta);
+      const metaNormTitle = normalizePlanTitle(meta.title);
       const slot = planSlotSuffix(raw, meta);
       const idx = actualEvents.findIndex((token, i) =>
         !consumedActuals.has(i) &&
-        token.title === meta.title &&
+        normalizePlanTitle(token.title) === metaNormTitle &&
         matchesActualMarker(token, meta, true) &&
         token.planRaw === slot
       );
@@ -4776,10 +6171,11 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     // never steals a completed task's actual record for another edited open task (A5)
     for (const [raw, rawMeta] of completedSlots) {
       const meta = normalizeSlotMeta(rawMeta);
+      const metaNormTitle = normalizePlanTitle(meta.title);
       const slot = planSlotSuffix(raw, meta);
       const idx = actualEvents.findIndex((token, i) =>
         !consumedActuals.has(i) &&
-        token.title === meta.title &&
+        normalizePlanTitle(token.title) === metaNormTitle &&
         matchesActualMarker(token, meta, true) &&
         token.planRaw === slot
       );
@@ -4791,10 +6187,11 @@ function reconcilePlans(content, date, previous = new Map(), busy = new Set(), o
     for (const [raw, rawMeta] of desired) {
       if (matchedDesired.has(raw)) continue;
       const meta = normalizeSlotMeta(rawMeta);
+      const metaNormTitle = normalizePlanTitle(meta.title);
       if (row?.tokens.some((token) => matchesPlanSlot(token, raw, meta))) continue;
       const idx = actualEvents.findIndex((token, i) =>
         !consumedActuals.has(i) &&
-        token.title === meta.title &&
+        normalizePlanTitle(token.title) === metaNormTitle &&
         (!(token.upRef || token.downRef) || token.planRaw) &&
         matchesActualMarker(token, meta, false) &&
         (!token.planRaw || !desired.has(token.title + (token.linkMarker || "") + token.planRaw))
@@ -5026,7 +6423,7 @@ function eventBelongsToPrevDayPlan(ev, date, todayBaseAbs) {
     // Closing an open event carried over from yesterday belongs to the previous day.
     // Single-point or interpolated events that only inherited yesterday's closed end
     // (and claimed no prev-day plan above) belong to today.
-    return ev.closeLineNumber != null;
+    return ev.closeLineNumber != null && !ev.isInterpolated;
   }
   return false;
 }
@@ -5075,6 +6472,12 @@ function taskCompletionBaseKey(task) {
 function taskEventPool(events, date, todayBaseAbs) {
   return logicalEvents(events)
     .filter((ev) => !eventBelongsToPrevDayPlan(ev, date, todayBaseAbs))
+    .sort(
+      (a, b) =>
+        a.startAbs - b.startAbs ||
+        Number(Boolean(a.isCompanion)) - Number(Boolean(b.isCompanion)) ||
+        a.endAbs - b.endAbs
+    )
     .map((ev) => ({ ev, ...eventClaimedPlanAbs(ev), consumed: false }));
 }
 
@@ -5085,7 +6488,7 @@ function consumeUnplannedEvent(usableEvents, title, linkMarker) {
   return hit;
 }
 
-function buildActiveTaskCompletionRecords(content, date, options = {}) {
+function buildActiveTaskCompletionRecords(content, date, options = {}, resolvedEvents) {
   const todayIndex = dateKeyToDayIndex(date);
   const { fm, section, tasks } = readDiaryTodos(content, date);
   if (todayIndex == null || !section.found) {
@@ -5093,7 +6496,7 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
   }
 
   const todayBaseAbs = todayIndex * 1440;
-  const events = resolveDayClosedEvents(content, date, fm, section, options);
+  const events = resolvedEvents ?? resolveDayClosedEvents(content, date, fm, section, options);
   const usableEvents = taskEventPool(events, date, todayBaseAbs);
 
   const records = [];
@@ -5177,6 +6580,7 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     if (hit) {
       hit.consumed = true;
       seg.matched = true;
+      seg.matchedMinutePart = Boolean(hit.ev.isMinutePart);
       seg.matchedSig = eventSignature(hit.ev);
       return true;
     }
@@ -5192,6 +6596,9 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     const hasConflictingExplicitPlan = (entry) => {
       if (startTarget != null && entry.startPlanAbs != null && entry.startPlanAbs !== startTarget) return true;
       if (endTarget != null && entry.endPlanAbs != null && entry.endPlanAbs !== endTarget) return true;
+      // A plan edge on a minute group describes only that edge. It
+      // cannot conflict with a task that specifies just the opposite edge.
+      if (entry.ev.isMinutePart) return false;
       if (startTarget == null && entry.startPlanAbs != null && entry.endPlanAbs == null) return true;
       if (endTarget == null && entry.endPlanAbs != null && entry.startPlanAbs == null) return true;
       return false;
@@ -5228,6 +6635,7 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     if (hit) {
       hit.consumed = true;
       seg.matched = true;
+      seg.matchedMinutePart = Boolean(hit.ev.isMinutePart);
       seg.matchedSig = eventSignature(hit.ev);
       return true;
     }
@@ -5238,6 +6646,7 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     const hit = consumeUnplannedEvent(usableEvents, seg.title, seg.linkMarker);
     if (hit) {
       seg.matched = true;
+      seg.matchedMinutePart = Boolean(hit.ev.isMinutePart);
       seg.matchedSig = eventSignature(hit.ev);
       return true;
     }
@@ -5255,6 +6664,14 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     }
   }
 
+  // Explicit plans win. Reserve checked, unplanned occurrences before
+  // letting any same-hour or cross-hour fallback use the remaining pool.
+  for (const rec of checkedRecords) {
+    for (const seg of rec.segments) {
+      if (!seg.hasPlan) matchUnplannedSegment(seg);
+    }
+  }
+
   // Pass 2: Same-hour or marker-linked fallback for planned segments
   for (const rec of orderedRecords) {
     for (const seg of rec.segments) {
@@ -5262,13 +6679,12 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     }
   }
 
-  // Pass 3: Cross-hour fallback symmetrically for checked & open tasks,
-  // only when the remaining unmatched unmarked candidates (planned + unplanned,
-  // checked + open) for this title total exactly 1.
+  // Pass 3: An unmarked, unplanned task still makes a cross-hour
+  // guess ambiguous after reservation, just as it does for reminders.
   const unmatchedUnmarkedCounts = new Map();
   for (const rec of orderedRecords) {
     for (const seg of rec.segments) {
-      if (seg.matched || seg.linkMarker) continue;
+      if ((seg.hasPlan && seg.matched) || seg.linkMarker) continue;
       unmatchedUnmarkedCounts.set(seg.title, (unmatchedUnmarkedCounts.get(seg.title) || 0) + 1);
     }
   }
@@ -5281,8 +6697,8 @@ function buildActiveTaskCompletionRecords(content, date, options = {}) {
     }
   }
 
-  // Pass 4: Unplanned active tasks (exact title + optional bare marker, 1-to-1)
-  for (const rec of orderedRecords) {
+  // Pass 4: Remaining unplanned open tasks (title + optional bare marker, 1-to-1)
+  for (const rec of openRecords) {
     for (const seg of rec.segments) {
       if (!seg.hasPlan && !seg.matched) matchUnplannedSegment(seg);
     }
@@ -5571,6 +6987,8 @@ function reconcilePendingWithDocument(content, date, pendingMap = null, options 
   const completion = new Map();
   const nextPending = new Map();
   const prevPending = pendingMap instanceof Map ? pendingMap : new Map();
+  const delayMs = Number(options.delayMs) > 0 ? Number(options.delayMs) : 0;
+  const nowMs = Number.isFinite(options.nowMs) ? Number(options.nowMs) : Date.now();
 
   for (const rec of records) {
     const entry = prevPending.get(rec.key);
@@ -5578,11 +6996,17 @@ function reconcilePendingWithDocument(content, date, pendingMap = null, options 
       entry &&
       Number.isFinite(entry.dueAt) &&
       rec.task.status === " " &&
-      rec.completed &&
-      entry.signature === rec.signature
+      rec.completed
     ) {
-      nextPending.set(rec.key, { dueAt: entry.dueAt, signature: entry.signature });
-      completion.set(rec.key, false);
+      if (entry.signature === rec.signature) {
+        nextPending.set(rec.key, { dueAt: entry.dueAt, signature: entry.signature });
+        completion.set(rec.key, false);
+      } else if (delayMs > 0) {
+        nextPending.set(rec.key, { dueAt: nowMs + delayMs, signature: rec.signature });
+        completion.set(rec.key, false);
+      } else {
+        completion.set(rec.key, rec.completed);
+      }
     } else {
       completion.set(rec.key, rec.completed);
     }
@@ -5850,6 +7274,8 @@ function collectTodayTodoReminders(content, date, options = {}) {
           linkMarker: seg.linkMarker || null,
           mode: hasStart ? "start" : "end",
           targetMin: hasStart ? seg.start : seg.end,
+          startMin: seg.start,
+          endMin: seg.end,
         });
       }
       continue;
@@ -5861,14 +7287,8 @@ function collectTodayTodoReminders(content, date, options = {}) {
       const hasStart = seg.start != null;
       const hasEnd = seg.end != null;
       if (!hasStart && !hasEnd) continue;
-      if (!seg.linkMarker) {
-        unmarkedTitleCounts.set(task.title, (unmarkedTitleCounts.get(task.title) || 0) + 1);
-      }
-      if (!task.reminder) continue;
       const mode = hasStart ? "start" : "end";
       const targetMin = hasStart ? seg.start : seg.end;
-      const leadMinutes = task.reminder.leadMinutes;
-      const triggerMin = Math.max(0, targetMin - leadMinutes);
       candidates.push({
         taskLineNumber: task.lineNumber,
         segIndex,
@@ -5877,15 +7297,14 @@ function collectTodayTodoReminders(content, date, options = {}) {
         displayTitle: seg.linkMarker ? task.title + seg.linkMarker : task.title,
         mode,
         targetMin,
-        targetTime: formatHHmm(targetMin),
-        leadMinutes,
-        triggerMin,
-        triggerTime: formatHHmm(triggerMin),
+        startMin: seg.start,
+        endMin: seg.end,
+        leadMinutes: task.reminder?.leadMinutes ?? null,
         completed: false,
       });
     }
   }
-  if (!candidates.length) return { date, items: [] };
+  if (!candidates.some((c) => c.leadMinutes != null)) return { date, items: [] };
 
   const dayFiles = [];
   if (
@@ -5915,21 +7334,52 @@ function collectTodayTodoReminders(content, date, options = {}) {
           ? todayBaseAbs + openAtDayEnd.hour * 60 + openAtDayEnd.planStartMin
           : null)
       : null;
+  const openPlanEndAbs =
+    openAtDayEnd && openAtDayEnd.date === date
+      ? (openAtDayEnd.linkedPlanEndAbs != null
+          ? openAtDayEnd.linkedPlanEndAbs
+          : openAtDayEnd.planStartMin != null && openAtDayEnd.planEndMin != null
+          ? todayBaseAbs + openAtDayEnd.hour * 60 + openAtDayEnd.planEndMin
+          : null)
+      : null;
   const openIsUsableToday = Boolean(
     openAtDayEnd &&
     openAtDayEnd.date === date &&
-    (openPlanStartAbs == null || openPlanStartAbs >= todayBaseAbs)
+    (openPlanStartAbs == null || openPlanStartAbs >= todayBaseAbs) &&
+    (openPlanEndAbs == null || openPlanEndAbs >= todayBaseAbs)
   );
 
   const matchExactPlanSlot = (slot) => {
     const targetAbs = todayBaseAbs + slot.targetMin;
-    const exactEv = usableEvents.find((entry) => {
+    const startTarget = slot.startMin != null ? todayBaseAbs + slot.startMin : null;
+    const endTarget = slot.endMin != null ? todayBaseAbs + slot.endMin : null;
+    const isExactMatch = (entry, requireBoth) => {
       if (entry.consumed) return false;
       const ev = entry.ev;
       if (ev.title !== slot.title) return false;
       if (slot.linkMarker ? ev.linkMarker !== slot.linkMarker : Boolean(ev.linkMarker)) return false;
-      return slot.mode === "start" ? entry.startPlanAbs === targetAbs : entry.endPlanAbs === targetAbs;
-    });
+      if (startTarget != null && endTarget != null) {
+        if (requireBoth) {
+          return entry.startPlanAbs === startTarget && entry.endPlanAbs === endTarget;
+        }
+        const startHit =
+          entry.startPlanAbs === startTarget &&
+          (entry.endPlanAbs == null || entry.endPlanAbs === endTarget);
+        const endHit =
+          entry.endPlanAbs === endTarget &&
+          (entry.startPlanAbs == null || entry.startPlanAbs === startTarget);
+        return startHit || endHit;
+      }
+      if (startTarget != null) return entry.startPlanAbs === startTarget;
+      if (endTarget != null) return entry.endPlanAbs === endTarget;
+      return false;
+    };
+
+    const exactEv =
+      (startTarget != null && endTarget != null
+        ? usableEvents.find((entry) => isExactMatch(entry, true))
+        : null) ||
+      usableEvents.find((entry) => isExactMatch(entry, false));
     if (exactEv) {
       exactEv.consumed = true;
       return true;
@@ -5938,7 +7388,11 @@ function collectTodayTodoReminders(content, date, options = {}) {
       const markerMatch = slot.linkMarker
         ? openAtDayEnd.linkMarker === slot.linkMarker
         : !openAtDayEnd.linkMarker;
-      if (markerMatch && openPlanStartAbs === targetAbs) {
+      if (
+        markerMatch &&
+        openPlanStartAbs === targetAbs &&
+        (endTarget == null || openPlanEndAbs == null || openPlanEndAbs === endTarget)
+      ) {
         openConsumed = true;
         return true;
       }
@@ -5949,12 +7403,30 @@ function collectTodayTodoReminders(content, date, options = {}) {
   const matchFallbackSlot = (slot, allowCrossHour) => {
     const targetAbs = todayBaseAbs + slot.targetMin;
     const targetHour = Math.floor(slot.targetMin / 60);
+    const startTarget = slot.startMin != null ? todayBaseAbs + slot.startMin : null;
+    const endTarget = slot.endMin != null ? todayBaseAbs + slot.endMin : null;
+    const startHour = slot.startMin != null ? Math.floor(slot.startMin / 60) : null;
+    const endHour = slot.endMin != null ? Math.floor(slot.endMin / 60) : null;
 
     const hasConflictingExplicitPlan = (entry) => {
-      if (slot.mode === "start") {
-        return entry.startPlanAbs != null && entry.startPlanAbs !== targetAbs;
-      }
-      return entry.endPlanAbs != null && entry.endPlanAbs !== targetAbs;
+      if (startTarget != null && entry.startPlanAbs != null && entry.startPlanAbs !== startTarget) return true;
+      if (endTarget != null && entry.endPlanAbs != null && entry.endPlanAbs !== endTarget) return true;
+      // A plan edge on a minute group describes only that edge. It
+      // cannot conflict with a task that specifies just the opposite edge.
+      if (entry.ev.isMinutePart) return false;
+      if (startTarget == null && entry.startPlanAbs != null && entry.endPlanAbs == null) return true;
+      if (endTarget == null && entry.endPlanAbs != null && entry.startPlanAbs == null) return true;
+      return false;
+    };
+
+    const matchesSameHour = (ev, entry) => {
+      const startOk =
+        startHour != null &&
+        (ev.hasReliableStart || entry.startPlanAbs != null
+          ? Math.floor(ev.startMinOfDay / 60) === startHour
+          : Math.floor(ev.endMinOfDay / 60) === startHour);
+      const endOk = endHour != null && Math.floor(ev.endMinOfDay / 60) === endHour;
+      return startOk || endOk;
     };
 
     const pickEvent = (requireSameHour) =>
@@ -5964,14 +7436,12 @@ function collectTodayTodoReminders(content, date, options = {}) {
         if (ev.title !== slot.title) return false;
         if (hasConflictingExplicitPlan(entry)) return false;
         if (!ev.hasReliableStart && entry.startPlanAbs == null && entry.endPlanAbs == null) {
-          if (Math.floor(ev.endMinOfDay / 60) !== targetHour) return false;
+          if (!matchesSameHour(ev, entry)) return false;
         }
         if (slot.linkMarker) return ev.linkMarker === slot.linkMarker;
         if (ev.linkMarker) return false;
         if (!requireSameHour) return true;
-        return slot.mode === "start"
-          ? Math.floor(ev.startMinOfDay / 60) === targetHour
-          : Math.floor(ev.endMinOfDay / 60) === targetHour;
+        return matchesSameHour(ev, entry);
       });
 
     const matchedEv = slot.linkMarker
@@ -5984,6 +7454,8 @@ function collectTodayTodoReminders(content, date, options = {}) {
 
     if (slot.mode === "start" && openIsUsableToday && !openConsumed && openAtDayEnd.title === slot.title) {
       if (openPlanStartAbs != null && openPlanStartAbs !== targetAbs) return false;
+      if (endTarget != null && openPlanEndAbs != null && openPlanEndAbs !== endTarget) return false;
+      if (endTarget == null && openPlanEndAbs != null && openPlanStartAbs == null) return false;
       const markerMatch = slot.linkMarker
         ? openAtDayEnd.linkMarker === slot.linkMarker
         : !openAtDayEnd.linkMarker;
@@ -6006,29 +7478,41 @@ function collectTodayTodoReminders(content, date, options = {}) {
     if (matchExactPlanSlot(cand)) cand.completed = true;
   }
 
-  // Pass 2: Reserve fallback records belonging to checked [x] tasks so they never cancel later open reminders
-  for (const slot of remainingChecked) {
-    matchFallbackSlot(slot, false);
-  }
-
   // A checked task without a plan still owns one closed occurrence.
   // Pending unplanned tasks also make a cross-hour guess ambiguous.
   for (const slot of checkedUnplanned) {
     consumeUnplannedEvent(usableEvents, slot.title, slot.linkMarker);
   }
 
-  // Pass 3: Fallback match remaining open reminder candidates (cross-hour allowed only for unique unmarked title)
+  // Pass 2: Only unmatched plans add ambiguity, even when manually checked.
+  const countUnmatched = (slot) => {
+    if (!slot.linkMarker) {
+      unmarkedTitleCounts.set(slot.title, (unmarkedTitleCounts.get(slot.title) || 0) + 1);
+    }
+  };
+  for (const slot of remainingChecked) {
+    if (!matchFallbackSlot(slot, false)) countUnmatched(slot);
+  }
   for (const cand of candidates) {
     if (cand.completed) continue;
-    const isUniqueUnmarked = !cand.linkMarker && (unmarkedTitleCounts.get(cand.title) || 0) === 1;
-    if (matchFallbackSlot(cand, isUniqueUnmarked)) cand.completed = true;
+    cand.completed = matchFallbackSlot(cand, false);
+    if (!cand.completed) countUnmatched(cand);
+  }
+
+  // Pass 3: Cross hours only for the sole remaining unmarked task.
+  for (const cand of candidates) {
+    if (cand.completed || cand.linkMarker || unmarkedTitleCounts.get(cand.title) !== 1) continue;
+    cand.completed = matchFallbackSlot(cand, true);
   }
 
   const active = [];
   const dupCounts = new Map();
   for (const cand of candidates) {
-    if (cand.completed) continue;
-    const baseKey = `${date}|${cand.mode}|${cand.targetTime}|${cand.triggerTime}|${cand.displayTitle}`;
+    if (cand.completed || cand.leadMinutes == null) continue;
+    const triggerMin = Math.max(0, cand.targetMin - cand.leadMinutes);
+    const targetTime = formatHHmm(cand.targetMin);
+    const triggerTime = formatHHmm(triggerMin);
+    const baseKey = `${date}|${cand.mode}|${targetTime}|${triggerTime}|${cand.displayTitle}`;
     const seq = (dupCounts.get(baseKey) || 0) + 1;
     dupCounts.set(baseKey, seq);
     active.push({
@@ -6039,10 +7523,10 @@ function collectTodayTodoReminders(content, date, options = {}) {
       linkMarker: cand.linkMarker,
       mode: cand.mode,
       targetMin: cand.targetMin,
-      targetTime: cand.targetTime,
+      targetTime,
       leadMinutes: cand.leadMinutes,
-      triggerMin: cand.triggerMin,
-      triggerTime: cand.triggerTime,
+      triggerMin,
+      triggerTime,
     });
   }
 
@@ -6087,7 +7571,7 @@ function sortTimelineHourLines(content, date, options = {}) {
 
 module.exports = {
   stripTrailingReminder, splitTaskPlan, parseTaskLine, readDiaryTodos, targetCountdown, parseMonthIndex,
-  closePendingTasks, buildTodayTaskLines, addMonthTasks, planSnapshot, reconcilePlans,
+  closePendingTasks, buildTodayTaskLines, addMonthTasks, planSnapshot, mergePlanSnapshots, reconcilePlans,
   sortActualTokens, sortTimelineHourLines,
   todoCompletionSnapshot, reconcilePendingWithDocument, reconcileTodoAutoComplete, reconcileAutoCompleteAfterEdits,
   reconcilePlansWithAutoComplete,

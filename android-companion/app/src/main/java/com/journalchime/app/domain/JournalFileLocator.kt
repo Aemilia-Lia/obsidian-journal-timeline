@@ -7,7 +7,7 @@ import java.time.format.DateTimeFormatter
 
 object JournalFileLocator {
 
-    private val PROTECTED_SEGMENTS = setOf("自由笔记", "notes", "可能箱")
+    private val PROTECTED_SEGMENTS = setOf("自由笔记", "notes", "可能箱", "屏幕时间")
     private val DATE_FMT = DateTimeFormatter.ISO_LOCAL_DATE
 
     fun isProtectedRelativePath(relPath: String): Boolean {

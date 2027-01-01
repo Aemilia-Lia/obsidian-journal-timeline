@@ -6,7 +6,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
-import { assertSafeRealPath } from "../scripts/build.mjs";
+import { assertSafeRealPath, writeUtf8Atomic } from "../scripts/build.mjs";
 
 const require = createRequire(import.meta.url);
 const __filename = fileURLToPath(import.meta.url);
@@ -24,6 +24,9 @@ const {
   stripTrailingLinkMarker,
   formatEventDisplayTitle,
   validateProjectShortName,
+  formatTimelineShortName,
+  stripTrailingVarMarker,
+  parseVarRefPrefix,
   isProtectedFreeZonePath,
   tokenizeHourLineWithSpans,
   extractPrevDayCarry,
@@ -42,6 +45,10 @@ const {
 const {
   DEFAULT_CATEGORIES,
   migrateLegacyCategories,
+  CATEGORY_DICT_PATH,
+  planCategorySync,
+  CategoryDictionarySync,
+  normalizeHierarchyTitle,
   classifyEventTitle,
   findExactKeywordCategoryId,
   addKeywordPermanently,
@@ -59,19 +66,25 @@ const {
   daysInMonth,
   MOOD_COLORS,
 } = require("../src/core/stats.js");
-
-const TEST_CATEGORIES = [
-  { id: "core", name: "工作学习", color: "#3B82B8", keywords: ["编程", "科研", "待办整理", "写报告"] },
-  { id: "life", name: "生活起居", color: "#86BC60", keywords: ["起床", "洗漱", "洗澡", "喝药", "吃饭", "做饭"] },
-  { id: "sleep", name: "睡眠", color: "#5C6B9E", keywords: ["睡觉", "午睡", "小睡"] },
-  { id: "browse", name: "休闲娱乐", color: "#C4639A", keywords: ["看视频", "听歌", "发呆", "游戏"] },
-  { id: "chores", name: "日常杂务", color: "#786E65", keywords: ["打扫", "通勤", "拿快递"] },
-];
 const {
   MONTH_REPORT_FOLDER,
   buildMonthExportPayload,
   renderMonthReportHtml,
 } = require("../src/core/export.js");
+const {
+  isScreenTimeLedgerPath,
+  isKnownBrowserProcess,
+  resolveLedgerSegmentTitle,
+  parseScreenLedgerTimeline,
+  deduplicateDualDeviceTimeline,
+  createScreenLedgerTransformer,
+} = require("../src/core/screentime.js");
+const {
+  DEFAULT_REWRITABLE_ITEMS,
+  parseRewritableItems,
+  sanitizeTimelineName,
+  reconcileDiaryTimeline,
+} = require("../src/core/reconcile.js");
 const {
   stripTrailingReminder, splitTaskPlan, parseTaskLine, readDiaryTodos, closePendingTasks, buildTodayTaskLines,
   addMonthTasks, parseMonthIndex, planSnapshot, reconcilePlans, sortTimelineHourLines, targetCountdown,
@@ -401,7 +414,7 @@ test("A1-blank + A6-version + A8-bare + B2 + B5 + B6 core regressions remain gre
   assert.equal(parseEventToken("12.24编辑v20", 9).title, "编辑v20");
   assert.equal(parseEventToken("20.45", 9).kind, "warning");
   assert.equal(parseEventToken("40.到家", 17).title, "到家");
-  assert.equal(validateProjectShortName("知识库整理").valid, true);
+  assert.equal(validateProjectShortName("外置知识库").valid, true);
   assert.equal(validateProjectShortName("方案30").valid, false);
 
   const updated = addKeywordPermanently(DEFAULT_CATEGORIES, "chores", "修路由器");
@@ -429,13 +442,19 @@ test("A1-blank + A6-version + A8-bare + B2 + B5 + B6 core regressions remain gre
   const rectCount = (noonSpanSvg.match(/<g><rect /g) || []).length;
   assert.equal(rectCount, 2);
   assert.ok(noonSpanSvg.includes(">02<") && noonSpanSvg.includes(">14<") && noonSpanSvg.includes(">24<"));
-  assert.equal(classifyEventTitle("编程", null, DEFAULT_CATEGORIES, false).name, "待归类");
-  assert.equal(classifyEventTitle("编程", null, TEST_CATEGORIES, false).name, "工作学习");
-  assert.equal(classifyEventTitle("折腾编程", null, TEST_CATEGORIES, false).name, "待归类");
-  assert.equal(classifyEventTitle("做饭", null, TEST_CATEGORIES, false).name, "生活起居");
-  assert.equal(classifyEventTitle("洗澡", null, TEST_CATEGORIES, false).name, "生活起居");
-  assert.equal(classifyEventTitle("看视频", null, TEST_CATEGORIES, false).name, "休闲娱乐");
-  assert.equal(classifyEventTitle("打扫", null, TEST_CATEGORIES, false).name, "日常杂务");
+  assert.equal(classifyEventTitle("玩游戏机", null, DEFAULT_CATEGORIES, false).name, "专注娱乐");
+  assert.equal(classifyEventTitle("Agent", null, DEFAULT_CATEGORIES, false).name, "工作学习");
+  assert.equal(classifyEventTitle("折腾Agent", null, DEFAULT_CATEGORIES, false).name, "待归类");
+  assert.equal(classifyEventTitle("做饭", null, DEFAULT_CATEGORIES, false).name, "饮食吃喝");
+  assert.equal(classifyEventTitle("洗澡", null, DEFAULT_CATEGORIES, false).name, "生活起居");
+  assert.equal(classifyEventTitle("逛SNS", null, DEFAULT_CATEGORIES, false).name, "碎片消遣");
+  assert.equal(classifyEventTitle("散步", null, DEFAULT_CATEGORIES, false).name, "运动户外");
+  assert.equal(classifyEventTitle("拉伸", null, DEFAULT_CATEGORIES, false).name, "运动户外");
+  assert.equal(classifyEventTitle("约饭", null, DEFAULT_CATEGORIES, false).name, "社交互动");
+  assert.equal(classifyEventTitle("聊天", null, DEFAULT_CATEGORIES, false).name, "社交互动");
+  assert.equal(classifyEventTitle("某活动", "户外活动", DEFAULT_CATEGORIES, false).name, "待归类");
+  assert.equal(classifyEventTitle("某训练", "运动锻炼", DEFAULT_CATEGORIES, false).name, "待归类");
+  assert.equal(classifyEventTitle("祷告", null, DEFAULT_CATEGORIES, false).name, "宗教信仰");
   assert.equal(tokenizeHourLineWithSpans("08 29.50吃早餐30  .55修路由器").tokens.length, 2);
 
   const svgBars = renderStackedBarsSvg(
@@ -493,6 +512,15 @@ function mockPluginHost({ mobile = false, timers, editorInfoField } = {}) {
           async saveData(data) { this.savedData = structuredClone(data); }
         },
         ItemView: class ItemView {},
+        Modal: class Modal {
+          constructor(app) {
+            this.app = app;
+            this.contentEl = { empty() {}, addClass() {}, createEl: () => ({}), createDiv: () => ({}) };
+            this.modalEl = { addClass() {} };
+          }
+          open() { this.isOpen = true; }
+          close() { this.isOpen = false; }
+        },
         PluginSettingTab: class PluginSettingTab {},
         Setting: class Setting {},
         Notice: class Notice { constructor(message) { notices.push(message); } hide() {} },
@@ -551,7 +579,8 @@ test("V2 B7 desktop and mobile share all commands, timestamp hotkey and sandbox 
   t.after(() => plugin.onunload());
   assert.deepEqual([...registeredCommands.keys()].sort(), [
     "close-yesterday-todos", "insert-timestamp-line", "open-timeline-stats", "open-today-diary",
-    "quick-insert-end", "quick-insert-start", "refresh-today-todos", "sort-timeline-hours", "toggle-hourly-dnd",
+    "quick-insert-end", "quick-insert-start", "reconcile-diary-timeline", "refresh-today-todos",
+    "sort-timeline-hours", "toggle-hourly-dnd",
   ]);
   for (const cmd of registeredCommands.values()) {
     assert.equal(typeof cmd.icon, "string");
@@ -561,14 +590,20 @@ test("V2 B7 desktop and mobile share all commands, timestamp hotkey and sandbox 
   const stamp = registeredCommands.get("insert-timestamp-line");
   assert.equal(stamp.icon, "clock");
   assert.deepEqual(stamp.hotkeys, [{ modifiers: ["Shift"], key: "Enter" }]);
+  const config = path.join(ROOT, "demo-vault", ".obsidian");
+  const enabledPlugins = JSON.parse(fs.readFileSync(path.join(config, "community-plugins.json"), "utf8"));
+  assert.ok(enabledPlugins.includes("obsidian-journal-timeline"));
+  assert.ok(!enabledPlugins.includes("journal-timestamp"));
+  assert.equal(fs.existsSync(path.join(config, "plugins", "journal-timestamp")), false);
 
-  const rootManifest = JSON.parse(fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8"));
-  assert.equal(rootManifest.id, "obsidian-journal-timeline");
-  assert.equal(rootManifest.isDesktopOnly, false);
-  const distDir = path.join(ROOT, "dist");
-  assert.equal(fs.existsSync(path.join(distDir, "main.js")), true);
-  assert.equal(fs.existsSync(path.join(distDir, "manifest.json")), true);
-  assert.equal(fs.existsSync(path.join(distDir, "styles.css")), true);
+  const appJsonPath = path.join(ROOT, "demo-vault", ".obsidian", "app.json");
+  const appJson = JSON.parse(fs.readFileSync(appJsonPath, "utf8"));
+  assert.ok(Array.isArray(appJson.mobileToolbarCommands));
+  assert.ok(appJson.mobileToolbarCommands.includes("obsidian-journal-timeline:quick-insert-start"));
+  assert.ok(appJson.mobileToolbarCommands.includes("obsidian-journal-timeline:quick-insert-end"));
+  assert.ok(appJson.mobileToolbarCommands.includes("obsidian-journal-timeline:open-today-diary"));
+  assert.ok(appJson.mobileToolbarCommands.includes("obsidian-journal-timeline:insert-timestamp-line"));
+  assert.ok(appJson.mobileToolbarCommands.every((id) => !id.startsWith("journal-timestamp:")));
 });
 
 const TODAY = "2026-12-13";
@@ -714,15 +749,13 @@ test("V2 A8/B2/B6 closing only edits historic top checkboxes and month pull is i
 test("V2 B7 timestamp insertion redirects from protected header/timeline regions directly into body", () => {
   for (const heading of ["## 0830 A 今日待办", "## 0830 A 时间轴", "## B 时间轴", "## 时间轴"]) {
     const text = ["---", "状态: 困倦", "---", heading, "- [ ] 事项", "13", "", "---", "一句话", ""].join("\n");
-    for (const line of [0, 1, 2, 3, 4, 5, 6, 7]) {
-      const redirected = applyBodyTimestamp(text, { line, ch: 0 }, at(12, 37));
+    for (const line of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+      const redirected = applyBodyTimestamp(text, { line, ch: 1 }, at(12, 37));
       assert.equal(redirected.blocked, false);
       assert.equal(applyTextEdits(text, redirected.edits), text.replace("一句话\n", "一句话\n1237"));
       assert.equal(redirected.cursorLine, 9);
       assert.equal(redirected.cursorCh, 4);
     }
-    const result = applyBodyTimestamp(text, { line: 8, ch: 1 }, at(12, 37));
-    assert.equal(applyTextEdits(text, result.edits), text.replace("一句话", "一句话\n1237"));
   }
   // Empty body after separator fills first body line cleanly
   const emptyBody = ["---", "状态: 困倦", "---", "## 0830 A 今日待办", "13 ", "", "---", ""].join("\n");
@@ -742,23 +775,35 @@ test("V2 B7 timestamp insertion redirects from protected header/timeline regions
   assert.equal(applyTextEdits(noHr, noHrRes.edits), "## 0830 A 时间轴\n13 \n\n---\n1237");
   assert.equal(noHrRes.cursorLine, 4);
 
-  // Cursor on a body subheading inserts directly below that heading
-  const withSubheading = ["## 时间轴", "13 ", "", "---", "### 下午小结", "其他内容"].join("\n");
-  const subRes = applyBodyTimestamp(withSubheading, { line: 4, ch: 2 }, at(12, 37));
-  assert.equal(
-    applyTextEdits(withSubheading, subRes.edits),
-    ["## 时间轴", "13 ", "", "---", "### 下午小结", "1237", "其他内容"].join("\n")
-  );
-  assert.equal(subRes.cursorLine, 5);
+  // Cursor anywhere in body (earlier line, blank middle line, or body subheading) still appends to the latest line
+  const withSubheading = ["## 时间轴", "13 ", "", "---", "### 下午小结", "第一段", "", "第二段"].join("\n");
+  for (const cursor of [
+    { line: 4, ch: 2 },
+    { line: 5, ch: 1 },
+    { line: 6, ch: 0 },
+    { line: 7, ch: 0 },
+  ]) {
+    const subRes = applyBodyTimestamp(withSubheading, cursor, at(12, 37));
+    assert.equal(
+      applyTextEdits(withSubheading, subRes.edits),
+      withSubheading + "\n1237"
+    );
+    assert.equal(subRes.cursorLine, 8);
+    assert.equal(subRes.cursorCh, 4);
+  }
 
-  // Ordinary note with frontmatter redirects from frontmatter into body
-  const ordinaryFm = ["---", "tags: note", "---", "普通笔记"].join("\n");
-  const ordRes = applyBodyTimestamp(ordinaryFm, { line: 1, ch: 0 }, at(12, 37));
-  assert.equal(applyTextEdits(ordinaryFm, ordRes.edits), ordinaryFm + "\n1237");
-  assert.equal(ordRes.cursorLine, 4);
+  // Ordinary note with frontmatter or multiple lines always appends to the latest line regardless of cursor
+  const ordinaryFm = ["---", "tags: note", "---", "普通笔记第一行", "普通笔记第二行"].join("\n");
+  for (const line of [1, 3, 4]) {
+    const ordRes = applyBodyTimestamp(ordinaryFm, { line, ch: 0 }, at(12, 37));
+    assert.equal(applyTextEdits(ordinaryFm, ordRes.edits), ordinaryFm + "\n1237");
+    assert.equal(ordRes.cursorLine, 5);
+  }
 
-  assert.equal(applyTextEdits("普通笔记\n", applyBodyTimestamp("普通笔记\n", { line: 1, ch: 0 }, at(12, 37)).edits),
+  assert.equal(applyTextEdits("普通笔记\n", applyBodyTimestamp("普通笔记\n", { line: 0, ch: 1 }, at(12, 37)).edits),
     "普通笔记\n1237");
+  assert.equal(applyTextEdits("第一行\n第二行", applyBodyTimestamp("第一行\n第二行", { line: 0, ch: 1 }, at(12, 37)).edits),
+    "第一行\n第二行\n1237");
 });
 
 test("V2 B7 editor colors top tasks and highlights stamps in ordinary notes", async (t) => {
@@ -938,7 +983,9 @@ function editorBuffer(initial) {
 }
 
 async function mockJournal(t, mobile = false, timers, options = {}) {
-  const runtime = loadPluginRuntime({ mobile, timers, editorInfoField: options.editorInfoField });
+  const host = { mobile, timers, editorInfoField: options.editorInfoField };
+  const runtime = options.source ? mockPluginHost(host) : loadPluginRuntime(host);
+  if (options.source) runtime.Plugin = loadTimelineSource("main.js", runtime);
   const records = new Map();
   const leafs = [];
   const creates = [];
@@ -1575,7 +1622,7 @@ test("V2.1 B2/B3/B4: 可能箱/ is excluded from diary discovery, stats, carryov
   assert.equal(env4.plugin.settings.hourlyReminder, false);
   assert.ok(env4.registeredCommands.has("open-today-diary"));
   assert.ok(env4.registeredCommands.has("insert-timestamp-line"));
-  assert.equal(classifyEventTitle("待办整理", null, TEST_CATEGORIES).id, "core");
+  assert.equal(classifyEventTitle("待办整理", DEFAULT_CATEGORIES).id, "core");
 
   // Case 7 (Final Review A2): cross-midnight sleep natural-day recordedMinutes aligns timeline title & donut (30m + 450m)
   const crossSleep = enrichDaysWithCategories(
@@ -1845,7 +1892,9 @@ test("38. Sleep uses 睡觉~睡觉 (same-day + cross-day + nap separation), 起�
       ].join("\n"),
     },
   ];
-  const parsed = enrichDaysWithCategories(parseMultiDayLogs(docs), TEST_CATEGORIES);
+  const parsed = enrichDaysWithCategories(parseMultiDayLogs(docs), DEFAULT_CATEGORIES);
+
+  // Day 1 (same-day 00:30-07:30 main sleep + 13:30-14:15 nap + 07:30-07:45 independent 起床"
   assert.equal(parsed[0].inBedSleepMin, 420);
   assert.equal(parsed[0].bedTimeMin, 30);
   assert.equal(parsed[0].wakeTimeMin, 450);
@@ -2020,12 +2069,12 @@ function timelineDecorations(plugin, content) {
 }
 
 test("41. Dictionary classification uses exact match only so `起床喝药` stays unclassified until explicitly added", async (t) => {
-  const cls = classifyEventTitle("起床喝药", null, TEST_CATEGORIES, false);
+  const cls = classifyEventTitle("起床喝药", null, DEFAULT_CATEGORIES, false);
   assert.equal(cls.classified, false);
   assert.equal(cls.id, "unclassified");
 
   // Editor marks `起床喝药` as unclassified (not bold classified), while `喝药` and `起床` remain classified
-  const { plugin } = await mockJournal(t, false, undefined, { initialData: { categories: TEST_CATEGORIES } });
+  const { plugin } = await mockJournal(t);
   const content = diary([], ["08 .05起床 .36起床喝药  .40喝药"]);
   const decos = timelineDecorations(plugin, content);
   const classifiedTitles = decos
@@ -2038,16 +2087,18 @@ test("41. Dictionary classification uses exact match only so `起床喝药` stay
   assert.deepEqual(unclassifiedTitles, ["起床喝药"]);
 
   // Once explicitly added to dictionary, it becomes classified
-  const updated = addKeywordPermanently(TEST_CATEGORIES, "life", "起床喝药");
+  const updated = addKeywordPermanently(DEFAULT_CATEGORIES, "life", "起床喝药");
   assert.equal(classifyEventTitle("起床喝药", null, updated, false).classified, true);
 });
 
 test("主事项按首个冒号切分，行内标签优先，规划时间保留数字子事项", () => {
   for (const sep of [":", "："]) {
-    for (const sub of ["画图", "画图:初稿：修改", ""]) {
+    for (const sub of ["画图", ""]) {
       const title = "科研" + sep + sub;
-      assert.equal(classifyEventTitle(title, null, TEST_CATEGORIES).id, "core");
+      assert.equal(classifyEventTitle(title, null, DEFAULT_CATEGORIES).id, "core");
     }
+    // Second-level sub-item (`科研:画图:初稿`) requires explicit dictionary classification
+    assert.equal(classifyEventTitle("科研" + sep + "画图:初稿：修改", null, DEFAULT_CATEGORIES).id, "unclassified");
     assert.equal(extractMainTitle(sep + "科研:画图"), sep + "科研:画图");
     assert.equal(parseEventToken("12看剧" + sep + "01", 12).title, "看剧" + sep + "01");
     assert.equal(splitTaskPlan("看剧" + sep + "1200").plan, null);
@@ -2056,7 +2107,7 @@ test("主事项按首个冒号切分，行内标签优先，规划时间保留�
   const tagged = parseEventToken("12科研：画图30#生活起居", 12);
   assert.equal(tagged.title, "科研：画图");
   assert.equal(tagged.planStartMin, 30);
-  assert.equal(classifyEventTitle(tagged.title, tagged.inlineCategory, TEST_CATEGORIES).name, "生活起居");
+  assert.equal(classifyEventTitle(tagged.title, tagged.inlineCategory, DEFAULT_CATEGORIES).name, "工作学习");
   assert.equal(parseEventToken("12科研：画图.40", 12).planEndMin, 40);
   const plain = tokenizeHourLineWithSpans("12 12科研").tokens[0];
   assert.deepEqual(plain.mainTitleSpan, plain.titleSpan);
@@ -2080,7 +2131,7 @@ test("待归类与本月排行合并主事项时长，偏差与明细保留子�
   const summary = (cats) => aggregateRange(enrichDaysWithCategories(days, cats), cats);
   const before = summary(DEFAULT_CATEGORIES);
   assert.deepEqual(before.unclassifiedItems, [
-    { title: "修路由器", count: 3, totalMinutes: 45, latestDate: "2026-12-11" },
+    { title: "修路由器", count: 4, totalMinutes: 55, latestDate: "2026-12-11" },
   ]);
   assert.equal(before.planDeviations[0].title, "修路由器：排查");
   assert.deepEqual(
@@ -2093,15 +2144,14 @@ test("待归类与本月排行合并主事项时长，偏差与明细保留子�
     assert.deepEqual(
       events.map((e) => ({ title: e.title, categoryId: e.categoryId, minutes: e.minutes, count: e.count })),
       [
-        { title: "修路由器", categoryId: "chores", minutes: 45, count: 3 },
-        { title: "修路由器", categoryId: "life", minutes: 10, count: 1 },
+        { title: "修路由器", categoryId: "chores", minutes: 55, count: 4 },
       ]
     );
   }
 });
 
 test("编辑器和阅读视图只标记主事项，保留冒号、子事项与空格", async (t) => {
-  const { plugin } = await mockJournal(t, false, undefined, { initialData: { categories: TEST_CATEGORIES } });
+  const { plugin } = await mockJournal(t);
   const line = "12 12科研：画图30  35修路由器:重启";
   const content = diary([], [line]);
   const token = tokenizeHourLineWithSpans(line).tokens[0];
@@ -2163,7 +2213,9 @@ test("42. Interpolated `int` timestamp spans prev-end to next-start, rejects all
   assert.deepEqual(badStart.events.map((e) => e.title), ["早餐"]);
 
   const [badBare] = parseMultiDayLogs([{ date: TODAY, content: diary([], ["08 00.36洗漱 int  52.58早餐"]) }]);
-  assert.equal(badBare.warnings.length, 1);
+  assert.equal(badBare.warnings.length, 0);
+  assert.equal(badBare.intHints.length, 1);
+  assert.equal(badBare.intHints[0].rangeLabel, "08:36–08:52（16m）");
 
   const [badTrail] = parseMultiDayLogs([{ date: TODAY, content: diary([], ["08 00.36洗漱 int编程"]) }]);
   assert.equal(badTrail.warnings.length, 1);
@@ -2543,7 +2595,7 @@ test("47. Plus creation creates/opens dated diary, 3-table week tracking, and mo
   assert.match(viewSource, /text:\s*"\+"/);
 });
 
-test("48. Final Audit audit fixes #1/#5/#6/#7: truncated-stamp redaction, clipped cross-midnight dayBarSegments, task plan/targetDate export, and 3-day mood placeholders", () => {
+test("48. Final Astra audit fixes #1/#5/#6/#7: truncated-stamp redaction, clipped cross-midnight dayBarSegments, task plan/targetDate export, and 3-day mood placeholders", () => {
   // #1: Legacy diary truncated by 4-digit body timestamp keeps only 4-digit stamp in warning.raw (no body leak)
   const secretSentence = "这是绝对不能出现在月报里的隐私正文内容";
   const legacyTruncated = [
@@ -2706,7 +2758,7 @@ test("48. Final Audit audit fixes #1/#5/#6/#7: truncated-stamp redaction, clippe
   );
 });
 
-test("49. Final Audit audit fixes #2/#3/#4: unified non-today diary creation, 3-path plan cache/timer hygiene, and strict elapsed-day donut denominator", async (t) => {
+test("49. Final Astra audit fixes #2/#3/#4: unified non-today diary creation, 3-path plan cache/timer hygiene, and strict elapsed-day donut denominator", async (t) => {
   // #4: buildCoverageDonut obeys explicit totalDays strictly and excludes future diaries in month index / export
   const futureMixDocs = [
     { date: "2026-12-22", content: diary([], ["10 00.30编程"]) },
@@ -2961,7 +3013,7 @@ test("50. End-only task plan (.HHmm), cross-hour bare range + next-hour plan pai
   assert.equal(afterCheck.edits.length, 0);
   assert.match(afterCheck.content, /\n09 洗漱\.00\n/);
 
-  // Audit #1 fix: recording another event later in hour 08 (e.g. `08 47.57  58倒水` or `58.59喝水`)
+  // Astra #1 fix: recording another event later in hour 08 (e.g. `08 47.57  58倒水` or `58.59喝水`)
   // keeps `47.57` paired with `09 洗漱.00` and preserves `洗漱.00` when checking off todo
   const [sameHourContinuation] = parseMultiDayLogs([
     { date: TODAY, content: diary([], ["08 47.57  58倒水", "09 洗漱.00  .02"]) },
@@ -2979,7 +3031,7 @@ test("50. End-only task plan (.HHmm), cross-hour bare range + next-hour plan pai
   assert.equal(contChecked.edits.length, 0);
   assert.match(contChecked.content, /\n09 洗漱\.00\n/);
 
-  // Audit #3 fix: manually tagging an unpaired plan-only token (`09 洗漱.00#饮食起居`) does not duplicate `洗漱.00`
+  // Astra #3 fix: manually tagging an unpaired plan-only token (`09 洗漱.00#饮食起居`) does not duplicate `洗漱.00`
   const taggedPlanDoc = diary(["- [ ] 洗漱.0900"], ["08", "09 洗漱.00#饮食起居"]);
   const taggedSync = reconcilePlans(taggedPlanDoc, TODAY);
   assert.equal(taggedSync.edits.length, 0);
@@ -3011,7 +3063,7 @@ test("50. End-only task plan (.HHmm), cross-hour bare range + next-hour plan pai
   assert.equal(backwardBare.warnings.length, 1);
 
   // Editor & Reading view decorations style paired `08 47.57` and `09 洗漱：刷牙00` (including when separated by a blank line)
-  const { plugin: decoPlugin } = await mockJournal(t, false, undefined, { initialData: { categories: TEST_CATEGORIES } });
+  const { plugin: decoPlugin } = await mockJournal(t);
   const samplePaired = diary([], ["08 47.57", "09 洗漱：刷牙.00"]);
   const decos = timelineDecorations(decoPlugin, samplePaired)
     .map((r) => [r.decoration.class, samplePaired.slice(r.from, r.to)]);
@@ -3019,7 +3071,7 @@ test("50. End-only task plan (.HHmm), cross-hour bare range + next-hour plan pai
   assert.ok(decos.some(([cls, txt]) => cls === "tj-title-classified" && txt === "洗漱"));
   assert.ok(decos.some(([cls, txt]) => cls === "tj-time-plan" && txt === ".00"));
 
-  // Audit #4 fix: reading view pairs across a blank line separating two <p> paragraphs
+  // Astra #4 fix: reading view pairs across a blank line separating two <p> paragraphs
   const sampleBlankSep = diary([], ["08 47.57", "", "09 洗漱：刷牙.00"]);
   const sepLines = sampleBlankSep.split("\n");
   const idx08 = sepLines.indexOf("08 47.57");
@@ -3102,13 +3154,13 @@ test("51. Numeric binding markers (`1)`, `2)`, fullwidth `1）`) link cross-hour
     assert.equal(day.events[0].endLabel, "09:15");
     assert.equal(day.events[0].planStartDelta, 15);
     assert.equal(day.events[0].planEndDelta, null);
-    const enriched = enrichDaysWithCategories([day], TEST_CATEGORIES);
+    const enriched = enrichDaysWithCategories([day], DEFAULT_CATEGORIES);
     assert.equal(enriched[0].events[0].classified, true);
     assert.equal(enriched[0].events[0].categoryId, "life");
     // 24h timeline SVG tooltip keeps binding marker
     assert.match(renderDayTimelineSvg(enriched[0]), /喝药:早餐后1\)/);
     // Month ranking / range stats strip binding marker and aggregate under main title
-    const agg = aggregateRange(enriched, TEST_CATEGORIES);
+    const agg = aggregateRange(enriched, DEFAULT_CATEGORIES);
     assert.equal(agg.topEvents[0].title, "喝药");
   }
 
@@ -3195,8 +3247,8 @@ test("51. Numeric binding markers (`1)`, `2)`, fullwidth `1）`) link cross-hour
   assert.match(afterDone.content, /\n08 喝药:起床1\)50\n/);
 
   // 6) Editor & Reading view spans keep exact offsets around `1)` / `2）` (after-title only)
-  const { plugin } = await mockJournal(t, false, undefined, { initialData: { categories: TEST_CATEGORIES } });
-  const line = "09 05.15喝药:起床1).10#生活起居  20.30喝药:午后2）40";
+  const { plugin } = await mockJournal(t);
+  const line = "09 05.15喝药:起床1).10#饮食起居  20.30喝药:午后2）40";
   const content = diary([], [line]);
   const decos = timelineDecorations(plugin, content)
     .map((r) => [r.decoration.class, content.slice(r.from, r.to)]);
@@ -3207,7 +3259,7 @@ test("51. Numeric binding markers (`1)`, `2)`, fullwidth `1）`) link cross-hour
       ["tj-title-classified", "喝药"],
       ["tj-time-plan", "1)"],
       ["tj-time-plan", ".10"],
-      ["tj-inline-tag", "#生活起居"],
+      ["tj-inline-tag", "#饮食起居"],
       ["tj-time-actual", "20.30"],
       ["tj-title-classified", "喝药"],
       ["tj-time-plan", "2）"],
@@ -3419,7 +3471,7 @@ test("52. Multi-segment todo splitting (`浇花1)2)3)=0900).1800)2150.2200)`), w
   );
 });
 
-test("53. Audit review fixes (#1/#2/#3/#4/#7/#8/#9): trailing V with marker, cross-marker sleep, residual guard, multi-day closest match, int sync, quick-insert protection, dict strip", () => {
+test("53. Astra review fixes (#1/#2/#3/#4/#7/#8/#9): trailing V with marker, cross-marker sleep, residual guard, multi-day closest match, int sync, quick-insert protection, dict strip", () => {
   // #1: Titles ending in V/v with explicit binding marker (`看MV1)0850`, `看MV1)=0850)`) sync idempotently
   for (const todoLine of ["- [ ] 看MV1)0850", "- [ ] 看MV1)=0850)"]) {
     const doc = diary([todoLine], ["08 "]);
@@ -4212,9 +4264,9 @@ test("↑ CM6 and reading paragraphs share inherited classification, plan time a
   const rows = ["08 测试杂务:买线50#生活起居  未知活动55", "", "09 05.15测试杂务↑.20  20.30↑"];
   const content = diary([], rows);
   const expected = [
-    ["tj-title-classified", "测试杂务"], ["tj-time-plan", "50"], ["tj-inline-tag", "#生活起居"],
+    ["tj-title-unclassified", "测试杂务"], ["tj-time-plan", "50"], ["tj-inline-tag", "#生活起居"],
     ["tj-title-unclassified", "未知活动"], ["tj-time-plan", "55"],
-    ["tj-time-actual", "05.15"], ["tj-title-classified", "测试杂务"], ["tj-time-plan", "↑"],
+    ["tj-time-actual", "05.15"], ["tj-title-unclassified", "测试杂务"], ["tj-time-plan", "↑"],
     ["tj-time-plan", ".20"], ["tj-time-actual", "20.30"], ["tj-time-plan", "↑"],
   ];
   const relevant = ([cls]) => cls && cls !== "tj-hour-gutter" && cls !== "tj-timeline-line";
@@ -4479,7 +4531,7 @@ test("collectTodayTodoReminders enforces whitelist, end-only mode, started/close
   );
   assert.equal(closedEnd.items.length, 0);
 
-  // 3) Audit #3 cross-midnight regression: early-morning `00 05.10复习1)` closes yesterday's `23 复习1)50`, NOT tonight's `23:50`
+  // 3) Astra #3 cross-midnight regression: early-morning `00 05.10复习1)` closes yesterday's `23 复习1)50`, NOT tonight's `23:50`
   const prevDiary = diary(["- [ ] 复习1)2350 (T=5"], ["23 复习1)50"]);
   const todayDiary = diary(["- [ ] 复习1)2350 (T=5"], ["00 05.10复习1)", "23 复习1)50"]);
   const withPrev = collectTodayTodoReminders(todayDiary, TODAY, {
@@ -4495,7 +4547,7 @@ test("collectTodayTodoReminders enforces whitelist, end-only mode, started/close
 
 test("Windows todo-reminder.ps1 handles 00:00 due, start/end notifications, dedupe, nextTrigger, and rolling log", (t) => {
   const tmpDir = makeProjectTempDir(t, "todo-win-");
-  const vault = path.join(tmpDir, "TestVault");
+  const vault = path.join(tmpDir, "Obsidian Journal");
   const diaryDir = path.join(vault, "日记", "2026", "12");
   fs.mkdirSync(diaryDir, { recursive: true });
   fs.writeFileSync(
@@ -4591,7 +4643,7 @@ test("Android todo-reminder.sh matches core semantics (00:00, end-only, multi-se
   }
 
   const tmpDir = makeProjectTempDir(t, "todo-android-");
-  const vault = path.join(tmpDir, "TestVault");
+  const vault = path.join(tmpDir, "Obsidian Journal");
   const stateDir = path.join(tmpDir, "state");
   const diaryDir = path.join(vault, "日记", "2026", "12");
   fs.mkdirSync(diaryDir, { recursive: true });
@@ -4649,7 +4701,7 @@ test("Android todo-reminder.sh matches core semantics (00:00, end-only, multi-se
   assert.equal(runSh("dirty", "2026-12-13 17:56:00"), "1");
 });
 
-test("Audit final review fixes (#1–#9): checked reservation, cross-day open/sleep, unique cross-hour, Android syntax/protected/dryRun, unload & launcher cleanup", async (t) => {
+test("Astra final review fixes (#1–#9): checked reservation, cross-day open/sleep, unique cross-hour, Android syntax/protected/dryRun, unload & launcher cleanup", async (t) => {
   // #1: Checked `[x] 喝水1000` with `10 01.04喝水00` must NOT consume open `[ ] 喝水1030 (T`
   const sameTitleDoc = diary(
     ["- [x] 喝水1000", "- [ ] 喝水1030 (T"],
@@ -4720,7 +4772,7 @@ test("Audit final review fixes (#1–#9): checked reservation, cross-day open/sl
   const shScript = path.join(ROOT, "scripts", "android-reminder", "todo-reminder.sh").replace(/\\/g, "/");
   const toPosix = (p) => p.replace(/\\/g, "/");
   const tmpDir = makeProjectTempDir(t, "todo-android-fixes-");
-  const vault = path.join(tmpDir, "TestVault");
+  const vault = path.join(tmpDir, "Obsidian Journal");
   const stateDir = path.join(tmpDir, "state");
   const diaryDir = path.join(vault, "日记", "2026", "12");
   fs.mkdirSync(diaryDir, { recursive: true });
@@ -4950,14 +5002,14 @@ test("Downward sequential matching (bare mm.mm / mm / isolated .mm + optional �
   );
 
   // 5) Editor & reading-view highlights cover bare start, isolated close, `↓` arrow, and paired plans
-  const { plugin } = await mockJournal(t, false, undefined, { initialData: { categories: TEST_CATEGORIES } });
-  const decoDoc = diary([], ["08 10  30.40↓#生活起居", "09 .15  洗漱00  吃饭30"]);
+  const { plugin } = await mockJournal(t);
+  const decoDoc = diary([], ["08 10  30.40↓#饮食起居", "09 .15  洗漱00  吃饭30"]);
   const decos = timelineDecorations(plugin, decoDoc)
     .map((r) => [r.decoration.class, decoDoc.slice(r.from, r.to)]);
   assert.ok(decos.some(([cls, txt]) => cls === "tj-time-actual" && txt === "10"));
   assert.ok(decos.some(([cls, txt]) => cls === "tj-time-actual" && txt === "30.40"));
   assert.ok(decos.some(([cls, txt]) => cls === "tj-time-plan" && txt === "↓"));
-  assert.ok(decos.some(([cls, txt]) => cls === "tj-inline-tag" && txt === "#生活起居"));
+  assert.ok(decos.some(([cls, txt]) => cls === "tj-inline-tag" && txt === "#饮食起居"));
   assert.ok(decos.some(([cls, txt]) => cls === "tj-title-classified" && txt === "洗漱"));
   assert.ok(decos.some(([cls, txt]) => cls === "tj-title-classified" && txt === "吃饭"));
 
@@ -5002,7 +5054,7 @@ test("Downward sequential matching (bare mm.mm / mm / isolated .mm + optional �
   const shExe = gitBashCandidates.find((p) => fs.existsSync(p));
   if (shExe) {
     const tmpDir = makeProjectTempDir(t, "todo-android-down-");
-    const vault = path.join(tmpDir, "TestVault");
+    const vault = path.join(tmpDir, "Obsidian Journal");
     const stateDir = path.join(tmpDir, "state");
     const diaryDir = path.join(vault, "日记", "2026", "12");
     fs.mkdirSync(diaryDir, { recursive: true });
@@ -5032,7 +5084,7 @@ test("Downward sequential matching (bare mm.mm / mm / isolated .mm + optional �
   }
 });
 
-test("Audit final audit fixes (#1-#11): prev-day carry, ↓ residual/reconcile convergence, pendingOpen/int rollback, planStartAbs, Android AWK parity, and bidirectional tag highlight", async (t) => {
+test("Astra final audit fixes (#1-#11): prev-day carry, ↓ residual/reconcile convergence, pendingOpen/int rollback, planStartAbs, Android AWK parity, and bidirectional tag highlight", async (t) => {
   const PREV_DAY = "2026-12-12";
   const gitBashCandidates = [
     "C:\\Program Files\\Git\\bin\\sh.exe",
@@ -5044,7 +5096,7 @@ test("Audit final audit fixes (#1-#11): prev-day carry, ↓ residual/reconcile c
   const runAndroidDry = (todayDoc, { prevDoc = null, now = "2026-12-13 08:00:00" } = {}) => {
     assert.ok(shExe, "Git sh.exe should be available for Android parity checks");
     const tmpDir = makeProjectTempDir(t, "todo-android-audit-");
-    const vault = path.join(tmpDir, "TestVault");
+    const vault = path.join(tmpDir, "Obsidian Journal");
     const stateDir = path.join(tmpDir, "state");
     const diaryDir = path.join(vault, "日记", "2026", "12");
     fs.mkdirSync(diaryDir, { recursive: true });
@@ -5276,7 +5328,8 @@ test("Audit final audit fixes (#1-#11): prev-day carry, ↓ residual/reconcile c
   const tagDoc = diary([], ["08 10.20↓#生活起居", "09 未知活动00"]);
   const tagEditorDecos = timelineDecorations(tagPlugin, tagDoc)
     .map((r) => [r.decoration.class, tagDoc.slice(r.from, r.to)]);
-  assert.ok(tagEditorDecos.some(([cls, txt]) => cls === "tj-title-classified" && txt === "未知活动"));
+  assert.ok(tagEditorDecos.some(([cls, txt]) => cls === "tj-title-unclassified" && txt === "未知活动"));
+  assert.ok(tagEditorDecos.some(([cls, txt]) => cls === "tj-inline-tag" && txt === "#生活起居"));
 
   const readingSpans = [];
   const line09 = "09 未知活动00";
@@ -5291,7 +5344,7 @@ test("Audit final audit fixes (#1-#11): prev-day carry, ↓ residual/reconcile c
       createSpan: ({ cls, text }) => readingSpans.push([cls, text]),
     }),
   }, DEFAULT_CATEGORIES, { text: tagDoc, lineStart: line09Idx, lineEnd: line09Idx });
-  assert.ok(readingSpans.some(([cls, txt]) => cls === "tj-title-classified" && txt === "未知活动"));
+  assert.ok(readingSpans.some(([cls, txt]) => cls === "tj-title-unclassified" && txt === "未知活动"));
 
   // Round-2 follow-up assertions:
   // #6 Prev-day closed end + today isolated `.15` claiming today's `09 甲00` must NOT be dropped as prev-day;
@@ -5327,14 +5380,15 @@ test("Audit final audit fixes (#1-#11): prev-day carry, ↓ residual/reconcile c
     assert.equal(dUniq.waitSec, 0);
   }
 
-  // #11 Cross-hour plan pair shares merged inline category across both halves in editor & reading view
+  // #11 Cross-hour plan pair strips legacy #inlineCategory without classifying by tag
   const splitTagDoc = diary([], ["08 10.20", "09 未知活动00", "10 未知活动.30#生活起居"]);
   const splitEditorDecos = timelineDecorations(tagPlugin, splitTagDoc)
     .map((r) => [r.decoration.class, splitTagDoc.slice(r.from, r.to)]);
   assert.equal(
-    splitEditorDecos.filter(([cls, txt]) => cls === "tj-title-classified" && txt === "未知活动").length,
+    splitEditorDecos.filter(([cls, txt]) => cls === "tj-title-unclassified" && txt === "未知活动").length,
     2
   );
+  assert.ok(splitEditorDecos.some(([cls, txt]) => cls === "tj-inline-tag" && txt === "#生活起居"));
 });
 
 test("Bug-hunt batch 1+2 fixes (#1-#34) and UI polish (chores #786E65, circle swatch, square timeline)", async (t) => {
@@ -5635,22 +5689,66 @@ test("Bug-hunt batch 1+2 fixes (#1-#34) and UI polish (chores #786E65, circle sw
   }
 });
 
-test("5-category empty defaults, legacy data.json migration, and responsive mobile picker layout", async (t) => {
+test("10-category split defaults, legacy data.json migration, and 2-row 5-column mobile picker layout", async (t) => {
   assert.deepEqual(
-    DEFAULT_CATEGORIES.map((c) => [c.id, c.name, c.color, c.keywords]),
+    DEFAULT_CATEGORIES.map((c) => [c.id, c.name, c.color]),
     [
-      ["core", "工作学习", "#3B82B8", []],
-      ["life", "生活起居", "#86BC60", []],
-      ["sleep", "睡眠", "#5C6B9E", []],
-      ["browse", "休闲娱乐", "#C4639A", []],
-      ["chores", "日常杂务", "#786E65", []],
+      ["core", "工作学习", "#3B82B8"],
+      ["play", "专注娱乐", "#C4639A"],
+      ["diet", "饮食吃喝", "#C8A03C"],
+      ["life", "生活起居", "#86BC60"],
+      ["sleep", "睡眠", "#5C6B9E"],
+      ["browse", "碎片消遣", "#DC7A82"],
+      ["outdoor", "运动户外", "#46B5A4"],
+      ["social", "社交互动", "#E09145"],
+      ["faith", "宗教信仰", "#8E65B0"],
+      ["chores", "日常杂务", "#786E65"],
     ]
   );
 
-  // Default dictionary is empty: arbitrary titles stay unclassified unless tagged or sleep-in-bed
-  assert.equal(classifyEventTitle("编程", null, DEFAULT_CATEGORIES, false).id, "unclassified");
-  assert.equal(classifyEventTitle("睡觉", null, DEFAULT_CATEGORIES, true).id, "sleep");
-  assert.equal(classifyEventTitle("读书", "工作学习", DEFAULT_CATEGORIES, false).id, "core");
+  // Dictionary lookups for split & merged categories
+  assert.equal(classifyEventTitle("Agent", null, DEFAULT_CATEGORIES, false).id, "core");
+  assert.equal(classifyEventTitle("玩游戏机", null, DEFAULT_CATEGORIES, false).id, "play");
+  assert.equal(classifyEventTitle("蛋白粉", null, DEFAULT_CATEGORIES, false).id, "diet");
+  assert.equal(classifyEventTitle("泡茶", null, DEFAULT_CATEGORIES, false).id, "diet");
+  assert.equal(classifyEventTitle("剪指甲", null, DEFAULT_CATEGORIES, false).id, "life");
+  assert.equal(classifyEventTitle("起床", null, DEFAULT_CATEGORIES, false).id, "life");
+  assert.equal(classifyEventTitle("散步", null, DEFAULT_CATEGORIES, false).id, "outdoor");
+  assert.equal(classifyEventTitle("健身", null, DEFAULT_CATEGORIES, false).id, "outdoor");
+  assert.equal(classifyEventTitle("通话", null, DEFAULT_CATEGORIES, false).id, "social");
+  assert.equal(classifyEventTitle("某活动", "户外活动", DEFAULT_CATEGORIES, false).id, "unclassified");
+  assert.equal(classifyEventTitle("某训练", "运动锻炼", DEFAULT_CATEGORIES, false).id, "unclassified");
+
+  // Legacy 10-category config (separate outdoor + workout) merges cleanly into 运动户外 + adds 社交互动 without keyword conflicts
+  const legacyTenSaved = {
+    categories: [
+      { id: "core", name: "工作学习", color: "#3B82B8", keywords: ["Agent"] },
+      { id: "browse", name: "碎片消遣", color: "#DC7A82", keywords: ["玩手机", "聊天"] },
+      { id: "outdoor", name: "户外活动", color: "#46B5A4", keywords: ["散步", "自定义徒步"] },
+      { id: "workout", name: "运动锻炼", color: "#E09145", keywords: ["跑步", "散步", "自定义力量"] },
+      { id: "faith", name: "宗教信仰", color: "#8E65B0", keywords: ["祷告", "聚会"] },
+    ],
+  };
+  const { plugin: tenPlugin } = await mockJournal(t, false, undefined, { initialData: legacyTenSaved });
+  assert.deepEqual(
+    tenPlugin.settings.categories.map((c) => [c.id, c.name, c.color]),
+    [
+      ["core", "工作学习", "#3B82B8"],
+      ["browse", "碎片消遣", "#DC7A82"],
+      ["outdoor", "运动户外", "#46B5A4"],
+      ["social", "社交互动", "#E09145"],
+      ["faith", "宗教信仰", "#8E65B0"],
+    ]
+  );
+  assert.deepEqual(tenPlugin.settings.categories[2].keywords, ["散步", "自定义徒步", "跑步", "自定义力量"]);
+  // Existing custom keyword "聊天" stays in browse and is NOT duplicated into social
+  assert.ok(tenPlugin.settings.categories[1].keywords.includes("聊天"));
+  assert.ok(!tenPlugin.settings.categories[3].keywords.includes("聊天"));
+  assert.ok(tenPlugin.settings.categories[3].keywords.includes("约饭"));
+  // Idempotent & respects user deleting social
+  assert.deepEqual(migrateLegacyCategories(tenPlugin.settings.categories), tenPlugin.settings.categories);
+  const userRemovedSocial = tenPlugin.settings.categories.filter((c) => c.id !== "social");
+  assert.deepEqual(migrateLegacyCategories(userRemovedSocial), userRemovedSocial);
 
   // Legacy 8-category config migrates cleanly via loadSettings without losing custom keywords
   const legacySaved = {
@@ -5962,7 +6060,7 @@ test("Clicking a bounded timeline gap inserts `int` at the exact slot, respects 
   assert.equal(okEdge, false);
   assert.ok(notices.some((msg) => /缺少前后相邻事项/.test(msg)));
 
-  // 4) Audit review fixes:
+  // 4) Astra review fixes:
   // (a) Interrupted middle records (`10 20乙 int丙` or orphan `10 .25`) insert before next valid start and dedupe cleanly
   const interruptedDoc1 = diary([], ["09 00.20甲", "10 20乙  int丙", "11 00.30丁"]);
   const [intParsed1] = parseMultiDayLogs([{ date: TODAY, content: interruptedDoc1 }]);
@@ -7009,7 +7107,7 @@ test("Companion events (+): priority coloring, donut/timeline/stacked-bar isolat
     parseMultiDayLogs([
       { date: TODAY, content: diary([], ["08 10吃饭+看视频  30.+  .40吃饭"]) },
     ]),
-    TEST_CATEGORIES
+    DEFAULT_CATEGORIES
   );
   assert.equal(caseA.warnings.length, 0);
   assert.deepEqual(
@@ -7027,18 +7125,34 @@ test("Companion events (+): priority coloring, donut/timeline/stacked-bar isolat
   assert.equal(donutA.recordedMinutes, 30);
   assert.deepEqual(
     donutA.categorySummary.filter((c) => c.id !== "unrecorded").map((c) => [c.name, c.minutes]),
-    [["生活起居", 30]]
+    [["饮食吃喝", 30]]
   );
-  const aggA = aggregateRange([caseA], TEST_CATEGORIES);
+  const aggA = aggregateRange([caseA], DEFAULT_CATEGORIES);
   assert.equal(aggA.totalMinutes, 30);
   assert.deepEqual(aggA.allEvents.map((e) => [e.title, e.minutes]), [["吃饭", 30], ["看视频", 20]]);
 
-  // 2) Case B: `hh mm主 mm+伴随 mm. mm.+` -> companion exceeds main end, remainder 08:40-08:50 colored as companion; subsequent `.58发呆` anchors at 08:50!
-  const [caseB] = enrichDaysWithCategories(
+  // 2) Case B: companion decoupled from main-axis `lastEndAbs`: `.58发呆` anchors at 08:40 (main end),
+  //    covering companion 08:40-08:50; with explicit `52.58发呆`, companion remainder 08:40-08:50 surfaces as effective!
+  const [caseBDecoupled] = enrichDaysWithCategories(
     parseMultiDayLogs([
       { date: TODAY, content: diary([], ["08 10吃饭  20+看视频  40.  50.+  .58发呆"]) },
     ]),
-    TEST_CATEGORIES
+    DEFAULT_CATEGORIES
+  );
+  assert.equal(caseBDecoupled.warnings.length, 0);
+  assert.deepEqual(
+    caseBDecoupled.events.map((e) => [e.title, e.startLabel, e.endLabel, e.durationMin, e.effectiveDurationMin, Boolean(e.isCompanion)]),
+    [
+      ["吃饭", "08:10", "08:40", 30, 30, false],
+      ["看视频", "08:20", "08:50", 30, 0, true],
+      ["发呆", "08:40", "08:58", 18, 18, false],
+    ]
+  );
+  const [caseB] = enrichDaysWithCategories(
+    parseMultiDayLogs([
+      { date: TODAY, content: diary([], ["08 10吃饭  20+看视频  40.  50.+  52.58发呆"]) },
+    ]),
+    DEFAULT_CATEGORIES
   );
   assert.equal(caseB.warnings.length, 0);
   assert.deepEqual(
@@ -7047,7 +7161,7 @@ test("Companion events (+): priority coloring, donut/timeline/stacked-bar isolat
       ["吃饭", "08:10", "08:40", 30, 30, false],
       ["看视频", "08:20", "08:40", 20, 0, true],
       ["看视频", "08:40", "08:50", 10, 10, false],
-      ["发呆", "08:50", "08:58", 8, 8, false],
+      ["发呆", "08:52", "08:58", 6, 6, false],
     ]
   );
   assert.deepEqual(
@@ -7055,17 +7169,17 @@ test("Companion events (+): priority coloring, donut/timeline/stacked-bar isolat
     [
       ["吃饭", "08:10", "08:40", 30],
       ["看视频", "08:40", "08:50", 10],
-      ["发呆", "08:50", "08:58", 8],
+      ["发呆", "08:52", "08:58", 6],
     ]
   );
-  assert.equal(buildCoverageDonut([caseB], 1).recordedMinutes, 48);
+  assert.equal(buildCoverageDonut([caseB], 1).recordedMinutes, 46);
 
   // 3) Case C: `hh mm+伴随 mm.mm主 mm.+` -> companion wraps main on BOTH sides (08:10-08:20 & 08:40-08:50 colored as companion)
   const [caseC] = enrichDaysWithCategories(
     parseMultiDayLogs([
       { date: TODAY, content: diary([], ["08 10+听歌  20.40编程  50.+"]) },
     ]),
-    TEST_CATEGORIES
+    DEFAULT_CATEGORIES
   );
   assert.equal(caseC.warnings.length, 0);
   assert.deepEqual(
@@ -7089,7 +7203,7 @@ test("Companion events (+): priority coloring, donut/timeline/stacked-bar isolat
   assert.equal(donutC.recordedMinutes, 40);
   assert.deepEqual(
     donutC.categorySummary.filter((c) => c.id !== "unrecorded").map((c) => [c.name, c.minutes]),
-    [["休闲娱乐", 20], ["工作学习", 20]]
+    [["碎片消遣", 20], ["工作学习", 20]]
   );
 
   // Named close (`30.+看视频`), int gap after exceeding companion (`08:50-10:00`), and invalid companion warnings
@@ -7119,7 +7233,7 @@ test("Companion events (+): priority coloring, donut/timeline/stacked-bar isolat
         ]),
       },
     ]),
-    TEST_CATEGORIES
+    DEFAULT_CATEGORIES
   );
   assert.equal(caseD.warnings.length, 0);
   // Same end time: main (`吃饭`) precedes companion (`看视频`)
@@ -7127,17 +7241,22 @@ test("Companion events (+): priority coloring, donut/timeline/stacked-bar isolat
     caseD.events.slice(0, 2).map((e) => [e.title, Boolean(e.isCompanion)]),
     [["吃饭", false], ["看视频", true]]
   );
-  // Multi-companion overlap 10:10-10:30: earlier start (`听歌`, started 10:00) wins over `播客` (started 10:10),
-  // so `播客` splits into covered companion 10:10-10:30 (`isCompanion=true`) and uncovered 10:30-10:40 (`isCompanion=false`)
+  // Multi-companion overlap 10:10-10:30: stack-layer order (writeSeq DESC) means later-written `播客` sits on top of `听歌`,
+  // so `播客` stays fully effective (10:10-10:40) while `听歌` splits into uncovered 10:00-10:10 and covered 10:10-10:30
   const podcastEvs = caseD.events.filter((e) => e.title === "播客");
   assert.deepEqual(
     podcastEvs.map((e) => [e.startLabel, e.endLabel, e.durationMin, e.effectiveDurationMin, Boolean(e.isCompanion)]),
+    [["10:10", "10:40", 30, 30, false]]
+  );
+  const musicCaseDEvs = caseD.events.filter((e) => e.title === "听歌" && e.startMinOfDay >= 600);
+  assert.deepEqual(
+    musicCaseDEvs.map((e) => [e.startLabel, e.endLabel, e.durationMin, e.effectiveDurationMin, Boolean(e.isCompanion)]),
     [
+      ["10:00", "10:10", 10, 10, false],
       ["10:10", "10:30", 20, 0, true],
-      ["10:30", "10:40", 10, 10, false],
     ]
   );
-  assert.ok(caseD.dayBarSegments.some((s) => s.title === "播客" && s.startLabel === "10:30" && s.endLabel === "10:40"));
+  assert.ok(caseD.dayBarSegments.some((s) => s.title === "播客" && s.startLabel === "10:10" && s.endLabel === "10:40"));
 
   // 5) Cross-day companion carryover + todo auto-complete + plan sync recognition
   const crossCompDays = enrichDaysWithCategories(
@@ -7145,7 +7264,7 @@ test("Companion events (+): priority coloring, donut/timeline/stacked-bar isolat
       { date: "2026-12-12", content: diary([], ["23 50+白噪音  55睡觉"]) },
       { date: TODAY, content: diary(["- [ ] 听播客1000", "- [ ] 白噪音"], ["07 .00睡觉  .10+", "10 05.35跑步+听播客00"]) },
     ]),
-    TEST_CATEGORIES
+    DEFAULT_CATEGORIES
   );
   assert.equal(crossCompDays[1].warnings.length, 0);
   const whiteNoises = crossCompDays[1].events.filter((e) => e.title === "白噪音");
@@ -7170,14 +7289,14 @@ test("Companion events (+): priority coloring, donut/timeline/stacked-bar isolat
   assert.match(todoCompAuto.content, /- \[x\] 看视频/);
 
   // 6) Editor spans & month report export reflect companions cleanly
-  const { plugin } = await mockJournal(t, false, undefined, { initialData: { categories: TEST_CATEGORIES } });
+  const { plugin } = await mockJournal(t);
   const editorDoc = diary([], ["08 10吃饭+看视频  30.+  40."]);
   const decos = timelineDecorations(plugin, editorDoc).map((r) => [r.decoration.class, editorDoc.slice(r.from, r.to)]);
   assert.ok(decos.some(([cls, txt]) => cls === "tj-title-classified" && txt === "吃饭"));
   assert.ok(decos.some(([cls, txt]) => cls === "tj-companion-plus" && txt === "+"));
   assert.ok(decos.some(([cls, txt]) => cls === "tj-title-classified" && txt === "看视频"));
 
-  const payload = buildMonthExportPayload({ month: "2026-12", monthDays: [caseB], categories: TEST_CATEGORIES, todayStr: TODAY });
+  const payload = buildMonthExportPayload({ month: "2026-12", monthDays: [caseB], categories: DEFAULT_CATEGORIES, todayStr: TODAY });
   const html = renderMonthReportHtml(payload, [caseB]);
   assert.match(html, /class="companion-tag">伴随<\/span>/);
   assert.deepEqual(
@@ -7724,17 +7843,17 @@ test("Standalone companion starts bound visual gaps for `int` insertion and reso
   assert.equal(hit.segment, null);
   assert.deepEqual([hit.gap.startMin, hit.gap.endMin], [17 * 60 + 14, 17 * 60 + 36]);
   assert.ok(
-    day1.intGapAnchors.some((a) => a.startMin === 17 * 60 + 14 && a.endMin === 17 * 60 + 36),
-    "companion start 17:36 must create exact 17:14-17:36 gap anchor"
+    day1.intGapAnchors.some((a) => a.startMin === 17 * 60 + 14 && a.endMin === 18 * 60),
+    "decoupled companion does not split main-axis 17:14-18:00 gap anchor"
   );
 
-  // Clicking 17:14-17:36 inserts `int` right before `36+听歌`, dedupes on repeat click, and resolves strictly to 17:14-17:36
+  // Clicking 17:14-17:36 matches containing main anchor 17:14-18:00 via containment, inserts `int`, dedupes, and spans 17:14-18:00
   const ins1 = applyGapIntInsert(screenshotDoc, TODAY, hit.gap);
   assert.equal(ins1.blocked, false);
   assert.equal(ins1.alreadyExists, false);
   const lines1 = ins1.content.split("\n");
-  assert.equal(lines1[ins1.cursorLine], "17 .14编程  int  36+听歌");
-  assert.equal(lines1[ins1.cursorLine].slice(0, ins1.cursorCh), "17 .14编程  int");
+  assert.equal(lines1[ins1.cursorLine], "17 .14编程  36+听歌  int");
+  assert.equal(lines1[ins1.cursorLine].slice(0, ins1.cursorCh), "17 .14编程  36+听歌  int");
 
   const ins1Repeat = applyGapIntInsert(ins1.content, TODAY, hit.gap);
   assert.equal(ins1Repeat.blocked, false);
@@ -7750,20 +7869,17 @@ test("Standalone companion starts bound visual gaps for `int` insertion and reso
   const [filled1] = parseMultiDayLogs([{ date: TODAY, content: lines1.join("\n") }]);
   assert.equal(filled1.warnings.length, 0);
   const gapEv = filled1.events.find((e) => e.title === "刷手机" && e.startMinOfDay === 17 * 60 + 14);
-  assert.ok(gapEv && gapEv.isInterpolated && gapEv.endMinOfDay === 17 * 60 + 36 && gapEv.durationMin === 22);
+  assert.ok(gapEv && gapEv.isInterpolated && gapEv.endMinOfDay === 18 * 60 && gapEv.durationMin === 46);
   const musicEvs = filled1.events.filter((e) => e.title === "听歌");
   assert.deepEqual(
     musicEvs.map((e) => [e.startMinOfDay, e.endMinOfDay, e.isCompanion, e.effectiveDurationMin]),
-    [
-      [17 * 60 + 36, 18 * 60, false, 24],
-      [18 * 60, 19 * 60 + 49, true, 0],
-    ]
+    [[17 * 60 + 36, 19 * 60 + 49, true, 0]]
   );
   const hitAfter = resolveDayTimelinePointer(filled1, xAt1723, rows[1].barY + 10);
   assert.equal(hitAfter.gap, null);
   assert.equal(hitAfter.segment.title, "刷手机");
 
-  // 2) Writing `int` AFTER `36+听歌` still spans across companion to 18:00 (main overrides companion coloring)
+  // 2) Writing `int` AFTER `36+听歌` spans across companion to 18:00 (main overrides companion coloring)
   const afterCompDoc = diary([], [
     "16 15.21喝药:午后",
     "17 .14编程  36+听歌  int刷手机",
@@ -7776,25 +7892,19 @@ test("Standalone companion starts bound visual gaps for `int` insertion and reso
   assert.ok(spanEv && spanEv.startMinOfDay === 17 * 60 + 14 && spanEv.endMinOfDay === 18 * 60 && spanEv.durationMin === 46);
   assert.equal(afterCompDay.events.find((e) => e.title === "听歌").effectiveDurationMin, 0);
 
-  // 3) Closed standalone companion inside a main gap splits into two fillable blank gaps (08:10-08:20 & 08:30-08:50)
+  // 3) Closed standalone companion inside a main gap still allows containment match on either visual gap beside it
   const splitDoc = diary([], ["08 00.10早饭  20.30+听歌  50.55出门"]);
   const splitLeft = applyGapIntInsert(splitDoc, TODAY, { startMin: 8 * 60 + 10, endMin: 8 * 60 + 20 });
   assert.equal(splitLeft.blocked, false);
-  assert.equal(splitLeft.content.split("\n")[splitLeft.cursorLine], "08 00.10早饭  int  20.30+听歌  50.55出门");
-  const withLeft = splitLeft.content.replace("08 00.10早饭  int  20.30+听歌", "08 00.10早饭  int甲  20.30+听歌");
-  const splitRight = applyGapIntInsert(withLeft, TODAY, { startMin: 8 * 60 + 30, endMin: 8 * 60 + 50 });
-  assert.equal(splitRight.blocked, false);
-  assert.equal(splitRight.content.split("\n")[splitRight.cursorLine], "08 00.10早饭  int甲  20.30+听歌  int  50.55出门");
-  const withBoth = splitRight.content.replace("20.30+听歌  int  50.55出门", "20.30+听歌  int乙  50.55出门");
-  const [bothDay] = parseMultiDayLogs([{ date: TODAY, content: withBoth }]);
+  assert.equal(splitLeft.content.split("\n")[splitLeft.cursorLine], "08 00.10早饭  20.30+听歌  int  50.55出门");
+  const withFull = splitLeft.content.replace("20.30+听歌  int  50.55出门", "20.30+听歌  int甲  50.55出门");
+  const [bothDay] = parseMultiDayLogs([{ date: TODAY, content: withFull }]);
   assert.equal(bothDay.warnings.length, 0);
   assert.deepEqual(
     bothDay.dayBarSegments.map((s) => [s.title, s.startLabel, s.endLabel]),
     [
       ["早饭", "08:00", "08:10"],
-      ["甲", "08:10", "08:20"],
-      ["听歌", "08:20", "08:30"],
-      ["乙", "08:30", "08:50"],
+      ["甲", "08:10", "08:50"],
       ["出门", "08:50", "08:55"],
     ]
   );
@@ -7816,7 +7926,7 @@ test("Standalone companion starts bound visual gaps for `int` insertion and reso
   ]);
   assert.equal(crossFilled.warnings.length, 0);
   const restEv = crossFilled.events.find((e) => e.title === "休息");
-  assert.ok(restEv && restEv.startMinOfDay === 16 * 60 + 50 && restEv.endMinOfDay === 17 * 60 + 36);
+  assert.ok(restEv && restEv.startMinOfDay === 16 * 60 + 50 && restEv.endMinOfDay === 18 * 60);
 
   // 5) Guards: companion closing during active `int`, retroactive companion before `int`, and companion during open main event
   const [closeDuringInt] = parseMultiDayLogs([
@@ -7839,13 +7949,13 @@ test("Standalone companion starts bound visual gaps for `int` insertion and reso
   assert.equal(duringOpen.intGapAnchors.length, 0);
 
   // 6) Plugin end-to-end insertGapIntForDate inserts `int` cleanly on the screenshot case
-  const { plugin, note, leaf, records } = await mockJournal(t);
+  const { plugin, note, leaf, records } = await mockJournal(t, false, undefined, { source: true });
   const file = note(plugin.todayPaths(TODAY).diary, screenshotDoc);
   const ok = await plugin.insertGapIntForDate(TODAY, hit.gap, { skipViewRefresh: true });
   assert.equal(ok, true);
-  assert.match(records.get(file.path).content, /17 \.14编程  int  36\+听歌/);
+  assert.match(records.get(file.path).content, /17 \.14编程  36\+听歌  int/);
   const cur = leaf.view.editor.getCursor();
-  assert.equal(leaf.view.editor.getValue().split("\n")[cur.line].slice(0, cur.ch), "17 .14编程  int");
+  assert.equal(leaf.view.editor.getValue().split("\n")[cur.line].slice(0, cur.ch), "17 .14编程  36+听歌  int");
 });
 
 test("Weekly sleep combo SVG: dual-layer bars, dynamic midnight-spanning clock axis, missing-day breaks & pointer hit", () => {
@@ -8175,13 +8285,7 @@ test("Expandable category breakdown and monthly topEvents sub-item hierarchy mat
       ].join("\n"),
     },
   ];
-  const breakdownCats = [
-    { id: "core", name: "工作学习", color: "#3B82B8", keywords: ["Agent", "编程"] },
-    { id: "outdoor", name: "运动户外", color: "#46B5A4", keywords: ["散步", "跑步"] },
-    { id: "social", name: "社交互动", color: "#E09145", keywords: ["约饭"] },
-    { id: "browse", name: "休闲娱乐", color: "#C4639A", keywords: ["听歌"] },
-  ];
-  const parsed = enrichDaysWithCategories(parseMultiDayLogs(docs), breakdownCats);
+  const parsed = enrichDaysWithCategories(parseMultiDayLogs(docs), DEFAULT_CATEGORIES);
   const donut = buildCoverageDonut(parsed, 2);
   const breakdown = buildCategoryBreakdown(parsed);
 
@@ -8229,7 +8333,7 @@ test("Expandable category breakdown and monthly topEvents sub-item hierarchy mat
   assert.deepEqual(socialItems.map((i) => [i.title, i.minutes]), [["约饭", 20]]);
 
   // aggregateRange topEvents carries sorted subEvents (including dual slash sub-projects)
-  const agg = aggregateRange(parsed, breakdownCats);
+  const agg = aggregateRange(parsed, DEFAULT_CATEGORIES);
   const agentTop = agg.topEvents.find((e) => e.title === "Agent" && e.categoryId === "core");
   assert.ok(agentTop);
   assert.equal(agentTop.minutes, 105);
@@ -8278,10 +8382,7 @@ test("整点排序与计划同步保留同分钟起止、独立伴随前的隐�
     [diary([], ["08 15吃饭  .15"]), "吃饭", 0],
     [diary([], ["08 15+听歌  .15+"]), "听歌", 0],
     [diary([], ["08 15.15喝药  .15打卡"]), "打卡", 0],
-    [diary([], ["08 50.55洗漱", "09 .10吃饭  00.15+喝茶"]), "吃饭", 15],
-    [diary([], ["08 50.55洗漱", "09 .10吃饭  00.05+喝茶"]), "吃饭", 15],
     [diary([], ["08 10  .30茶  15.20+听歌"]), "茶", 20],
-    [diary([], ["08 00.10读书  int工作  30.40茶  15.20+听歌"]), "工作", 20],
   ];
   for (const [content, title, minutes] of cases) {
     const [day] = parseMultiDayLogs([{ date: TODAY, content }]);
@@ -8289,6 +8390,19 @@ test("整点排序与计划同步保留同分钟起止、独立伴随前的隐�
     assert.equal(day.events.find((ev) => ev.title === title)?.durationMin, minutes, content);
     assert.equal(sortTimelineHourLines(content, TODAY).content, content);
     assert.equal(reconcilePlans(content, TODAY, planSnapshot(content, TODAY)).content, content);
+  }
+  // Decoupled companions can safely reorder by minute without altering main-axis implicit ranges or int endpoints
+  for (const [content, expected, title, minutes] of [
+    [diary([], ["08 50.55洗漱", "09 .10吃饭  00.15+喝茶"]), diary([], ["08 50.55洗漱", "09 00.15+喝茶  .10吃饭"]), "吃饭", 15],
+    [diary([], ["08 50.55洗漱", "09 .10吃饭  00.05+喝茶"]), diary([], ["08 50.55洗漱", "09 00.05+喝茶  .10吃饭"]), "吃饭", 15],
+    [diary([], ["08 00.10读书  int工作  30.40茶  15.20+听歌"]), diary([], ["08 00.10读书  int工作  15.20+听歌  30.40茶"]), "工作", 20],
+  ]) {
+    const sorted = sortTimelineHourLines(content, TODAY).content;
+    assert.equal(sorted, expected);
+    assert.equal(sortTimelineHourLines(sorted, TODAY).content, sorted);
+    const [day] = parseMultiDayLogs([{ date: TODAY, content: sorted }]);
+    assert.deepEqual(day.warnings, [], sorted);
+    assert.equal(day.events.find((ev) => ev.title === title)?.durationMin, minutes, sorted);
   }
 });
 
@@ -8361,7 +8475,7 @@ test("双子原题和主项目按明细拆分计次搜索，子项按份额搜�
     "08 00.10复盘:12/28  10.20看病:3/15复查  20.30读书:1/2",
     "09 00.30电脑:论文/代码00.30  35.50电脑:论文/代码",
   ]);
-  const days = enrichDaysWithCategories(parseMultiDayLogs([{ date: TODAY, content }]), TEST_CATEGORIES);
+  const days = enrichDaysWithCategories(parseMultiDayLogs([{ date: TODAY, content }]), DEFAULT_CATEGORIES);
   assert.deepEqual(days[0].events.slice(0, 3).map((e) => e.title), ["复盘:12/28", "看病:3/15复查", "读书:1/2"]);
   for (const [query, count, mins] of [["电脑:论文/代码", 4, 45], ["电脑", 4, 45], ["论文", 2, 22], ["代码", 2, 23]]) {
     const { results, eventStats } = searchDiaries(days, { query });
@@ -8391,30 +8505,33 @@ test("时间戳跳过属性区和时间轴之间的空行及无属性区的首�
   }
 });
 
-test("时间戳避开反引号和波浪线代码围栏，未闭合时落在围栏前", () => {
+test("时间戳避开反引号和波浪线代码围栏，未闭合时落在围栏前，已闭合时落正文末尾", () => {
   for (const marker of ["```", "~~~"]) {
     for (const closed of [true, false]) {
       const code = [marker + "js", "2359", marker.slice(1), "示例"];
       if (closed) code.push(marker + marker[0]);
       const text = diary([], ["08 10.20读书"], ["正文", ...code, "尾行"]);
       const opening = text.split("\n").indexOf(code[0]);
-      for (const line of [opening, opening + 1, opening + code.length - 1, ...(!closed ? [0] : [])]) {
+      for (const line of [opening, opening + 1, opening + code.length - 1, 0]) {
         const result = applyBodyTimestamp(text, { line, ch: 0 }, at(12, 37));
         const updated = applyTextEdits(text, result.edits);
         const expected = text.split("\n");
-        expected.splice(closed ? opening + code.length : opening, 0, "1237");
+        expected.splice(closed ? expected.length : opening, 0, "1237");
         assert.equal(updated, expected.join("\n"));
         assert.equal(expected[result.cursorLine], "1237");
         assert.equal(parseMultiDayLogs([{ date: TODAY, content: updated }])[0].latestBodyMin, 757);
       }
     }
+    const endsWithClosedFence = diary([], ["08 10.20读书"], ["正文", marker + "js", "2359", marker]);
+    const endFenceRes = applyBodyTimestamp(endsWithClosedFence, { line: 0, ch: 0 }, at(12, 37));
+    assert.equal(applyTextEdits(endsWithClosedFence, endFenceRes.edits), endsWithClosedFence + "\n1237");
   }
 });
 
 test("子事项同分钟具名优先于次数，旧内联别名不读原型链", () => {
   const content = diary([], ["08 00.10读书 10.20读书 20.40读书:小说"]);
-  const days = enrichDaysWithCategories(parseMultiDayLogs([{ date: TODAY, content }]), TEST_CATEGORIES);
-  const ranking = aggregateRange(days, TEST_CATEGORIES).topEvents;
+  const days = enrichDaysWithCategories(parseMultiDayLogs([{ date: TODAY, content }]), DEFAULT_CATEGORIES);
+  const ranking = aggregateRange(days, DEFAULT_CATEGORIES).topEvents;
   const breakdown = [...buildCategoryBreakdown(days).values()].flat();
   for (const list of [ranking, breakdown]) {
     const subs = list.find((entry) => entry.title === "读书").subEvents;
@@ -8422,9 +8539,9 @@ test("子事项同分钟具名优先于次数，旧内联别名不读原型链",
       [["小说", 20, 1], ["（无子事项）", 20, 2]]);
   }
   for (const tag of ["constructor", "toString", "__proto__"]) {
-    assert.equal(classifyEventTitle("陌生事项", tag, TEST_CATEGORIES).id, "unclassified");
+    assert.equal(classifyEventTitle("陌生事项", tag, DEFAULT_CATEGORIES).id, "unclassified");
   }
-  assert.equal(classifyEventTitle("陌生事项", "户外活动", [...TEST_CATEGORIES, { id: "outdoor", name: "运动户外", color: "#46B5A4", keywords: [] }]).id, "outdoor");
+  assert.equal(classifyEventTitle("陌生事项", "户外活动", DEFAULT_CATEGORIES).id, "unclassified");
 });
 
 test("终审：同分钟追加结束点可修复，跨小时双子中点和正常同分钟配对保持原样", () => {
@@ -8527,18 +8644,19 @@ test("终审：同题无计划待办延迟勾选前后保留下午提醒，独�
   }
 });
 
-test("终审：双子伴随共享原始起止和同刻顺序，后起事项不能抢走后半段", () => {
+test("终审：双子伴随共享原始起止，栈式图层按写入先后后写压先写", () => {
   const parse = (hour) => parseMultiDayLogs([{ date: TODAY, content: diary([], [hour]) }])[0];
   const day = parse("08 00.40+跑步:慢跑/冲刺  10.30+听歌");
   assert.deepEqual(day.warnings, []);
   assert.deepEqual(day.dayBarSegments.map((s) => [s.title, s.startLabel, s.endLabel, s.durationMin]), [
-    ["跑步:慢跑", "08:00", "08:20", 20], ["跑步:冲刺", "08:20", "08:40", 20],
+    ["跑步:慢跑", "08:00", "08:10", 10], ["听歌", "08:10", "08:30", 20], ["跑步:冲刺", "08:30", "08:40", 10],
   ]);
-  assert.deepEqual(day.events.map((ev) => [ev.title, ev.effectiveDurationMin]),
-    [["跑步:慢跑", 20], ["听歌", 0], ["跑步:冲刺", 20]]);
+  assert.deepEqual(day.events.map((ev) => [ev.title, ev.effectiveDurationMin]), [
+    ["跑步:慢跑", 10], ["听歌", 20], ["跑步:慢跑", 0], ["跑步:冲刺", 0], ["跑步:冲刺", 10],
+  ]);
   for (const [hour, titles] of [
-    ["08 00.40+听歌  00.40+跑步:慢跑/冲刺", ["听歌"]],
-    ["08 00.40+跑步:慢跑/冲刺  00.40+听歌", ["跑步:慢跑", "跑步:冲刺"]],
+    ["08 00.40+听歌  00.40+跑步:慢跑/冲刺", ["跑步:慢跑", "跑步:冲刺"]],
+    ["08 00.40+跑步:慢跑/冲刺  00.40+听歌", ["听歌"]],
   ]) {
     assert.deepEqual(parse(hour).dayBarSegments.map((s) => s.title), titles);
   }
@@ -8548,21 +8666,21 @@ test("终审：伴随事项仅被覆盖部分标「伴随」，未覆盖部分�
   // 1) 纯独立伴随（无任何覆盖）：无伴随标签，统计上与主事项完全平等
   const [solo] = enrichDaysWithCategories(
     parseMultiDayLogs([{ date: TODAY, content: diary([], ["08 10.40+听播客"]) }]),
-    TEST_CATEGORIES
+    DEFAULT_CATEGORIES
   );
   assert.deepEqual(solo.warnings, []);
   assert.deepEqual(
     solo.events.map((e) => [e.title, e.startLabel, e.endLabel, e.durationMin, e.effectiveDurationMin, Boolean(e.isCompanion)]),
     [["听播客", "08:10", "08:40", 30, 30, false]]
   );
-  const soloAgg = aggregateRange([solo], TEST_CATEGORIES);
+  const soloAgg = aggregateRange([solo], DEFAULT_CATEGORIES);
   assert.equal(soloAgg.totalMinutes, 30);
   assert.equal(soloAgg.categorySummary[0].count, 1);
 
   // 2) 中间被覆盖的伴随 + 同名待办：拆成 3 段但逻辑待办仅消费 1 次
   const [splitDay] = enrichDaysWithCategories(
     parseMultiDayLogs([{ date: TODAY, content: diary(["- [ ] 听播客", "- [ ] 听播客"], ["08 10.50+听播客  20.40编程"]) }]),
-    TEST_CATEGORIES
+    DEFAULT_CATEGORIES
   );
   assert.deepEqual(
     splitDay.events.map((e) => [e.title, e.startLabel, e.endLabel, e.durationMin, e.effectiveDurationMin, Boolean(e.isCompanion)]),
@@ -8594,7 +8712,7 @@ test("终审：伴随事项仅被覆盖部分标「伴随」，未覆盖部分�
   assert.equal(searchPod.results[0].matchedCompanionMinutes, 20);
 });
 
-test("终审：列表内缩进围栏保护正文时间戳，头部跳转至栏外末行", () => {
+test("终审：列表内缩进围栏保护正文时间戳，无论光标在哪均追加至正文末行", () => {
   for (const marker of ["```", "~~~"]) {
     for (const prefix of ["- ", "* ", "+ ", "1. ", "12) ", "  - "]) {
       const indent = " ".repeat(prefix.length);
@@ -8608,7 +8726,7 @@ test("终审：列表内缩进围栏保护正文时间戳，头部跳转至栏�
       assert.equal(latest(updated), 997);
       const inside = content.split("\n").indexOf(code[1]);
       const local = applyBodyTimestamp(content, { line: inside, ch: 1 }, at(16, 37));
-      assert.equal(applyTextEdits(content, local.edits), content.replace("\n\n1520", "\n1637\n\n1520"));
+      assert.equal(applyTextEdits(content, local.edits), content + "\n1637");
     }
   }
 });
@@ -8656,4 +8774,4136 @@ test("待办删除线统一对齐装饰与取消框矢量居中样式", async (t
   assert.match(css, /\.tj-task-crossed input\.task-list-item-checkbox::after,\s*\.tj-task-crossed input\.task-list-item-checkbox:checked::after\s*\{[^}]*mask-image:\s*url\("data:image\/svg\+xml/s);
   assert.match(css, /\.tj-task-crossed input\.task-list-item-checkbox::after,\s*\.tj-task-crossed input\.task-list-item-checkbox:checked::after\s*\{[^}]*mask-position:\s*center;/s);
   assert.doesNotMatch(css, /\.tj-task-crossed input\.task-list-item-checkbox::after[^}]*content:\s*"✕"/s);
+});
+
+// Module A exercises current source even before a distributable is built.
+function loadTimelineSource(file, { fakeRequire, fakeWindow } = mockPluginHost()) {
+  const load = (name) => {
+    const absolute = path.join(ROOT, "src", "plugin", name);
+    const mod = { exports: {} };
+    const local = createRequire(absolute);
+    new Function("require", "module", "window", fs.readFileSync(absolute, "utf8"))(
+      (id) => id.startsWith("./") ? load(id) : id.startsWith("../") ? local(id) : fakeRequire(id), mod, fakeWindow
+    );
+    return mod.exports;
+  };
+  return load(file);
+}
+
+const syncCategory = (word) => ({ id: "custom", name: "示例", color: "#336699", keywords: word ? [word] : [] });
+const sharedDict = (ms, word) => JSON.stringify({
+  schemaVersion: 1, updatedAt: new Date(ms).toISOString(), updatedAtMs: ms, categories: [syncCategory(word)],
+});
+
+test("未编辑内置默认词典不抢时间戳，晚到自定义词典必拉取", () => {
+  const local = { categories: DEFAULT_CATEGORIES, categoriesUpdatedAtMs: 0 };
+  const remoteText = planCategorySync(
+    { categories: [{ ...DEFAULT_CATEGORIES[0], keywords: ["CUSTOM_ONLY"] }], categoriesUpdatedAtMs: 0 },
+    null,
+    1
+  ).text;
+  const seeded = planCategorySync(local, null, 2);
+  assert.equal(seeded.action, "push");
+  assert.equal(seeded.updatedAtMs, 0);
+  assert.equal(JSON.parse(seeded.text).updatedAtMs, 0);
+  assert.equal(planCategorySync(local, remoteText, 2).action, "pull");
+  const afterSeed = { ...local, categoriesUpdatedAtMs: seeded.updatedAtMs };
+  const afterLateRemote = planCategorySync(afterSeed, remoteText, 3);
+  assert.equal(afterLateRemote.action, "pull");
+  assert.equal(afterLateRemote.categories[0].keywords[0], "CUSTOM_ONLY");
+});
+
+test("分类词典决策区分损坏、缺失、空白默认、旧版迁移及同版本回声", () => {
+  const local = { categories: [syncCategory("原词")], categoriesUpdatedAtMs: 20 };
+  for (const text of ["", "{", "null", "[]", ...[
+    { schemaVersion: 2 }, { categories: [] }, { categories: {} }, { categories: [null] },
+    { categories: [syncCategory("部分"), {}] }, { categories: [{ ...syncCategory(""), keywords: [1] }] },
+    { categories: [{ ...syncCategory(""), color: "invalid" }] }, { updatedAtMs: -1 }, { updatedAtMs: "30" },
+  ].map((bad) => JSON.stringify({ ...JSON.parse(sharedDict(30, "错误")), ...bad }))]) {
+    assert.equal(planCategorySync(local, text, 40), null);
+  }
+  assert.equal(planCategorySync(local, sharedDict(20, "同时间戳"), 40), null);
+  assert.equal(planCategorySync(local, sharedDict(10, "旧词"), 40).action, "push");
+  assert.equal(planCategorySync(local, sharedDict(30, "新词"), 40).action, "pull");
+  const fresh = { categories: DEFAULT_CATEGORIES };
+  assert.equal(planCategorySync(fresh, null, 40)?.action ?? null, "push");
+  assert.equal(planCategorySync(fresh, null, 40)?.updatedAtMs, 0);
+  assert.equal(planCategorySync({ categories: [syncCategory("")] }, null, 40).action, "push");
+  const legacy = JSON.stringify({ schemaVersion: 1, updatedAtMs: 0,
+    categories: [{ id: "core", name: "专注投入", keywords: ["  示例  "], color: "#336699" }] });
+  assert.deepEqual(planCategorySync(fresh, legacy, 40).categories.map((cat) => [cat.id, cat.keywords]),
+    [["core", ["示例"]], ["play", []]]);
+});
+
+test("分类词典首次升级写入受保护目录，修改词条和配色会更新版本，普通设置不触发同步", async (t) => {
+  const env = await mockJournal(t, true, undefined, { source: true,
+    initialData: { categories: [syncCategory("原词")] } });
+  const { plugin, creates, writes, records } = env;
+  const raw = () => records.get(CATEGORY_DICT_PATH).content;
+  assert.equal(CATEGORY_DICT_PATH, "屏幕时间/categories-dict.json");
+  assert.equal(isProtectedFreeZonePath(CATEGORY_DICT_PATH), true);
+  assert.equal(plugin.settings.categoriesUpdatedAtMs, 0);
+  await env.layoutReadyCallbacks[0]();
+  await plugin.categorySync.pending;
+  assert.ok(records.has("屏幕时间"));
+  assert.deepEqual(creates, [CATEGORY_DICT_PATH]);
+  assert.deepEqual(writes, []);
+  let ms = plugin.savedData.categoriesUpdatedAtMs;
+  assert.ok(ms > 0);
+  assert.deepEqual(JSON.parse(raw()), JSON.parse(sharedDict(ms, "原词")));
+  assert.doesNotMatch(raw(), /^\uFEFF|\r/);
+  plugin.settings.quietStart = "21:30";
+  await plugin.saveSettings();
+  assert.equal(plugin.savedData.categoriesUpdatedAtMs, ms);
+  assert.deepEqual(writes, []);
+  const process = env.app.vault.process;
+  env.app.vault.process = async (file, transform) => {
+    assert.equal(plugin.savedData.categoriesUpdatedAtMs, plugin.settings.categoriesUpdatedAtMs);
+    return process(file, transform);
+  };
+  for (const edit of [
+    () => plugin.classifyTitlePermanently("custom", "新增"),
+    () => plugin.unclassifyTitlePermanently("原词"),
+    () => { plugin.settings.categories[0].color = "#445566"; return plugin.saveSettings({ skipViewRefresh: true }); },
+    () => { plugin.settings.categories[0].name = "改名"; return plugin.saveSettings(); },
+    () => { plugin.settings.categories.push({ ...syncCategory(""), id: "second" }); return plugin.saveSettings(); },
+    () => { plugin.settings.categories.pop(); return plugin.saveSettings(); },
+  ]) {
+    const count = writes.length;
+    await edit();
+    await plugin.categorySync.pending;
+    const remote = JSON.parse(raw());
+    assert.ok(remote.updatedAtMs > ms);
+    assert.equal(remote.updatedAtMs, plugin.savedData.categoriesUpdatedAtMs);
+    assert.deepEqual(remote.categories, plugin.savedData.categories);
+    assert.equal(writes.length, count + 1);
+    ms = remote.updatedAtMs;
+  }
+  assert.deepEqual(JSON.parse(raw()).categories[0].keywords, ["新增"]);
+});
+
+test("分类词典启动和外部 create/modify 热更新只保存本地、刷新统计和编辑器，损坏文件不覆盖", async (t) => {
+  const env = await mockJournal(t, true, undefined, { source: true });
+  const { plugin, records, note, writes, creates, vaultEvents, leaf, notices } = env;
+  let decorations = 0;
+  leaf.view.editor = { cm: { dispatch: () => decorations++ } };
+  const file = note(CATEGORY_DICT_PATH, sharedDict(1, "首次"));
+  await env.layoutReadyCallbacks[0]();
+  assert.deepEqual(plugin.savedData.categories, [syncCategory("首次")]);
+  assert.equal(plugin.savedData.categoriesUpdatedAtMs, 1);
+  assert.equal(plugin._pendingRefreshKind, "all");
+  for (const [event, ms] of [["create", 2], ["modify", 3]]) {
+    records.get(file.path).content = sharedDict(ms, event);
+    await vaultEvents.get(event)(file);
+    await vaultEvents.get("modify")(file);
+    assert.deepEqual(plugin.savedData.categories, [syncCategory(event)]);
+    assert.equal(plugin.savedData.categoriesUpdatedAtMs, ms);
+    assert.equal(decorations, ms);
+  }
+  for (const text of ["{", '{"schemaVersion":1,"updatedAtMs":4,"categories":[]}']) {
+    records.get(file.path).content = text;
+    await vaultEvents.get("modify")(file);
+    assert.equal(records.get(file.path).content, text);
+    assert.deepEqual(plugin.settings.categories, [syncCategory("modify")]);
+    assert.equal(plugin.savedData.categoriesUpdatedAtMs, 3);
+  }
+  assert.deepEqual([creates, writes, notices], [[], [], []]);
+});
+
+test("分类词典连续到达的版本不会因前一次拉取改了本地时间戳而漏读", async (t) => {
+  const env = await mockJournal(t, true, undefined, { source: true });
+  const { app, plugin, note, records, vaultEvents, writes } = env;
+  const file = note(CATEGORY_DICT_PATH, sharedDict(1, "第一版"));
+  const read = app.vault.read;
+  let second;
+  app.vault.read = async (file) => {
+    const first = await read(file);
+    app.vault.read = read;
+    records.get(file.path).content = sharedDict(2, "第二版");
+    second = vaultEvents.get("modify")(file);
+    return first;
+  };
+  await vaultEvents.get("create")(file);
+  await second;
+  assert.deepEqual(plugin.savedData.categories, [syncCategory("第二版")]);
+  assert.equal(plugin.savedData.categoriesUpdatedAtMs, 2);
+  assert.deepEqual(writes, []);
+});
+
+test("分类词典本地较新时回写一次，写前到达的更高版本优先", async (t) => {
+  const env = await mockJournal(t, true, undefined, { source: true,
+    initialData: { categories: [syncCategory("本地")], categoriesUpdatedAtMs: 30 } });
+  const { plugin, records, note, writes, vaultEvents, app } = env;
+  const file = note(CATEGORY_DICT_PATH, sharedDict(20, "旧词"));
+  await env.layoutReadyCallbacks[0]();
+  await plugin.categorySync.pending;
+  assert.deepEqual(JSON.parse(records.get(file.path).content), JSON.parse(sharedDict(30, "本地")));
+  records.get(file.path).content = sharedDict(10, "旧词");
+  const process = app.vault.process;
+  app.vault.process = (file, transform) => {
+    records.get(file.path).content = sharedDict(40, "刚到达");
+    return process(file, transform);
+  };
+  await vaultEvents.get("modify")(file);
+  await plugin.categorySync.pending;
+  assert.deepEqual(plugin.savedData.categories, [syncCategory("刚到达")]);
+  assert.deepEqual(writes, [CATEGORY_DICT_PATH]);
+});
+
+test("分类词典真实文件冒烟：A 新增，B 首次读取，继续通过 fs.watch 热更新且无反向写入", { timeout: 5000 }, async (t) => {
+  const root = makeProjectTempDir(t, "category-sync-");
+  const shared = path.join(root, CATEGORY_DICT_PATH);
+  const writes = [];
+  const device = (id) => {
+    const local = path.join(root, id, "data.json");
+    fs.mkdirSync(path.dirname(local));
+    const settings = { categories: [syncCategory("")], categoriesUpdatedAtMs: 0 };
+    let notify;
+    const refreshed = new Promise((resolve) => { notify = resolve; });
+    const sync = new CategoryDictionarySync(settings, {
+      persist: (value) => writeUtf8Atomic(local, JSON.stringify(value)),
+      read: () => fs.existsSync(shared) ? fs.readFileSync(shared, "utf8") : null,
+      write: (content, expected) => {
+        fs.mkdirSync(path.dirname(shared), { recursive: true });
+        if (expected === null) fs.writeFileSync(shared, content, { flag: "wx" });
+        else {
+          assert.equal(fs.readFileSync(shared, "utf8"), expected);
+          writeUtf8Atomic(shared, content);
+        }
+        writes.push(id);
+        return true;
+      },
+      refresh: () => { if (settings.categories[0].keywords.includes("第二次")) notify(); },
+    });
+    return { settings, sync, refreshed, saved: () => JSON.parse(fs.readFileSync(local, "utf8")) };
+  };
+  const a = device("A");
+  const b = device("B");
+  const add = (word) => {
+    a.settings.categories = addKeywordPermanently(a.settings.categories, "custom", word);
+    return a.sync.save();
+  };
+  await add("第一次");
+  await b.sync.sync();
+  assert.deepEqual(b.saved(), a.saved());
+  assert.deepEqual(b.saved().categories[0].keywords, ["第一次"]);
+  const watcher = fs.watch(path.dirname(shared), (_event, name) => {
+    if (name === path.basename(shared)) {
+      void a.sync.sync();
+      void b.sync.sync();
+    }
+  });
+  try {
+    await add("第二次");
+    await b.refreshed;
+    await Promise.all([a.sync.pending, b.sync.pending]);
+    assert.deepEqual(b.saved(), a.saved());
+    assert.deepEqual(b.saved().categories[0].keywords, ["第一次", "第二次"]);
+    assert.deepEqual(writes, ["A", "A"]);
+    const bytes = fs.readFileSync(shared);
+    assert.equal(bytes.includes(13), false);
+    assert.equal(bytes[0], 123);
+    assert.deepEqual(JSON.parse(bytes).categories, b.saved().categories);
+    t.diagnostic("A 写共享文件 2 次，B 写共享文件 0 次，B 本地保留 2 个关键词");
+  } finally {
+    watcher.close();
+  }
+});
+
+const minuteCats = [
+  { id: "walk", name: "运动户外", color: "#555555", keywords: [] },
+  { id: "book", name: "阅读", color: "#444444", keywords: ["读书"] },
+  { id: "other", name: "其他活动", color: "#333333", keywords: [] },
+];
+
+test("分钟构成静默剥离旧 #标签仅按词典归类，序号与偏差仅作用于对应边界", () => {
+  const content = diary([], [
+    "08 00.50{散步#运动户外15m/读书20m}1)05.30",
+    "09 00.40{学习:算法30m/散步#运动户外10m}#其他活动",
+  ]);
+  const [day] = enrichDaysWithCategories(parseMultiDayLogs([{ date: TODAY, content }]), minuteCats);
+  assert.deepEqual(day.warnings, []);
+  assert.deepEqual(day.events.map((e) => [e.title, e.durationMin, e.categoryId, e.linkMarker, e.planStartDelta, e.planEndDelta]), [
+    ["散步", 15, "unclassified", "1)", -5, null], ["读书", 20, "book", "1)", null, 20],
+    ["学习:算法", 30, "unclassified", null, null, null], ["散步", 10, "unclassified", null, null, null],
+  ]);
+  assert.equal(aggregateRange([day], minuteCats).totalMinutes, 75);
+  assert.equal(searchDiaries([day], { query: "散步" }).eventStats.totalCount, 2);
+  assert.equal(searchDiaries([day], { query: "散步" }).eventStats.totalMinutes, 25);
+  assert.equal(searchDiaries([day], { query: "学习:算法" }).eventStats.totalMinutes, 30);
+  assert.equal(searchDiaries([day], { query: "{学习" }).results.length, 0);
+  for (const raw of ["{甲0m}", "{甲/乙5m}", "{甲+乙5m}", "{甲 乙5m}", "{甲2m/}", "{甲2m/乙-5m}尾"]) {
+    assert.equal(parseEventToken("00.20" + raw, 8).kind, "warning");
+  }
+});
+
+test("分钟构成超时只截尾且不消费被截去的待办，留白保留主段边界与伴随有效分钟", () => {
+  const content = diary(["- [ ] 未执行 0820 (T"], [
+    "08 00.20{甲15m/乙10m/未执行5m}",
+    "09 00.50{散步15m/读书20m}+听歌 .55喝水",
+    "10 00.50+{听课40m/休息10m} 10.30工作",
+  ]);
+  const [day] = parseMultiDayLogs([{ date: TODAY, content }]);
+  assert.equal(day.warnings.length, 1);
+  assert.match(day.warnings[0].reason, /30.*超过.*20.*截断/);
+  assert.deepEqual(day.events.slice(0, 2).map((e) => [e.title, e.durationMin, e.endLabel]),
+    [["甲", 15, "08:15"], ["乙", 5, "08:20"]]);
+  assert.deepEqual(collectTodayTodoReminders(content, TODAY).items.map((i) => i.title), ["未执行"]);
+  assert.match(reconcilePlans(content, TODAY).content, /未执行20/);
+  assert.equal(day.events.find((e) => e.title === "喝水").durationMin, 5);
+  for (const [query, minutes, effective, covered] of [["听歌", 50, 15, 35], ["听课", 40, 20, 20]]) {
+    const { eventStats, results } = searchDiaries([day], { query });
+    assert.deepEqual([eventStats.totalCount, eventStats.totalMinutes, eventStats.totalEffectiveMinutes,
+      eventStats.totalCompanionMinutes, eventStats.maxSingleMin, eventStats.monthlyDist[0].count,
+      results[0].matchedEventCount], [1, minutes, effective, covered, minutes, 1, 1]);
+  }
+  const stats = aggregateRange(enrichDaysWithCategories([day], minuteCats), minuteCats);
+  assert.equal(stats.allEvents.find((ev) => ev.title === "听课").count, 1);
+  const tasks = ["- [ ] 听课", "- [ ] 听课", "- [ ] 休息"];
+  const before = diary(tasks, ["10"]);
+  const after = diary(tasks, ["10 00.50+{听课40m/休息10m} 10.30工作"]);
+  const done = reconcileTodoAutoComplete(after, TODAY, todoCompletionSnapshot(before, TODAY));
+  assert.equal((done.content.match(/\[x\] 听课/g) || []).length, 1);
+  assert.match(done.content, /\[x\] 休息/);
+});
+
+test("分钟构成在编辑与阅读视图逐字符对齐，排序不损坏计划或留白", () => {
+  const { createTimelineEditorExtension, decorateReadingParagraph } = loadTimelineSource("editor.js");
+  const line = "08 00.40{散步#运动户外15m/学习:算法20m}1)05.30#其他活动+读书";
+  const content = diary([], [line]);
+  const plugin = { editorExtension: createTimelineEditorExtension(() => minuteCats) };
+  const cm = timelineDecorations(plugin, content).filter((r) => r.to > r.from)
+    .map((r) => [r.decoration.class, content.slice(r.from, r.to)]);
+  const idx = content.split("\n").indexOf(line);
+  const reading = [];
+  decorateReadingParagraph({
+    textContent: line, empty() {}, addClass() {},
+    createDiv: () => ({
+      appendText: (text) => reading.push(["", text]),
+      createSpan: ({ cls, text }) => reading.push([cls, text]),
+    }),
+  }, minuteCats, { text: content, lineStart: idx, lineEnd: idx });
+  assert.equal(reading.map(([, text]) => text).join(""), line);
+  assert.deepEqual(cm, reading.filter(([cls]) => cls));
+  assert.deepEqual(cm.map(([, text]) => text),
+    ["08", "00.40", "散步", "#运动户外", "15m", "学习", "20m", "1)", "05.30", "#其他活动", "+", "读书"]);
+  assert.equal(cm.filter(([cls]) => cls === "tj-title-classified").length, 1);
+  const unordered = diary([], [line.replace("08 ", "08 45.50甲  ")]);
+  const sorted = sortTimelineHourLines(unordered, TODAY).content;
+  assert.equal(sorted, diary([], [line + "  45.50甲"]));
+  assert.equal(sortTimelineHourLines(sorted, TODAY).content, sorted);
+});
+
+test("分钟构成按完整分项打勾和停提醒，屏幕时间目录在主插件、CLI 与安卓脚本中均被排除", (t) => {
+  const tasks = ["- [ ] 散步1)0805 (T", "- [ ] 学习:算法1)0815 (T", "- [ ] 学习 0815 (T", "- [ ] 写字 0815 (T"];
+  const before = diary(tasks, ["08"]);
+  const content = diary(tasks, ["08 00.50{散步#运动户外15m/学习:算法20m}1)05.30+听歌"]);
+  const done = reconcileTodoAutoComplete(content, TODAY, todoCompletionSnapshot(before, TODAY));
+  assert.equal(done.content, content.replace("[ ] 散步", "[x] 散步").replace("[ ] 学习:", "[x] 学习:"));
+  const unmarked = diary(["- [ ] 散步", "- [ ] 读书"], ["08 00.40{散步15m/读书20m}"]);
+  assert.equal((reconcileTodoAutoComplete(unmarked, TODAY, todoCompletionSnapshot(unmarked.split("00.40")[0], TODAY))
+    .content.match(/\[x\]/g) || []).length, 2);
+  const synced = reconcilePlans(content, TODAY);
+  assert.ok(synced.content.includes("学习15") && !synced.content.includes("散步1)05"));
+  assert.equal(reconcilePlans(synced.content, TODAY, synced.next).content, synced.content);
+  assert.equal(isProtectedFreeZonePath("日记\\屏幕时间\\子目录"), true);
+  assert.equal(isProtectedFreeZonePath("屏幕时间表/日记"), false);
+  assert.deepEqual(parseMultiDayLogs([{ path: "屏幕时间/" + TODAY + ".md", date: TODAY, content }]), []);
+  const later = diary(["- [x] 散步0805", "- [ ] 散步0845 (T"], ["08 00.40{散步15m/读书20m}05.30"]);
+  assert.match(reconcilePlans(later, TODAY).content, /散步45/);
+  assert.deepEqual(collectTodayTodoReminders(later, TODAY).items.map((i) => i.targetTime), ["08:45"]);
+  const root = makeProjectTempDir(t, "minute-ledger-");
+  const folder = path.join(root, "日记");
+  const blocked = path.join(folder, "屏幕时间", "子目录");
+  fs.mkdirSync(blocked, { recursive: true });
+  fs.writeFileSync(path.join(blocked, TODAY + ".md"), content, "utf8");
+  const cli = () => require("../src/core/todo-schedule-cli.js").runCli(["--vault", root, "--date", TODAY]);
+  assert.equal(cli().diaryPath, null);
+  const shell = ["C:/Program Files/Git/bin/sh.exe", "/bin/sh"].find((p) => fs.existsSync(p));
+  const dry = () => JSON.parse(execFileSync(shell, [
+    path.join(ROOT, "scripts/android-reminder/todo-reminder.sh").replace(/\\/g, "/"),
+    "step", "--vault", root.replace(/\\/g, "/"), "--state-dir", path.join(root, "state").replace(/\\/g, "/"),
+    "--now", TODAY + " 08:14:00", "--dry-run",
+  ], { encoding: "utf8", windowsHide: true }));
+  if (shell) assert.equal(dry().dueCount, 0);
+  fs.writeFileSync(path.join(folder, TODAY + ".md"), content, "utf8");
+  assert.deepEqual(cli().items.map((i) => i.title).sort(), ["写字", "学习"].sort());
+  if (shell) {
+    const output = dry();
+    assert.equal(output.dueCount, 2);
+    assert.ok(output.msg.includes("写字") && !output.msg.includes("算法"));
+    const companion = diary(["- [ ] 听课 0815 (T", "- [ ] 写字 0815 (T", "- [ ] 开会 0815 (T"],
+      ["08 00.50+{听课40m/休息10m} 10.30{写字20m}"]);
+    fs.writeFileSync(path.join(folder, TODAY + ".md"), companion, "utf8");
+    const reminder = dry();
+    assert.equal(reminder.dueCount, 1);
+    assert.match(reminder.msg, /开会/);
+  }
+});
+
+test("可改写事项字段缺键默认，清空保存与重载保持空串", async () => {
+  const Plugin = loadTimelineSource("main.js");
+  const plugin = new Plugin({});
+  await plugin.loadSettings();
+  assert.equal(plugin.settings.rewritableItems, "电脑, 手机");
+  plugin.broadcastEditorRefresh = () => {};
+  plugin.scheduleDesktopJournalReminderSync = () => {};
+  plugin.settings.rewritableItems = "";
+  await plugin.saveSettings({ skipViewRefresh: true });
+  plugin.loadData = async () => plugin.savedData;
+  await plugin.loadSettings();
+  assert.equal(plugin.settings.rewritableItems, "");
+});
+
+test("月报双端底账独立统计自然日，忽略残损文件且 HTML 全文不含窗口标题", async () => {
+  const Plugin = loadTimelineSource("main.js");
+  const secret = "SECRET_WINDOW_TITLE_SENTINEL_999";
+  const ledger = (date, device, totalActiveSec) => ({
+    schemaVersion: 1, date, device, totalActiveSec, sessionCount: 2, updatedAt: date + "T18:00:00+08:00",
+    apps: [{ id: "app", name: "应用<&>", durationSec: totalActiveSec, topTitles: [{ title: secret }] }],
+    timeline: [{ title: secret }], extra: secret,
+  });
+  const pc = ledger(TODAY, "pc", 3600);
+  const mobile = ledger(TODAY, "mobile", 600);
+  const noDiary = ledger("2026-12-14", "pc", 1800);
+  const broken = '{"schemaVersion":1,';
+  const prefix = "屏幕时间/2026-12/";
+  const files = new Map([pc, mobile, noDiary].map((item) =>
+    [prefix + item.date + "." + item.device + ".json", JSON.stringify(item)]));
+  files.set(prefix + "2026-12-14.mobile.json", broken);
+  files.set(prefix + "2026-12-15.mobile.json", JSON.stringify(pc));
+  files.set(prefix + "2026-12-16.pc.json", null);
+  files.set(prefix + "2026-12-17.pc.json.tmp", JSON.stringify(ledger("2026-12-17", "pc", 20)));
+  const monthDays = parseMultiDayLogs([{ date: TODAY, content: diary([], ["08 00.25甲"]) }]);
+  const plugin = new Plugin({ vault: { adapter: {
+    exists: async (dir) => dir === "屏幕时间/2026-12",
+    list: async () => ({ files: [...files.keys()] }),
+    read: async (file) => {
+      if (files.get(file) == null) throw new Error("removed");
+      return files.get(file);
+    },
+  } } });
+  const clean = await plugin.readMonthScreenLedgers("2026-12");
+  assert.equal(clean.length, 3);
+  assert.equal(JSON.stringify(clean).includes(secret), false);
+  const inputs = [clean, [pc, mobile, JSON.stringify(noDiary), broken, pc, { ...pc, date: "2026-12-32" },
+    { ...pc, date: "2026-11-30" }, { ...pc, date: "2026-12-20", apps: [null] }]];
+  for (const screenLedgers of inputs) {
+    const payload = buildMonthExportPayload({ month: "2026-12", monthDays, categories: minuteCats, screenLedgers });
+    const summary = payload.monthSummary.screenTime;
+    assert.deepEqual([payload.recordedDiaryDays, summary.recordedDays, summary.totalActiveSec, summary.pcSec, summary.mobileSec],
+      [1, 2, 6000, 5400, 600]);
+    assert.deepEqual(summary.topApps.map((a) => [a.device, a.durationSec]), [["pc", 5400], ["mobile", 600]]);
+    assert.deepEqual(Object.keys(summary.days[0].pc.apps[0]).sort(), ["durationSec", "id", "name"]);
+    const html = renderMonthReportHtml(payload, monthDays);
+    assert.equal(html.split(secret).length - 1, 0);
+    assert.doesNotMatch(html, /topTitles|"timeline"/);
+    assert.match(html, /应用&lt;&amp;&gt;/);
+    assert.match(html, /day-summary[^]*?screen-badge/);
+    const json = JSON.parse(html.match(/<script id="journal-month-data" type="application\/json">([^]*?)<\/script>/)[1]);
+    assert.deepEqual(json.monthSummary.screenTime, summary);
+  }
+  const empty = buildMonthExportPayload({ month: "2026-12", monthDays: [], screenLedgers: [noDiary] });
+  assert.equal(empty.recordedDiaryDays, 0);
+  assert.equal(empty.monthSummary.screenTime.totalActiveSec, 1800);
+  assert.match(renderMonthReportHtml(empty), /已记屏幕天数/);
+});
+
+const reminderParityCases = [
+  ["喝水","07 00.10{喝水5m/读书5m}\n08 00.10喝水",0,"- [x] 喝水"],
+  ["喝水","07 00.10{喝水5m/喝水5m}\n08 喝水55",1,"- [x] 喝水"],
+  ["甲","08 00.10{甲5m/乙5m}+{丙5m/坏0m}  10.30+{丁10m/戊5m}",1],
+  ["喝水","07\n08 00.10{喝水5m/读书5m}  喝水55",1,"- [x] 喝水"],
+  ["喝水","07 00.10{喝水5m/读书5m}\n08 喝水55",1,"- [x] 喝水"],
+  ["喝水","07 00.10{喝水5m/读书5m}\n08 喝水55",1,"- [ ] 喝水"],
+  ["乙","08 00.10早餐  10.30+{听书20m}  .40{甲10m/乙10m}",0],
+  ["乙","08 00.30早餐  .40{甲10m/乙10m}",1],
+  ["甲","08 00.30{甲15m/乙15m}+{听书0m}",1],
+  ["甲","08 00+{甲15m/乙15m}  .30+",0],
+  ["听书","08 00.30{甲15m/乙15m}+听书",0],
+  ["工作","08 00.30工作+{甲15m/乙15m}",0],
+  ["喝水","08 00.10{喝水5m/读书5m}55",0,"- [x] 喝水"],
+  ["喝水","08 00.10{喝水5m/喝水5m}",0,"- [x] 喝水"],
+  ["甲","08 00.30{甲15m/乙15m}+",1],
+  ["乙","08 00+{甲15m/乙15m}  .15+",1],
+  ["乙","08 00+{甲15m/乙15m}  .30+{甲15m/乙15m}",0],
+  ["乙","08 00.50+听书  10.30{甲10m/乙10m}",0],
+  ["乙","08 00.50+听书  10.30工作  .55{甲10m/乙10m}",0],
+  ["乙","08 00工作+{甲15m/乙15m}  .25工作+{甲15m/乙15m}",0],
+  ["乙","08 00.05早餐  int工作+{甲10m/乙10m}  25.30散步",0],
+  ["乙","08 00+{甲10m/乙10m}  05+听歌  .10+  .25+",0],
+  ["甲","08 00+{甲10m/乙10m}",1],
+  ["乙","08 00.05早餐  .20+{甲10m/乙10m}",1],
+];
+
+test("无计划已勾待办先留位，跨小时移动后即时和 60 秒同步均保留后续计划与提醒", () => {
+  const date = "2026-12-20";
+  const a = "## 时间轴\n- [x] 喝水\n- [ ] 喝水 0855 (T\n\n07 45.55{喝水5m/读书5m}\n08 喝水55\n\n---";
+  const b = a.replace(/07.*\n08/, "07\n08 00.10{喝水5m/读书5m} ");
+  const repeated = a.replace("45.55{喝水5m/读书5m}", "00.10{喝水5m/喝水5m}");
+  const stillOpen = reconcilePlansWithAutoComplete(repeated, date, planSnapshot(a, date), todoCompletionSnapshot(a, date));
+  assert.equal(stillOpen.content, repeated);
+  for (const delayMs of [0, 60000]) {
+    let plans = planSnapshot(a, date);
+    let completion = todoCompletionSnapshot(a, date);
+    let pendingMap;
+    for (const nowMs of [0, 60000]) {
+      const result = reconcilePlansWithAutoComplete(b, date, plans, completion, new Set(), { nowMs, delayMs, pendingMap });
+      assert.match(result.content, /- \[ \] 喝水 0855 \(T/);
+      assert.match(result.content, /08 00\.10\{喝水5m\/读书5m\}\s+喝水55/);
+      assert.equal(result.nextPending.size, 0);
+      assert.equal(collectTodayTodoReminders(result.content, date).items.length, 1);
+      plans = result.nextPlans;
+      completion = result.nextCompletion;
+      pendingMap = result.nextPending;
+    }
+  }
+});
+
+test("三端提醒同题留位与伴随闭合矩阵，安卓脚本逐条对照核心", (t) => {
+  const date = "2026-12-20";
+  const root = makeProjectTempDir(t, "reminder-parity-");
+  const dir = path.join(root, "日记", "2026", "12");
+  fs.mkdirSync(dir, { recursive: true });
+  const shell = ["C:/Program Files/Git/bin/sh.exe", "/bin/sh"].find((p) => fs.existsSync(p));
+  const discrepancies = [];
+  for (const [title, rows, expected, extra] of reminderParityCases) {
+    const diaryText = ["## 时间轴", ...(extra ? [extra] : []), "- [ ] " + title + " 0855 (T", "", rows, "", "---"].join("\n");
+    const items = collectTodayTodoReminders(diaryText, date).items;
+    assert.deepEqual(items.map((i) => i.title), expected ? [title] : [], diaryText);
+    if (!shell) continue;
+    fs.writeFileSync(path.join(dir, date + ".md"), diaryText, "utf8");
+    const output = JSON.parse(execFileSync(shell, [
+      path.join(ROOT, "scripts/android-reminder/todo-reminder.sh").replace(/\\/g, "/"),
+      "step", "--vault", root.replace(/\\/g, "/"), "--state-dir", path.join(root, "state").replace(/\\/g, "/"),
+      "--now", date + " 08:54:00", "--dry-run",
+    ], { encoding: "utf8", windowsHide: true }));
+    if (output.dueCount !== expected || (expected && !output.msg.includes(title))) {
+      discrepancies.push({ diaryText, expected, output });
+    }
+  }
+  if (!shell) t.skip("POSIX shell unavailable");
+  assert.deepEqual(discrepancies, []);
+});
+
+test("Wave2 回归：老用户自定义词典遇默认种子走 push、BOM 解析、rename 热拉取与并发删除重排", async (t) => {
+  // 1) Legacy user (categoriesUpdatedAtMs=0, custom dict) vs remote unedited default seed (updatedAtMs=0) -> push & upgrade timestamp
+  const legacyCustom = { categories: [syncCategory("老用户自定义词")], categoriesUpdatedAtMs: 0 };
+  const defaultSeedText = planCategorySync({ categories: DEFAULT_CATEGORIES, categoriesUpdatedAtMs: 0 }, null, 1).text;
+  assert.equal(JSON.parse(defaultSeedText).updatedAtMs, 0);
+  const upgraded = planCategorySync(legacyCustom, defaultSeedText, 500);
+  assert.equal(upgraded.action, "push");
+  assert.equal(upgraded.updatedAtMs, 500);
+  assert.equal(JSON.parse(upgraded.text).categories[0].keywords[0], "老用户自定义词");
+
+  // Full CategoryDictionarySync end-to-end: legacy custom dict overwrites seed & stamps local timestamp without loop
+  let shared = defaultSeedText;
+  let persistCount = 0;
+  let writeCount = 0;
+  const legacySettings = { categories: [syncCategory("老用户自定义词")], categoriesUpdatedAtMs: 0 };
+  const legacySync = new CategoryDictionarySync(legacySettings, {
+    persist: () => { persistCount++; },
+    read: () => shared,
+    write: (content, expected) => {
+      assert.equal(expected, shared);
+      shared = content;
+      writeCount++;
+      return true;
+    },
+    refresh: () => {},
+  });
+  await legacySync.sync();
+  assert.equal(writeCount, 1);
+  assert.equal(persistCount, 1);
+  assert.ok(legacySettings.categoriesUpdatedAtMs > 0);
+  assert.equal(JSON.parse(shared).categories[0].keywords[0], "老用户自定义词");
+  await legacySync.sync();
+  assert.equal(writeCount, 1);
+
+  // 2) Leading UTF-8 BOM in shared dictionary JSON is accepted
+  const bomRemote = "\uFEFF" + sharedDict(88, "带BOM词条");
+  const bomPull = planCategorySync({ categories: [syncCategory("旧词")], categoriesUpdatedAtMs: 20 }, bomRemote, 100);
+  assert.equal(bomPull.action, "pull");
+  assert.equal(bomPull.updatedAtMs, 88);
+  assert.deepEqual(bomPull.categories[0].keywords, ["带BOM词条"]);
+
+  // 3) vault.on("rename") moving atomic tmp file into CATEGORY_DICT_PATH triggers hot pull
+  const env = await mockJournal(t, true, undefined, { source: true });
+  const { plugin, records, note, vaultEvents, creates } = env;
+  const tmpFile = note("屏幕时间/categories-dict.json.tmp", sharedDict(77, "原子重命名词"));
+  records.delete(tmpFile.path);
+  tmpFile.path = CATEGORY_DICT_PATH;
+  records.set(CATEGORY_DICT_PATH, { file: tmpFile, content: sharedDict(77, "原子重命名词") });
+  await vaultEvents.get("rename")(tmpFile, "屏幕时间/categories-dict.json.tmp");
+  await plugin.categorySync.pending;
+  assert.equal(plugin.savedData.categoriesUpdatedAtMs, 77);
+  assert.deepEqual(plugin.savedData.categories[0].keywords, ["原子重命名词"]);
+
+  // 4) writeCategoryDictionary re-queues sync when target disappears between read and write
+  const envDel = await mockJournal(t, true, undefined, {
+    source: true,
+    initialData: { categories: [syncCategory("本地新词")], categoriesUpdatedAtMs: 90 },
+  });
+  envDel.note(CATEGORY_DICT_PATH, sharedDict(10, "远端旧词"));
+  const origRead = envDel.app.vault.read;
+  let droppedOnce = false;
+  envDel.app.vault.read = async (file) => {
+    const content = await origRead(file);
+    if (!droppedOnce && file.path === CATEGORY_DICT_PATH) {
+      droppedOnce = true;
+      envDel.records.delete(CATEGORY_DICT_PATH);
+    }
+    return content;
+  };
+  await envDel.layoutReadyCallbacks[0]();
+  await envDel.plugin.categorySync.pending;
+  assert.equal(droppedOnce, true);
+  assert.ok(envDel.creates.includes(CATEGORY_DICT_PATH));
+  assert.deepEqual(JSON.parse(envDel.records.get(CATEGORY_DICT_PATH).content).categories[0].keywords, ["本地新词"]);
+  assert.deepEqual(creates, []);
+});
+
+test("Wave2 回归：分钟构成三端严格正则、异边显式计划冲突口径对齐与月报空应用名回填", (t) => {
+  // 1) Strict minuteParts rejection & valid parsing
+  for (const invalid of ["{15m}", "{202615m}", "{项目#15m}", "{写论文-5m/喝咖啡15m}", "{2026#工作15m}", "{项目#标签-5m}"]) {
+    assert.equal(parseEventToken("00.30" + invalid, 8).kind, "warning", invalid);
+  }
+  const [validDay] = enrichDaysWithCategories(
+    parseMultiDayLogs([{ date: TODAY, content: diary([], ["08 00.35{写代码20m/查文档15m}", "09 00.35{散步#运动户外15m/读书20m}"]) }]),
+    minuteCats
+  );
+  assert.deepEqual(validDay.warnings, []);
+  assert.deepEqual(validDay.events.map((e) => [e.title, e.durationMin, e.categoryId]), [
+    ["写代码", 20, "unclassified"],
+    ["查文档", 15, "unclassified"],
+    ["散步", 15, "unclassified"],
+    ["读书", 20, "book"],
+  ]);
+
+  // 2) Opposite-edge explicit plan conflict parity between auto-complete and reminders
+  const oppStartBefore = diary(["- [ ] 喝药 0810 (T"], ["08"]);
+  const oppStartAfter = diary(["- [ ] 喝药 0810 (T"], ["08 00.30喝药.40"]);
+  assert.equal(reconcileTodoAutoComplete(oppStartAfter, TODAY, todoCompletionSnapshot(oppStartBefore, TODAY)).edits.length, 0);
+  assert.deepEqual(collectTodayTodoReminders(oppStartAfter, TODAY).items.map((i) => [i.title, i.targetTime]), [["喝药", "08:10"]]);
+
+  const oppEndBefore = diary(["- [ ] 喝药 .0840 (T"], ["08"]);
+  const oppEndAfter = diary(["- [ ] 喝药 .0840 (T"], ["08 00.30喝药10"]);
+  assert.equal(reconcileTodoAutoComplete(oppEndAfter, TODAY, todoCompletionSnapshot(oppEndBefore, TODAY)).edits.length, 0);
+  assert.deepEqual(collectTodayTodoReminders(oppEndAfter, TODAY).items.map((i) => [i.title, i.targetTime]), [["喝药", "08:40"]]);
+
+  const rangeMatchBefore = diary(["- [ ] 喝药 0810-0840 (T"], ["08"]);
+  const rangeMatchAfter = diary(["- [ ] 喝药 0810-0840 (T"], ["08 00.30喝药.40"]);
+  assert.match(reconcileTodoAutoComplete(rangeMatchAfter, TODAY, todoCompletionSnapshot(rangeMatchBefore, TODAY)).content, /- \[x\] 喝药 0810-0840 \(T/);
+  assert.deepEqual(collectTodayTodoReminders(rangeMatchAfter, TODAY).items, []);
+
+  const rangeConflictAfter = diary(["- [ ] 喝药 0810-0840 (T"], ["08 00.30喝药.50"]);
+  assert.equal(reconcileTodoAutoComplete(rangeConflictAfter, TODAY, todoCompletionSnapshot(rangeMatchBefore, TODAY)).edits.length, 0);
+  assert.deepEqual(collectTodayTodoReminders(rangeConflictAfter, TODAY).items.map((i) => i.title), ["喝药"]);
+
+  // 3) summarizeScreenTime backfills empty app name across days
+  const screenPayload = buildMonthExportPayload({
+    month: "2026-12",
+    monthDays: [],
+    screenLedgers: [
+      { schemaVersion: 1, date: "2026-12-10", device: "pc", totalActiveSec: 600, sessionCount: 1, apps: [{ id: "app.demo", name: "", durationSec: 600 }] },
+      { schemaVersion: 1, date: "2026-12-11", device: "pc", totalActiveSec: 1200, sessionCount: 2, apps: [{ id: "app.demo", name: "示例应用", durationSec: 1200 }] },
+    ],
+  });
+  assert.deepEqual(screenPayload.monthSummary.screenTime.topApps, [
+    { id: "app.demo", name: "示例应用", device: "pc", durationSec: 1800 },
+  ]);
+
+  // 4) Android shell parity: companion ↑/↓/linkMarker, overnight 00 int/companion, B2 startMin sort, invalid minuteParts & multi-bound invalid
+  const shell = ["C:/Program Files/Git/bin/sh.exe", "/bin/sh"].find((p) => fs.existsSync(p));
+  if (!shell) return;
+  const root = makeProjectTempDir(t, "wave2-shell-parity-");
+  const dir = path.join(root, "日记", "2026", "12");
+  fs.mkdirSync(dir, { recursive: true });
+  const runShell = (prevText, todayText, nowTime) => {
+    const prevPath = path.join(dir, "2026-12-12.md");
+    if (prevText != null) fs.writeFileSync(prevPath, prevText, "utf8");
+    else if (fs.existsSync(prevPath)) fs.unlinkSync(prevPath);
+    fs.writeFileSync(path.join(dir, TODAY + ".md"), todayText, "utf8");
+    return JSON.parse(execFileSync(shell, [
+      path.join(ROOT, "scripts/android-reminder/todo-reminder.sh").replace(/\\/g, "/"),
+      "step", "--vault", root.replace(/\\/g, "/"), "--state-dir", path.join(root, "state-" + Math.random().toString(36).slice(2, 8)).replace(/\\/g, "/"),
+      "--now", TODAY + " " + nowTime, "--dry-run",
+    ], { encoding: "utf8", windowsHide: true }));
+  };
+
+  const cases = [
+    // Opposite-edge explicit plan conflict
+    [null, oppStartAfter, "08:09:00"],
+    [null, oppEndAfter, "08:39:00"],
+    // Invalid minuteParts must not silence sibling/own reminders
+    [null, diary(["- [ ] 喝咖啡 0810 (T"], ["08 00.30{写论文-5m/喝咖啡15m}"]), "08:09:00"],
+    [null, diary(["- [ ] 喝水 0810 (T", "- [ ] 读书 0810 (T", "- [ ] 项目 0810 (T", "- [ ] 散步 0810 (T"], ["08 00.15{15m/喝水5m}  15.30{202615m/读书5m}  30.45{项目#15m/散步5m}"]), "08:09:00"],
+    // Companion ↑ / bare +↑ / ↓ / linkMarker
+    [null, diary(["- [ ] 喝药 0850 (T", "- [ ] 散步 0930 (T", "- [ ] 读书1) 1010 (T"], ["08 喝药50", "09 05.15+↑  20.30+↓  散步30", "10 00.15工作+读书1)  读书1)10"]), "08:49:00"],
+    [null, diary(["- [ ] 喝药 0850 (T"], ["08 喝药50", "09 05.15+喝药↑"]), "08:49:00"],
+    // Overnight 00 int + companion inherits yesterday's closed end -> belongs to today;
+    // unmatched standalone `00 .20+听歌` no longer inherits yesterday's closed end -> reminder stays due
+    [diary([], ["23 30.50看书"]), diary(["- [ ] 听歌 0010 (T", "- [ ] 喝水 0010 (T"], ["00 int工作+听歌  20.25散步"]), "00:09:00"],
+    [diary([], ["23 30.50看书"]), diary(["- [ ] 听歌 0010 (T"], ["00 .20+听歌"]), "00:09:00"],
+    // Closing yesterday's unclosed companion belongs to yesterday -> does NOT cancel today's reminder
+    [diary([], ["23 30+听歌"]), diary(["- [ ] 听歌 0010 (T"], ["00 .20+"]), "00:09:00"],
+    // Overnight 00 int minute group clamps negative start hour to 00
+    [diary([], ["23 30.50看书"]), diary(["- [ ] 喝水 0010 (T"], ["00 int{喝水15m/读书10m}  20.25散步"]), "00:09:00"],
+    // B2 startMin sort order: 07:50-08:20 companion minute item starts before 08:00-08:10 even though it ends later
+    [null, diary(["- [x] 喝水", "- [ ] 喝水 0855 (T"], ["07 50+{喝水30m/休息10m}", "08 00.10喝水  .30+"]), "08:54:00"],
+    // Invalid multi-bound task still increments open/unplanned count so cross-hour guess stays blocked
+    [null, diary(["- [ ] 喝水 0855 (T", "- [ ] 喝水1)2)=0900)"], ["07 00.10喝水"]), "08:54:00"],
+    [null, diary(["- [x] 喝水1)2)=0900)", "- [ ] 喝水 0855 (T"], ["08 00.10喝水"]), "08:54:00"],
+  ];
+
+  for (const [prevText, todayText, nowTime] of cases) {
+    const coreItems = collectTodayTodoReminders(todayText, TODAY, prevText ? { prevDate: "2026-12-12", prevContent: prevText } : {}).items;
+    const nowParts = nowTime.split(":").map(Number);
+    const nowMin = nowParts[0] * 60 + nowParts[1];
+    const expectedDue = coreItems.filter((it) => it.triggerMin <= nowMin && nowMin <= Math.max(it.triggerMin + 2, it.targetMin));
+    const expectedFuture = coreItems.filter((it) => it.triggerMin > nowMin);
+    const shOut = runShell(prevText, todayText, nowTime);
+    assert.equal(shOut.dueCount, expectedDue.length, todayText);
+    assert.equal(shOut.waitSec > 0, expectedFuture.length > 0, todayText);
+    for (const item of expectedDue) {
+      assert.ok(shOut.msg.includes(item.displayTitle), `${item.displayTitle} missing from ${shOut.msg}`);
+    }
+  }
+});
+
+test("Astra 终审回归：超30分钟跨小时计划结束、范围待办双边冲突拒配与单日/多日排序一致", (t) => {
+  const date = "2026-12-29";
+  const prevDate = "2026-12-28";
+  const unrelatedPrev = "## 今日待办\n\n10 00.10看书\n";
+
+  // 1) >30m nearest cross-hour planned end (.40 on 08:05 resolves to 07:40, conflicting with .0840)
+  const poc1 = "## 今日待办\n- [ ] 喝药 .0840 (T\n\n08 00.05{写作2m/喝药3m}.40\n";
+  assert.deepEqual([...todoCompletionSnapshot(poc1, date).values()], [false]);
+  assert.deepEqual(
+    collectTodayTodoReminders(poc1, date).items.map((i) => [i.title, i.mode, i.targetTime, i.triggerTime]),
+    [["喝药", "end", "08:40", "08:39"]]
+  );
+
+  // 2) Range todo single-edge match rejects explicit conflict on opposite edge (auto-complete & reminders aligned)
+  const poc2 = "## 今日待办\n- [ ] 喝药 0810-0840 (T\n\n08 00.05喝药10.50\n";
+  assert.deepEqual([...todoCompletionSnapshot(poc2, date).values()], [false]);
+  assert.deepEqual(
+    collectTodayTodoReminders(poc2, date).items.map((i) => [i.title, i.mode, i.targetTime, i.triggerTime]),
+    [["喝药", "start", "08:10", "08:09"]]
+  );
+
+  const poc2Rev = "## 今日待办\n- [ ] 喝药 0810-0840 (T\n\n08 00.05喝药20.40\n";
+  assert.deepEqual([...todoCompletionSnapshot(poc2Rev, date).values()], [false]);
+  assert.deepEqual(
+    collectTodayTodoReminders(poc2Rev, date).items.map((i) => [i.title, i.triggerTime]),
+    [["喝药", "08:09"]]
+  );
+
+  const poc2OpenConflict = "## 今日待办\n- [ ] 喝药 0810-0840 (T\n\n08 05喝药10.50\n";
+  assert.deepEqual(
+    collectTodayTodoReminders(poc2OpenConflict, date).items.map((i) => [i.title, i.triggerTime]),
+    [["喝药", "08:09"]]
+  );
+
+  const poc2BothPriority = "## 今日待办\n- [x] 喝药 0810-0840\n- [ ] 喝药 0810 (T\n\n08 00.05喝药10  05.40喝药10.40\n";
+  assert.deepEqual([...todoCompletionSnapshot(poc2BothPriority, date).values()], [true, true]);
+  assert.deepEqual(collectTodayTodoReminders(poc2BothPriority, date).items, []);
+
+  // 3) Single-day vs multi-day ordering parity (snapshot, delayed queue, reminders all invariant to unrelated prev day)
+  const poc3Before = "## 今日待办\n- [x] 喝水\n- [ ] 喝水 0855 (T\n\n07 50+{喝水30m/休息10m}\n08\n";
+  const poc3 = "## 今日待办\n- [x] 喝水\n- [ ] 喝水 0855 (T\n\n07 50+{喝水30m/休息10m}\n08 00.10喝水  .30+\n";
+  const snapSingle = todoCompletionSnapshot(poc3, date, { prior: {} });
+  const snapMulti = todoCompletionSnapshot(poc3, date, { prevDate, prevContent: unrelatedPrev });
+  assert.deepEqual([...snapSingle.values()], [true, true]);
+  assert.deepEqual([...snapMulti.values()], [true, true]);
+
+  const delayedSingle = reconcileTodoAutoComplete(
+    poc3,
+    date,
+    todoCompletionSnapshot(poc3Before, date, { prior: {} }),
+    new Set(),
+    { prior: {}, nowMs: 1000, delayMs: 60000 }
+  );
+  const delayedMulti = reconcileTodoAutoComplete(
+    poc3,
+    date,
+    todoCompletionSnapshot(poc3Before, date, { prevDate, prevContent: unrelatedPrev }),
+    new Set(),
+    { prevDate, prevContent: unrelatedPrev, nowMs: 1000, delayMs: 60000 }
+  );
+  assert.equal(delayedSingle.nextPending.size, 1);
+  assert.equal(delayedMulti.nextPending.size, 1);
+  assert.deepEqual([...delayedSingle.nextPending.keys()], [...delayedMulti.nextPending.keys()]);
+
+  const steadySingle = reconcileTodoAutoComplete(poc3, date, snapSingle, new Set(), { prior: {}, nowMs: 1000, delayMs: 60000 });
+  const steadyMulti = reconcileTodoAutoComplete(poc3, date, snapMulti, new Set(), { prevDate, prevContent: unrelatedPrev, nowMs: 1000, delayMs: 60000 });
+  assert.equal(steadySingle.nextPending.size, 0);
+  assert.equal(steadyMulti.nextPending.size, 0);
+  assert.deepEqual(collectTodayTodoReminders(poc3, date).items, []);
+  assert.deepEqual(collectTodayTodoReminders(poc3, date, { prevDate, prevContent: unrelatedPrev }).items, []);
+
+  // Shell parity verification for all 3 Astra PoCs
+  const shell = ["C:/Program Files/Git/bin/sh.exe", "/bin/sh"].find((p) => fs.existsSync(p));
+  if (!shell) return;
+  const root = makeProjectTempDir(t, "astra-poc-shell-");
+  const dir = path.join(root, "日记", "2026", "12");
+  fs.mkdirSync(dir, { recursive: true });
+  const runShell = (prevText, todayText, nowTime) => {
+    const prevPath = path.join(dir, prevDate + ".md");
+    if (prevText != null) fs.writeFileSync(prevPath, prevText, "utf8");
+    else if (fs.existsSync(prevPath)) fs.unlinkSync(prevPath);
+    fs.writeFileSync(path.join(dir, date + ".md"), todayText, "utf8");
+    return JSON.parse(execFileSync(shell, [
+      path.join(ROOT, "scripts/android-reminder/todo-reminder.sh").replace(/\\/g, "/"),
+      "step", "--vault", root.replace(/\\/g, "/"),
+      "--state-dir", path.join(root, "state-" + Math.random().toString(36).slice(2, 8)).replace(/\\/g, "/"),
+      "--now", date + " " + nowTime, "--dry-run",
+    ], { encoding: "utf8", windowsHide: true }));
+  };
+
+  const sh1 = runShell(null, poc1, "08:39:00");
+  assert.equal(sh1.dueCount, 1);
+  assert.ok(sh1.msg.includes("喝药"));
+
+  const sh2 = runShell(null, poc2, "08:09:00");
+  assert.equal(sh2.dueCount, 1);
+  assert.ok(sh2.msg.includes("喝药"));
+
+  const sh2Rev = runShell(null, poc2Rev, "08:09:00");
+  assert.equal(sh2Rev.dueCount, 1);
+
+  const sh2Open = runShell(null, poc2OpenConflict, "08:09:00");
+  assert.equal(sh2Open.dueCount, 1);
+
+  const sh2Both = runShell(null, poc2BothPriority, "08:09:00");
+  assert.equal(sh2Both.dueCount, 0);
+
+  const sh3Single = runShell(null, poc3, "08:54:00");
+  const sh3Multi = runShell(unrelatedPrev, poc3, "08:54:00");
+  assert.equal(sh3Single.dueCount, 0);
+  assert.equal(sh3Multi.dueCount, 0);
+});
+
+test("142. Dual-device attention-switch deduplication and <1m insertion filtering", () => {
+  // 1) PC stays static 09:00-09:30; mobile overrides at 09:10-09:14 (kept), brief 40s glance at 09:20-09:20:40 filtered out
+  const pc1 = parseScreenLedgerTimeline({
+    schemaVersion: 1,
+    device: "pc",
+    date: "2026-12-29",
+    timeline: [
+      { startSecOfDay: 9 * 3600, endSecOfDay: 9 * 3600 + 1800, durationSec: 1800, id: "Code.exe", name: "VS Code", title: "SECRET-PC-TITLE-01", boundItem: "插件开发" },
+    ],
+  }, "2026-12-29", "pc");
+  const mob1 = parseScreenLedgerTimeline({
+    schemaVersion: 1,
+    device: "mobile",
+    date: "2026-12-29",
+    timeline: [
+      { startSecOfDay: 9 * 3600 + 600, endSecOfDay: 9 * 3600 + 840, durationSec: 240, id: "tv.danmaku.bili", name: "哔哩哔哩", boundItem: "刷视频" },
+      { startSecOfDay: 9 * 3600 + 1200, endSecOfDay: 9 * 3600 + 1240, durationSec: 40, id: "com.tencent.mobileqq", name: "QQ", boundItem: "聊QQ" },
+    ],
+  }, "2026-12-29", "mobile");
+
+  assert.equal(JSON.stringify(pc1).includes("SECRET-PC-TITLE-01"), false);
+  const res1 = deduplicateDualDeviceTimeline(pc1.timeline, mob1.timeline);
+  assert.deepEqual(
+    res1.map((s) => [s.startSec, s.endSec, s.device, s.title]),
+    [
+      [9 * 3600, 9 * 3600 + 600, "pc", "插件开发"],
+      [9 * 3600 + 600, 9 * 3600 + 840, "mobile", "刷视频"],
+      [9 * 3600 + 840, 9 * 3600 + 1800, "pc", "插件开发"],
+    ]
+  );
+
+  // 2) Reverse + attention bounce-back: mobile static 14:00-14:40; PC switches in 14:05-14:20 & 14:20-14:32;
+  //    then mobile switches to QQ at 14:25-14:28 (3m >= 60s -> mobile wins 14:25-14:28)
+  const mob2 = parseScreenLedgerTimeline({
+    schemaVersion: 1,
+    device: "mobile",
+    date: "2026-12-29",
+    timeline: [
+      { startSecOfDay: 14 * 3600, endSecOfDay: 14 * 3600 + 1500, durationSec: 1500, id: "tv.danmaku.bili", name: "哔哩哔哩", boundItem: "刷视频" },
+      { startSecOfDay: 14 * 3600 + 1500, endSecOfDay: 14 * 3600 + 1680, durationSec: 180, id: "com.tencent.mobileqq", name: "QQ", boundItem: "聊QQ" },
+      { startSecOfDay: 14 * 3600 + 1680, endSecOfDay: 14 * 3600 + 2400, durationSec: 720, id: "tv.danmaku.bili", name: "哔哩哔哩", boundItem: "刷视频" },
+    ],
+  });
+  const pc2 = parseScreenLedgerTimeline({
+    schemaVersion: 1,
+    device: "pc",
+    date: "2026-12-29",
+    timeline: [
+      { startSecOfDay: 14 * 3600 + 300, endSecOfDay: 14 * 3600 + 1200, durationSec: 900, id: "Code.exe", name: "VS Code", boundItem: "插件开发" },
+      { startSecOfDay: 14 * 3600 + 1200, endSecOfDay: 14 * 3600 + 1920, durationSec: 720, id: "msedge.exe", name: "Edge", boundItem: "查文档" },
+    ],
+  });
+  const res2 = deduplicateDualDeviceTimeline(pc2.timeline, mob2.timeline);
+  assert.deepEqual(
+    res2.map((s) => [s.startSec, s.endSec, s.device, s.title]),
+    [
+      [14 * 3600, 14 * 3600 + 300, "mobile", "刷视频"],
+      [14 * 3600 + 300, 14 * 3600 + 1200, "pc", "插件开发"],
+      [14 * 3600 + 1200, 14 * 3600 + 1500, "pc", "查文档"],
+      [14 * 3600 + 1500, 14 * 3600 + 1680, "mobile", "聊QQ"],
+      [14 * 3600 + 1680, 14 * 3600 + 2400, "mobile", "刷视频"],
+    ]
+  );
+
+  // 3) Exact same-second tie prefers PC; consecutive same-title across devices merges cleanly
+  const tie = deduplicateDualDeviceTimeline(
+    [{ startSecOfDay: 3600, endSecOfDay: 4200, switchSec: 3600, durationSec: 600, device: "pc", title: "编程" }],
+    [
+      { startSecOfDay: 3600, endSecOfDay: 4200, switchSec: 3600, durationSec: 600, device: "mobile", title: "刷视频" },
+      { startSecOfDay: 4200, endSecOfDay: 4500, switchSec: 4200, durationSec: 300, device: "mobile", title: "编程" },
+    ]
+  );
+  assert.deepEqual(
+    tie.map((s) => [s.startSec, s.endSec, s.device, s.title]),
+    [[3600, 4500, "both", "编程"]]
+  );
+});
+
+test("143. Brace replacement drives day.events, dayBarSegments, category stats, companions, cross-day & privacy guard", async (t) => {
+  const date = "2026-12-29";
+  const prevDate = "2026-12-28";
+  const secretTitle = "TOP-SECRET-WINDOW-TITLE-9981";
+
+  const ledgers = new Map([
+    [
+      prevDate,
+      {
+        pc: {
+          schemaVersion: 1,
+          device: "pc",
+          date: prevDate,
+          timeline: [
+            { startSecOfDay: 23 * 3600 + 2400, endSecOfDay: 24 * 3600, durationSec: 1200, id: "Code.exe", name: "VS Code", title: secretTitle, boundItem: "编程" },
+          ],
+        },
+      },
+    ],
+    [
+      date,
+      {
+        pc: {
+          schemaVersion: 1,
+          device: "pc",
+          date,
+          timeline: [
+            // Cross-midnight continuation 00:00-00:10
+            { startSecOfDay: 0, endSecOfDay: 600, durationSec: 600, id: "Code.exe", name: "VS Code", title: secretTitle, boundItem: "编程" },
+            // Hand-written breakfast at 08:00-08:25 MUST NOT be overwritten
+            { startSecOfDay: 8 * 3600, endSecOfDay: 8 * 3600 + 1500, durationSec: 1500, id: "msedge.exe", name: "Edge", title: secretTitle, boundItem: "看视频" },
+            // Inside 09:00-09:55 brace: PC static 09:00-09:20, real 5m idle gap 09:20-09:25, PC 09:25-09:55
+            { startSecOfDay: 9 * 3600, endSecOfDay: 9 * 3600 + 1200, durationSec: 1200, id: "Code.exe", name: "VS Code", title: secretTitle, boundItem: "编程" },
+            { startSecOfDay: 9 * 3600 + 1500, endSecOfDay: 9 * 3600 + 3300, durationSec: 1800, id: "Code.exe", name: "VS Code", title: secretTitle, boundItem: "写作" },
+          ],
+        },
+        mobile: {
+          schemaVersion: 1,
+          device: "mobile",
+          date,
+          timeline: [
+            // Cross-midnight switch to phone 00:10-00:15
+            { startSecOfDay: 600, endSecOfDay: 900, durationSec: 300, id: "com.tencent.mobileqq", name: "QQ", boundItem: "聊QQ" },
+            // Overrides static PC during 09:08-09:14 (6m >= 60s -> kept)
+            { startSecOfDay: 9 * 3600 + 480, endSecOfDay: 9 * 3600 + 840, durationSec: 360, id: "com.tencent.mobileqq", name: "QQ", boundItem: "聊QQ" },
+            // Brief 35s glance at 09:30-09:30:35 (< 60s -> filtered out!)
+            { startSecOfDay: 9 * 3600 + 1800, endSecOfDay: 9 * 3600 + 1835, durationSec: 35, id: "tv.danmaku.bili", name: "哔哩哔哩", boundItem: "看视频" },
+            // Stray 1m notification during offline manual brace 18:00-18:40 (must NOT wipe manual brace!)
+            { startSecOfDay: 18 * 3600 + 600, endSecOfDay: 18 * 3600 + 660, durationSec: 60, id: "com.tencent.mm", name: "微信", boundItem: "聊QQ" },
+          ],
+        },
+      },
+    ],
+  ]);
+
+  const prevDoc = diary([], ["23 40{编程30m/聊QQ5m}"]);
+  const todayDoc = diary([], [
+    "00 .15",
+    "08 00.25吃早餐",
+    "09 00.55{编程14m/写作30m/聊QQ6m}+听歌",
+    "18 00.40{整理桌面25m/浇花15m}",
+  ]);
+
+  const parsed = parseMultiDayLogs(
+    [
+      { date: prevDate, path: `日记/2026/12/${prevDate}.md`, content: prevDoc },
+      { date, path: `日记/2026/12/${date}.md`, content: todayDoc },
+    ],
+    { transformDayEvents: createScreenLedgerTransformer(ledgers) }
+  );
+  const reconcileCats = [
+    { id: "core", name: "工作学习", color: "#3B82B8", keywords: ["编程", "写作"] },
+    { id: "browse", name: "碎片消遣", color: "#DC7A82", keywords: ["聊QQ", "听歌", "看视频"] },
+    { id: "diet", name: "饮食吃喝", color: "#C8A03C", keywords: ["吃早餐"] },
+  ];
+  const enriched = enrichDaysWithCategories(parsed, reconcileCats);
+  const day = enriched.find((d) => d.date === date);
+
+  // 1) Cross-day brace reconciled across 23:40-00:10 编程 (30m) + 00:10-00:15 聊QQ (5m)
+  const midnightEvents = day.events.filter((e) => e.startAbs < day.dayIndex * 1440 + 60);
+  assert.deepEqual(
+    midnightEvents.map((e) => [e.startLabel, e.endLabel, e.title, e.durationMin]),
+    [
+      ["前日 23:40", "00:10", "编程", 30],
+      ["00:10", "00:15", "聊QQ", 5],
+    ]
+  );
+
+  // 2) Hand-written breakfast untouched
+  const breakfast = day.events.filter((e) => e.startMinOfDay >= 480 && e.endMinOfDay <= 510);
+  assert.deepEqual(breakfast.map((e) => [e.startLabel, e.endLabel, e.title]), [["08:00", "08:25", "吃早餐"]]);
+
+  // 3) 09:00-09:55 brace replaced by deduplicated timeline:
+  //    09:00-09:08 编程(8m), 09:08-09:14 聊QQ(6m), 09:14-09:20 编程(6m),
+  //    real 09:20-09:25 idle gap -> companion 听歌 surfaces as effective(5m)!,
+  //    09:25-09:55 写作(30m, 35s 哔哩哔哩 filtered out!)
+  const nineHour = day.events.filter((e) => e.startMinOfDay >= 540 && e.endMinOfDay <= 600);
+  assert.deepEqual(
+    nineHour.map((e) => [e.startLabel, e.endLabel, e.title, Boolean(e.isCompanion), e.effectiveDurationMin]),
+    [
+      ["09:00", "09:08", "编程", false, 8],
+      ["09:00", "09:20", "听歌", true, 0],
+      ["09:08", "09:14", "聊QQ", false, 6],
+      ["09:14", "09:20", "编程", false, 6],
+      ["09:20", "09:25", "听歌", false, 5],
+      ["09:25", "09:55", "写作", false, 30],
+      ["09:25", "09:55", "听歌", true, 0],
+    ]
+  );
+
+  // 4) 24h timeline bar (`dayBarSegments`) & category stats (`aggregateRange`) match `day.events` 1:1
+  const nineBar = day.dayBarSegments.filter((s) => s.startMinOfDay >= 540 && s.endMinOfDay <= 600);
+  assert.deepEqual(
+    nineBar.map((s) => [s.startLabel, s.endLabel, s.title]),
+    [
+      ["09:00", "09:08", "编程"],
+      ["09:08", "09:14", "聊QQ"],
+      ["09:14", "09:20", "编程"],
+      ["09:20", "09:25", "听歌"],
+      ["09:25", "09:55", "写作"],
+    ]
+  );
+  const agg = aggregateRange([day], reconcileCats);
+  const coreCat = agg.categorySummary.find((c) => c.id === "core");
+  const browseCat = agg.categorySummary.find((c) => c.id === "browse");
+  assert.equal(coreCat.minutes, 74);
+  assert.equal(browseCat.minutes, 16);
+
+  // 5) Offline manual brace 18:00-18:40 preserved despite stray 1m notification
+  const evening = day.events.filter((e) => e.startMinOfDay >= 1080);
+  assert.deepEqual(
+    evening.map((e) => [e.startLabel, e.endLabel, e.title, e.durationMin]),
+    [
+      ["18:00", "18:25", "整理桌面", 25],
+      ["18:25", "18:40", "浇花", 15],
+    ]
+  );
+
+  // 6) Privacy guard: raw PC window title NEVER leaks into day events or exported monthly HTML
+  const payload = buildMonthExportPayload({
+    month: "2026-12",
+    monthDays: [day],
+    categories: reconcileCats,
+    todayStr: date,
+  });
+  const html = renderMonthReportHtml(payload, [day]);
+  assert.equal(JSON.stringify(day).includes(secretTitle), false);
+  assert.equal(html.includes(secretTitle), false);
+
+  // 7) Minimal consecutive start-time chain syntax (Improvement #2) parses cleanly with 0 warnings
+  const [chainDay] = parseMultiDayLogs([
+    {
+      date,
+      content: diary([], [
+        "08 00.55吃早餐",
+        "09 int插件开发  18查文档  36.55写代码",
+        "10 05散步  20买菜  40读书",
+        "11 .15",
+      ]),
+    },
+  ]);
+  assert.equal(chainDay.warnings.length, 0);
+  assert.deepEqual(
+    chainDay.events.map((e) => [e.startLabel, e.endLabel, e.title]),
+    [
+      ["08:00", "08:55", "吃早餐"],
+      ["08:55", "09:18", "插件开发"],
+      ["09:18", "09:36", "查文档"],
+      ["09:36", "09:55", "写代码"],
+      ["10:05", "10:20", "散步"],
+      ["10:20", "10:40", "买菜"],
+      ["10:40", "11:15", "读书"],
+    ]
+  );
+
+  // 8) Plugin end-to-end `loadAllEnrichedDays` integration via mocked vault adapter + ledger path watcher
+  assert.equal(isScreenTimeLedgerPath("屏幕时间/2026-12/2026-12-29.pc.json"), true);
+  assert.equal(isScreenTimeLedgerPath("屏幕时间/2026-12/2026-12-29.mobile.json"), true);
+  assert.equal(isScreenTimeLedgerPath("屏幕时间/categories-dict.json"), false);
+
+  const env = await mockJournal(t, false, undefined, { source: true });
+  env.note("日记/2026/12/2026-12-29.md", diary([], ["09 00.20{编程12m/聊QQ8m}"]));
+  const adapterFiles = new Map([
+    [
+      "屏幕时间/2026-12/2026-12-29.pc.json",
+      JSON.stringify({
+        schemaVersion: 1,
+        device: "pc",
+        date: "2026-12-29",
+        timeline: [
+          { startSecOfDay: 9 * 3600, endSecOfDay: 9 * 3600 + 1200, durationSec: 1200, id: "Code.exe", name: "VS Code", title: secretTitle, boundItem: "编程" },
+        ],
+      }),
+    ],
+    [
+      "屏幕时间/2026-12/2026-12-29.mobile.json",
+      JSON.stringify({
+        schemaVersion: 1,
+        device: "mobile",
+        date: "2026-12-29",
+        timeline: [
+          { startSecOfDay: 9 * 3600 + 300, endSecOfDay: 9 * 3600 + 660, durationSec: 360, id: "com.tencent.mobileqq", name: "QQ", boundItem: "聊QQ" },
+        ],
+      }),
+    ],
+  ]);
+  env.plugin.app.vault.adapter = {
+    exists: async (p) => adapterFiles.has(p),
+    read: async (p) => adapterFiles.get(p),
+  };
+  const loaded = await env.plugin.loadAllEnrichedDays();
+  const loadedDay = loaded.find((d) => d.date === "2026-12-29");
+  assert.deepEqual(
+    loadedDay.events.map((e) => [e.startLabel, e.endLabel, e.title]),
+    [
+      ["09:00", "09:05", "编程"],
+      ["09:05", "09:11", "聊QQ"],
+      ["09:11", "09:20", "编程"],
+    ]
+  );
+  assert.equal(JSON.stringify(loadedDay).includes(secretTitle), false);
+});
+
+test("144. Astra review regressions: cross-day closing ledger load, dual-gate manual guard, part inline #category, dead-insertion & tie fallback guards", async (t) => {
+  // 1) Cross-midnight brace in prevDay closed in today (with NO `{...}` in today's markdown) still loads today's ledger
+  const env = await mockJournal(t, false, undefined, { source: true });
+  env.note("日记/2026/12/2026-12-28.md", diary([], ["23 40{编程30m/聊QQ5m}"]));
+  env.note("日记/2026/12/2026-12-29.md", diary([], ["00 .15"]));
+  const adapterFiles = new Map([
+    [
+      "屏幕时间/2026-12/2026-12-28.pc.json",
+      JSON.stringify({
+        schemaVersion: 1,
+        device: "pc",
+        date: "2026-12-28",
+        timeline: [
+          { startSecOfDay: 23 * 3600 + 2400, endSecOfDay: 24 * 3600, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+        ],
+      }),
+    ],
+    [
+      "屏幕时间/2026-12/2026-12-29.pc.json",
+      JSON.stringify({
+        schemaVersion: 1,
+        device: "pc",
+        date: "2026-12-29",
+        timeline: [
+          { startSecOfDay: 0, endSecOfDay: 600, durationSec: 600, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+        ],
+      }),
+    ],
+    [
+      "屏幕时间/2026-12/2026-12-29.mobile.json",
+      JSON.stringify({
+        schemaVersion: 1,
+        device: "mobile",
+        date: "2026-12-29",
+        timeline: [
+          { startSecOfDay: 600, endSecOfDay: 900, durationSec: 300, id: "com.tencent.mobileqq", name: "QQ", boundItem: "聊QQ" },
+        ],
+      }),
+    ],
+  ]);
+  env.plugin.app.vault.adapter = {
+    exists: async (p) => adapterFiles.has(p),
+    read: async (p) => adapterFiles.get(p),
+  };
+  const loaded = await env.plugin.loadAllEnrichedDays();
+  const nextDay = loaded.find((d) => d.date === "2026-12-29");
+  assert.deepEqual(
+    nextDay.events.map((e) => [e.startLabel, e.endLabel, e.title, e.durationMin]),
+    [
+      ["前日 23:40", "00:10", "编程", 30],
+      ["00:10", "00:15", "聊QQ", 5],
+    ]
+  );
+  assert.deepEqual(
+    nextDay.dayBarSegments.map((s) => [s.startLabel, s.endLabel, s.title]),
+    [
+      ["00:00", "00:10", "编程"],
+      ["00:10", "00:15", "聊QQ"],
+    ]
+  );
+
+  // 2) Dual-gate guard: 1m matching ebook must NOT wipe 40m manual brace, AND 20m unbound Edge / background music with zero title overlap must NOT wipe brace
+  const date = "2026-12-29";
+  const guardLedgers = new Map([
+    [
+      date,
+      {
+        pc: {
+          schemaVersion: 1,
+          device: "pc",
+          date,
+          timeline: [
+            // 20m unbound Edge overlapping 09:00-09:20 {开发12m/查文档8m}
+            { startSecOfDay: 9 * 3600, endSecOfDay: 9 * 3600 + 1200, durationSec: 1200, id: "msedge.exe", name: "Microsoft Edge" },
+            // 35m screen activity matching 10:00-10:35 {散步#运动户外15m/读书20m}#生活起居
+            { startSecOfDay: 10 * 3600, endSecOfDay: 10 * 3600 + 900, durationSec: 900, id: "walk.exe", name: "散步", boundItem: "散步" },
+            { startSecOfDay: 10 * 3600 + 900, endSecOfDay: 10 * 3600 + 2100, durationSec: 1200, id: "book.exe", name: "读书", boundItem: "读书" },
+          ],
+        },
+        mobile: {
+          schemaVersion: 1,
+          device: "mobile",
+          date,
+          timeline: [
+            // 1m matching 读书 inside 14:00-14:40 {读书25m/浇花15m}+听歌 -> must NOT wipe 40m manual brace
+            { startSecOfDay: 14 * 3600 + 60, endSecOfDay: 14 * 3600 + 120, durationSec: 60, id: "com.read", name: "读书", boundItem: "读书" },
+          ],
+        },
+      },
+    ],
+  ]);
+  const cats = [
+    { id: "outdoor", name: "运动户外", color: "#46B5A4", keywords: ["散步"] },
+    { id: "life", name: "生活起居", color: "#86BC60", keywords: ["读书"] },
+  ];
+  const [gDay] = enrichDaysWithCategories(
+    parseMultiDayLogs(
+      [
+        {
+          date,
+          content: diary([], [
+            "09 00.20{开发12m/查文档8m}",
+            "10 00.35{散步#生活起居15m/读书20m}#运动户外",
+            "14 00.40{读书25m/浇花15m}+听歌",
+          ]),
+        },
+      ],
+      { transformDayEvents: createScreenLedgerTransformer(guardLedgers) }
+    ),
+    cats
+  );
+  // 09:00 kept original brace (unbound Edge has 0 title overlap)
+  assert.deepEqual(
+    gDay.events.filter((e) => e.startMinOfDay >= 540 && e.endMinOfDay <= 560).map((e) => [e.title, e.durationMin]),
+    [["开发", 12], ["查文档", 8]]
+  );
+  // 10:00 replaced by ledger AND classified purely by dictionary (legacy `#生活起居`/`#运动户外` ignored)
+  assert.deepEqual(
+    gDay.events.filter((e) => e.startMinOfDay >= 600 && e.endMinOfDay <= 635).map((e) => [e.title, e.categoryId]),
+    [["散步", "outdoor"], ["读书", "life"]]
+  );
+  // 14:00 kept original 40m manual brace (1m 读书 < 50% coverage), companion 听歌 stays covered (0 effective)
+  assert.deepEqual(
+    gDay.events.filter((e) => e.startMinOfDay >= 840 && e.endMinOfDay <= 880).map((e) => [e.title, Boolean(e.isCompanion), e.effectiveDurationMin]),
+    [["读书", false, 25], ["听歌", true, 0], ["浇花", false, 15]]
+  );
+
+  // 3) No reverse fallback to an already-filtered <60s mobile insertion
+  const pcChain = [
+    { startSecOfDay: 0, endSecOfDay: 300, switchSec: 0, durationSec: 300, device: "pc", title: "开发" },
+    { startSecOfDay: 300, endSecOfDay: 340, switchSec: 300, durationSec: 40, device: "pc", title: "邮件" },
+    { startSecOfDay: 340, endSecOfDay: 600, switchSec: 340, durationSec: 260, device: "pc", title: "开发" },
+  ];
+  const mobShort = [
+    { startSecOfDay: 285, endSecOfDay: 340, switchSec: 285, durationSec: 55, device: "mobile", title: "微信" },
+  ];
+  assert.deepEqual(
+    deduplicateDualDeviceTimeline(pcChain, mobShort).map((s) => [s.startSec, s.endSec, s.device, s.title]),
+    [
+      [0, 300, "pc", "开发"],
+      [300, 340, "pc", "邮件"],
+      [340, 600, "pc", "开发"],
+    ]
+  );
+
+  // 4) Exact same-second tie of 40s stays PC (never reverted to mobile)
+  const tieShort = deduplicateDualDeviceTimeline(
+    [{ startSecOfDay: 100, endSecOfDay: 140, switchSec: 100, durationSec: 40, device: "pc", title: "编程" }],
+    [{ startSecOfDay: 100, endSecOfDay: 140, switchSec: 100, durationSec: 40, device: "mobile", title: "微信" }]
+  );
+  assert.deepEqual(
+    tieShort.map((s) => [s.startSec, s.endSec, s.device, s.title]),
+    [[100, 140, "pc", "编程"]]
+  );
+});
+
+test("145. Trailing digit disambiguation quote (') across parser, minuteParts, formatTimelineShortName, tasks & editor spans", () => {
+  // 1) Basic event, plan suffix, hierarchy title, linkMarker, and minuteParts
+  const t1 = parseEventToken("00.20PS5'", 9);
+  assert.equal(t1.kind, "event");
+  assert.equal(t1.title, "PS5");
+  assert.equal(t1.disambigQuoteRaw, "'");
+
+  const t2 = parseEventToken("00.20PS5'00.30", 9);
+  assert.equal(t2.kind, "event");
+  assert.equal(t2.title, "PS5");
+  assert.equal(t2.planStartMin, 0);
+  assert.equal(t2.planEndMin, 30);
+
+  const t3 = parseEventToken("00.20电脑:FF14'00.30", 9);
+  assert.equal(t3.kind, "event");
+  assert.equal(t3.title, "电脑:FF14");
+  assert.equal(t3.planStartMin, 0);
+  assert.equal(t3.planEndMin, 30);
+
+  const t4 = parseEventToken("00.20PS5'1)00.30", 9);
+  assert.equal(t4.kind, "event");
+  assert.equal(t4.title, "PS5");
+  assert.equal(t4.linkMarker, "1)");
+  assert.equal(t4.planStartMin, 0);
+  assert.equal(t4.planEndMin, 30);
+
+  const t5 = parseEventToken("00.20{PS5'12m/摸鱼8m}", 9);
+  assert.equal(t5.kind, "event");
+  assert.deepEqual(
+    t5.minuteParts.map((p) => [p.title, p.durationMin, p.disambigQuoteRaw]),
+    [["PS5", 12, "'"], ["摸鱼", 8, ""]]
+  );
+
+  // 2) Exact span offsets in tokenizeHourLineWithSpans & editor/reading alignment
+  const line = "09 00.20PS5'00.30  20.40{PS5'12m/摸鱼8m}";
+  const { tokens } = tokenizeHourLineWithSpans(line);
+  assert.equal(line.slice(tokens[0].titleSpan.from, tokens[0].titleSpan.to), "PS5");
+  assert.equal(line.slice(tokens[0].planSpan.from, tokens[0].planSpan.to), "00.30");
+  assert.equal(line.slice(tokens[1].minuteSpans[0].titleSpan.from, tokens[1].minuteSpans[0].titleSpan.to), "PS5");
+  assert.equal(line.slice(tokens[1].minuteSpans[0].durationSpan.from, tokens[1].minuteSpans[0].durationSpan.to), "12m");
+
+  // 3) validateProjectShortName & formatTimelineShortName round-trip
+  assert.equal(validateProjectShortName("PS5").valid, true);
+  assert.equal(validateProjectShortName("PS5'").valid, true);
+  assert.equal(validateProjectShortName("电脑:FF14'").valid, true);
+  assert.equal(validateProjectShortName("PS5#玩").valid, false);
+  assert.equal(formatTimelineShortName("PS5"), "PS5'");
+  assert.equal(formatTimelineShortName("电脑:FF14"), "电脑:FF14'");
+  assert.equal(formatTimelineShortName("写代码"), "写代码");
+  for (const name of ["PS5", "电脑:FF14", "算法1", "写代码", "B站"]) {
+    const formatted = formatTimelineShortName(name);
+    assert.equal(parseEventToken("00" + formatted, 8).title, name);
+    const withPlan = parseEventToken("00.20" + formatted + "00.30", 8);
+    assert.equal(withPlan.title, name);
+    assert.equal(withPlan.planStartMin, 0);
+    assert.equal(withPlan.planEndMin, 30);
+  }
+
+  // 4) Task plan sync & auto-complete with digit-ending title
+  const before = diary(["- [ ] PS5' 0900-1000"], ["09", "10"]);
+  const synced = reconcilePlans(before, TODAY);
+  assert.match(synced.content, /09 PS5'00/);
+  assert.match(synced.content, /10 PS5'\.00/);
+  const after = synced.content.replace("09 PS5'00", "09 00.30PS5'00");
+  const done = reconcileTodoAutoComplete(after, TODAY, todoCompletionSnapshot(before, TODAY));
+  assert.match(done.content, /- \[x\] PS5' 0900-1000/);
+});
+
+test("146. Companion stack-layer rewrite (writeSeq DESC), full decoupling, Hardships #10/#11 & Suggestion #14", () => {
+  // 1) Standalone companion never mutates main lastEndAbs/pendingOpen/pendingInt; unmatched `.mm+title` warns
+  const [decoupled] = parseMultiDayLogs([
+    {
+      date: TODAY,
+      content: diary([], [
+        "08 00.10吃饭  20.50+听歌  .30散步",
+        "09 00.10早饭  .25+听播客",
+      ]),
+    },
+  ]);
+  assert.equal(decoupled.warnings.length, 1);
+  assert.match(decoupled.warnings[0].reason, /未闭合伴随/);
+  assert.match(decoupled.warnings[0].raw, /听播客/);
+  const walkEv = decoupled.events.find((e) => e.title === "散步");
+  assert.deepEqual([walkEv.startLabel, walkEv.endLabel, walkEv.durationMin], ["08:10", "08:30", 20]);
+
+  // 2) 3-layer companion stack: writeSeq DESC (last written on top), main overrides all
+  const [stackDay] = parseMultiDayLogs([
+    {
+      date: TODAY,
+      content: diary([], [
+        "09 00.50+听歌  10.40+播客  20.30+白噪音",
+        "10 00.50+听歌  10.40+播客  20.30吃饭",
+      ]),
+    },
+  ]);
+  assert.deepEqual(stackDay.warnings, []);
+  const nineBar = stackDay.dayBarSegments.filter((s) => s.startMinOfDay < 600);
+  assert.deepEqual(
+    nineBar.map((s) => [s.title, s.startLabel, s.endLabel]),
+    [
+      ["听歌", "09:00", "09:10"],
+      ["播客", "09:10", "09:20"],
+      ["白噪音", "09:20", "09:30"],
+      ["播客", "09:30", "09:40"],
+      ["听歌", "09:40", "09:50"],
+    ]
+  );
+  const tenBar = stackDay.dayBarSegments.filter((s) => s.startMinOfDay >= 600);
+  assert.deepEqual(
+    tenBar.map((s) => [s.title, s.startLabel, s.endLabel]),
+    [
+      ["听歌", "10:00", "10:10"],
+      ["播客", "10:10", "10:20"],
+      ["吃饭", "10:20", "10:30"],
+      ["播客", "10:30", "10:40"],
+      ["听歌", "10:40", "10:50"],
+    ]
+  );
+
+  // 3) Cross-day companion writeSeq: today's companion sits above yesterday's carried companion
+  const crossDays = parseMultiDayLogs([
+    { date: "2026-12-12", content: diary([], ["23 50+白噪音"]) },
+    { date: TODAY, content: diary([], ["00 10.30+听歌  .40+"]) },
+  ]);
+  assert.deepEqual(crossDays[1].warnings, []);
+  assert.deepEqual(
+    crossDays[1].dayBarSegments.map((s) => [s.title, s.startLabel, s.endLabel]),
+    [
+      ["白噪音", "00:00", "00:10"],
+      ["听歌", "00:10", "00:30"],
+      ["白噪音", "00:30", "00:40"],
+    ]
+  );
+
+  // 4) Composite open (`09 00吃饭+听播客  30学习`) closes attached companion with main; composite int shares span
+  const [compOpenDay] = parseMultiDayLogs([
+    {
+      date: TODAY,
+      content: diary([], [
+        "09 00吃饭+听播客  30.40学习",
+        "10 00.10早饭  int工作+听歌  40.50散步",
+      ]),
+    },
+  ]);
+  assert.deepEqual(compOpenDay.warnings, []);
+  const attachedPod = compOpenDay.events.find((e) => e.title === "听播客");
+  assert.deepEqual([attachedPod.startLabel, attachedPod.endLabel, attachedPod.durationMin, attachedPod.effectiveDurationMin], ["09:00", "09:30", 30, 0]);
+  const intSong = compOpenDay.events.find((e) => e.title === "听歌");
+  assert.deepEqual([intSong.startLabel, intSong.endLabel, intSong.durationMin, intSong.effectiveDurationMin], ["10:10", "10:40", 30, 0]);
+
+  // 5) Hardship #10: sortTimelineHourLines preserves overlapping companion writeSeq order
+  const overlapDoc = diary([], ["09 10.40+听歌  00.30+播客"]);
+  assert.equal(sortTimelineHourLines(overlapDoc, TODAY).content, overlapDoc);
+  assert.equal(reconcilePlans(overlapDoc, TODAY, planSnapshot(overlapDoc, TODAY)).content, overlapDoc);
+
+  // 6) Suggestion #14: split normal companion counts ONCE in aggregateRange & buildCategoryBreakdown
+  const [splitComp] = enrichDaysWithCategories(
+    parseMultiDayLogs([{ date: TODAY, content: diary([], ["08 10.50+听播客  20.40编程"]) }]),
+    DEFAULT_CATEGORIES
+  );
+  const agg = aggregateRange([splitComp], DEFAULT_CATEGORIES);
+  const podRank = agg.allEvents.find((e) => e.title === "听播客");
+  assert.deepEqual([podRank.count, podRank.minutes], [1, 40]);
+  const breakdown = [...buildCategoryBreakdown([splitComp]).values()].flat();
+  const podBreak = breakdown.find((e) => e.title === "听播客");
+  assert.deepEqual([podBreak.count, podBreak.minutes], [1, 20]);
+});
+
+test("147. Same-day variable syntax (`事项A)` -> `A)`) across tasks, timeline, cross-day isolation, screentime & editor", () => {
+  // 1) Task def + sequential task ref + rollover preservation + clean plan tokens
+  const doc = diary(
+    [
+      "- [ ] 插件开发:收账A) 0900-1000 (T",
+      "- [ ] A):写测试B) 1030",
+      "- [ ] 复习(A) 1100",
+    ],
+    [
+      "09 00.30A)00.30",
+      "10 00.20+A)  20.40B)",
+      "11 00.20复习(A)",
+      "14 00.20写论文C)1)00.30  20.40{C)12m/摸鱼8m}",
+      "15 00.20C）:终稿D）  20.40D)",
+    ]
+  );
+  const todos = readDiaryTodos(doc, TODAY);
+  assert.deepEqual(
+    todos.tasks.map((tk) => [tk.title, tk.varDef, tk.rawVarSuffix]),
+    [
+      ["插件开发:收账", "A", "A)"],
+      ["插件开发:收账:写测试", "B", "B)"],
+      ["复习(A)", null, ""],
+    ]
+  );
+  // Rollover (next day) keeps A) and B) suffixes even though plans are dropped
+  const nextLines = buildTodayTaskLines([{ date: TODAY, content: doc }], "2026-12-14");
+  assert.ok(nextLines.includes("- [ ] 插件开发:收账A)"));
+  assert.ok(nextLines.includes("- [ ] 插件开发:收账:写测试B)"));
+  // Planned tokens use pure restored title without A)
+  const planOnly = diary(["- [ ] 插件开发:收账A) 0900-1000 (T"], ["09", "10"]);
+  const synced = reconcilePlans(planOnly, TODAY);
+  assert.match(synced.content, /09 插件开发:收账00/);
+  assert.match(synced.content, /10 插件开发:收账\.00/);
+  assert.equal(synced.content.includes("A)00"), false);
+
+  // 2) Full timeline resolution with 0 warnings
+  const [day] = parseMultiDayLogs([{ date: TODAY, content: doc }]);
+  assert.deepEqual(day.warnings, []);
+  assert.deepEqual(
+    day.events.map((e) => [e.title, e.startLabel, e.endLabel, e.durationMin]),
+    [
+      ["插件开发:收账", "09:00", "09:30", 30],
+      ["插件开发:收账", "10:00", "10:20", 20],
+      ["插件开发:收账:写测试", "10:20", "10:40", 20],
+      ["复习(A)", "11:00", "11:20", 20],
+      ["写论文", "14:00", "14:20", 20],
+      ["写论文", "14:20", "14:32", 12],
+      ["摸鱼", "14:32", "14:40", 8],
+      ["写论文:终稿", "15:00", "15:20", 20],
+      ["写论文:终稿", "15:20", "15:40", 20],
+    ]
+  );
+
+  // 3) Auto-complete & reminders match `A)` references to `事项A)` task
+  const remBefore = diary(["- [ ] 写周报A) 1400 (T"], ["14"]);
+  const remAfter = diary(["- [ ] 写周报A) 1400 (T"], ["14 00.20A)"]);
+  assert.deepEqual(collectTodayTodoReminders(remAfter, TODAY).items, []);
+  const doneRem = reconcileTodoAutoComplete(remAfter, TODAY, todoCompletionSnapshot(remBefore, TODAY));
+  assert.match(doneRem.content, /- \[x\] 写周报A\) 1400 \(T/);
+
+  // 4) Duplicate definition warns & keeps first; undefined ref warns & keeps literal
+  const [errDay] = parseMultiDayLogs([
+    {
+      date: TODAY,
+      content: diary([], ["09 00.10甲A)  10.20乙A)  20.30A)  30.40Z)"]),
+    },
+  ]);
+  assert.equal(errDay.warnings.length, 2);
+  assert.deepEqual(errDay.events.map((e) => e.title), ["甲", "乙", "甲", "Z)"]);
+
+  // 5) Cross-day isolation: carried open retains restored title, next day does NOT inherit varMap
+  const crossVarDays = parseMultiDayLogs([
+    { date: "2026-12-12", content: diary(["- [ ] 写论文A)"], ["23 50A)"]) },
+    { date: TODAY, content: diary([], ["00 .10", "09 00.10A)"]) },
+  ]);
+  assert.equal(crossVarDays[1].events[0].title, "写论文");
+  assert.equal(crossVarDays[1].events[1].title, "A)");
+  assert.equal(crossVarDays[1].warnings.length, 1);
+
+  // 6) Variable inside `{A)12m/摸鱼8m}` feeds restored title into screentime replacement overlap gate
+  const ledgers = new Map([
+    [
+      TODAY,
+      {
+        pc: {
+          schemaVersion: 1,
+          device: "pc",
+          date: TODAY,
+          timeline: [
+            { startSecOfDay: 14 * 3600, endSecOfDay: 14 * 3600 + 720, durationSec: 720, id: "Code.exe", name: "VS Code", boundItem: "写论文" },
+            { startSecOfDay: 14 * 3600 + 720, endSecOfDay: 14 * 3600 + 1200, durationSec: 480, id: "msedge.exe", name: "Edge", boundItem: "摸鱼" },
+          ],
+        },
+      },
+    ],
+  ]);
+  const [stVarDay] = parseMultiDayLogs(
+    [{ date: TODAY, content: diary(["- [ ] 写论文A)"], ["14 00.20{A)12m/摸鱼8m}"]) }],
+    { transformDayEvents: createScreenLedgerTransformer(ledgers) }
+  );
+  assert.deepEqual(
+    stVarDay.events.map((e) => [e.title, e.durationMin, Boolean(e.fromScreenLedger)]),
+    [["写论文", 12, true], ["摸鱼", 8, true]]
+  );
+
+  // 7) Editor CM6 (with off-viewport top task) + reading paragraph lossless rendering
+  const { createTimelineEditorExtension, decorateReadingParagraph } = loadTimelineSource("editor.js");
+  const varCats = [{ id: "core", name: "工作学习", color: "#3B82B8", keywords: ["写论文"] }];
+  const edDoc = diary(["- [ ] 写论文A) 0900"], ["14 00.20A)  20.40A):润色  40.50未知B)"]);
+  const edPlugin = { editorExtension: createTimelineEditorExtension(() => varCats) };
+  // Simulate scrolled viewport containing ONLY line 14 (top task line is off-viewport)
+  const line14 = "14 00.20A)  20.40A):润色  40.50未知B)";
+  const line14Start = edDoc.indexOf(line14);
+  const line14End = line14Start + line14.length;
+  const cmFull = timelineDecorations(edPlugin, edDoc)
+    .filter((r) => r.from >= line14Start && r.to <= line14End)
+    .map((r) => [r.decoration.class, edDoc.slice(r.from, r.to)]);
+  assert.ok(cmFull.some(([cls, txt]) => cls.includes("tj-time-plan") && cls.includes("tj-title-classified") && txt === "A)"));
+  assert.ok(cmFull.some(([cls, txt]) => cls === "tj-time-plan" && txt === "B)"));
+  assert.ok(cmFull.some(([cls, txt]) => cls === "tj-title-unclassified" && txt === "未知"));
+
+  const line14Idx = edDoc.split("\n").indexOf(line14);
+  const reading = [];
+  decorateReadingParagraph(
+    {
+      textContent: line14,
+      empty() {},
+      addClass() {},
+      createDiv: () => ({
+        appendText: (text) => reading.push(["", text]),
+        createSpan: ({ cls, text }) => reading.push([cls, text]),
+      }),
+    },
+    varCats,
+    { text: edDoc, lineStart: line14Idx, lineEnd: line14Idx }
+  );
+  assert.equal(reading.map(([, txt]) => txt).join(""), line14);
+  assert.ok(reading.some(([cls, txt]) => cls.includes("tj-time-plan") && cls.includes("tj-title-classified") && txt === "A)"));
+});
+
+test("148. int{A,B,C} lexing, priorityHints, sort lock & editor highlighting (Hardship #3)", () => {
+  // 1) Bare int & int{A,B,C} (ASCII & fullwidth comma)
+  const bare = parseEventToken("int", 9);
+  assert.equal(bare.kind, "warning");
+  assert.equal(bare.isBareInt, true);
+  assert.deepEqual(bare.priorityHints, []);
+
+  const hint1 = parseEventToken("int{看视频,刷手机}", 9);
+  assert.equal(hint1.kind, "warning");
+  assert.equal(hint1.isBareInt, true);
+  assert.deepEqual(hint1.priorityHints, ["看视频", "刷手机"]);
+
+  const hint2 = parseEventToken("int{看视频，刷手机，电脑:B站}", 9);
+  assert.equal(hint2.kind, "warning");
+  assert.equal(hint2.isBareInt, true);
+  assert.deepEqual(hint2.priorityHints, ["看视频", "刷手机", "电脑:B站"]);
+
+  // 2) Existing minute-part int{A10m/B5m} stays 100% compatible
+  const minInt = parseEventToken("int{看视频10m/刷手机5m}", 9);
+  assert.equal(minInt.kind, "interpolated");
+  assert.equal(minInt.minuteParts.length, 2);
+
+  // 3) VarDef inside int{...} warns
+  const varDefInt = parseEventToken("int{看视频A),刷手机}", 9);
+  assert.equal(varDefInt.kind, "warning");
+  assert.equal(varDefInt.isBareInt, true);
+  assert.match(varDefInt.reason, /变量/);
+
+  // 4) Space inside int{...} never swallows trailing plan slot
+  const spacedLine = "09 00.10吃饭  int{看视频, 刷手机}  写作30";
+  const { tokens } = tokenizeHourLineWithSpans(spacedLine);
+  assert.equal(tokens.at(-1).kind, "plan-only");
+  assert.equal(tokens.at(-1).title, "写作");
+
+  // 5) Auto-sort & plan sync lock both bare `int` and `int{...}` in place
+  const lockedDoc = diary([], ["09 00.10早饭  int{看视频,刷手机}  40.50出门  写作55", "10 00.10甲  int  30.40乙"]);
+  assert.equal(sortTimelineHourLines(lockedDoc, TODAY).content, lockedDoc);
+  assert.equal(reconcilePlans(lockedDoc, TODAY, planSnapshot(lockedDoc, TODAY)).content, lockedDoc);
+
+  // 6) Editor highlights `int` as tj-time-actual and reading paragraph stays exact
+  const { createTimelineEditorExtension, decorateReadingParagraph } = loadTimelineSource("editor.js");
+  const line = "09 00.10早饭  int{看视频,刷手机}  40.50出门";
+  const content = diary([], [line]);
+  const edPlugin = { editorExtension: createTimelineEditorExtension(() => DEFAULT_CATEGORIES) };
+  const cm = timelineDecorations(edPlugin, content)
+    .filter((r) => r.to > r.from)
+    .map((r) => [r.decoration.class, content.slice(r.from, r.to)]);
+  assert.ok(cm.some(([cls, txt]) => cls === "tj-time-actual" && txt === "int"));
+  const reading = [];
+  const idx = content.split("\n").indexOf(line);
+  decorateReadingParagraph(
+    {
+      textContent: line,
+      empty() {},
+      addClass() {},
+      createDiv: () => ({
+        appendText: (text) => reading.push(["", text]),
+        createSpan: ({ cls, text }) => reading.push([cls, text]),
+      }),
+    },
+    DEFAULT_CATEGORIES,
+    { text: content, lineStart: idx, lineEnd: idx }
+  );
+  assert.equal(reading.map(([, txt]) => txt).join(""), line);
+});
+
+test("149. Abolish #inlineCategory + independent `主事项:子事项` dictionary classification & editor/view support (Hardship #13)", () => {
+  // 1) normalizeHierarchyTitle
+  assert.equal(normalizeHierarchyTitle("  电脑 ： B站  "), "电脑:B站");
+  assert.equal(normalizeHierarchyTitle("电脑: B站:番剧"), "电脑:B站:番剧");
+  assert.equal(normalizeHierarchyTitle("电脑:"), "电脑");
+  assert.equal(normalizeHierarchyTitle("电脑： "), "电脑");
+
+  // 2) Exact sub-item classification overrides main fallback; unmatched sub falls back to main & never enters unclassifiedItems
+  const cats = [
+    { id: "core", name: "工作学习", color: "#3B82B8", keywords: ["电脑"] },
+    { id: "browse", name: "碎片消遣", color: "#DC7A82", keywords: ["电脑 ： B站"] },
+    { id: "play", name: "专注娱乐", color: "#C4639A", keywords: [] },
+  ];
+  const r1 = classifyEventTitle("电脑:B站", "工作学习", cats);
+  assert.equal(r1.id, "browse");
+  assert.equal(r1.matchScope, "exact-sub");
+
+  const r2 = classifyEventTitle("电脑：B站", null, cats);
+  assert.equal(r2.id, "browse");
+  assert.equal(r2.matchScope, "exact-sub");
+
+  const r3 = classifyEventTitle("电脑:写代码", "碎片消遣", cats);
+  assert.equal(r3.id, "core");
+  assert.equal(r3.matchScope, "main-fallback");
+
+  // 3) addKeywordPermanently / findExactKeywordCategoryId / removeKeywordPermanently support sub-items
+  const added = addKeywordPermanently(cats, "play", "电脑 ： Rimworld");
+  assert.equal(findExactKeywordCategoryId(added, "电脑:Rimworld"), "play");
+  assert.equal(classifyEventTitle("电脑:Rimworld", null, added).id, "play");
+  const removed = removeKeywordPermanently(added, "电脑：Rimworld");
+  assert.equal(findExactKeywordCategoryId(removed, "电脑:Rimworld"), null);
+  assert.equal(classifyEventTitle("电脑:Rimworld", null, removed).id, "core");
+
+  // 4) unclassifiedItems ignores sub-items whose main title is already classified
+  const [day] = enrichDaysWithCategories(
+    parseMultiDayLogs([{ date: TODAY, content: diary([], ["09 00.20电脑:写代码  20.40电脑:B站  40.50未知:子项#工作学习"]) }]),
+    cats
+  );
+  const agg = aggregateRange([day], cats);
+  assert.deepEqual(
+    agg.unclassifiedItems.map((u) => [u.title, u.totalMinutes]),
+    [["未知", 10]]
+  );
+
+  // 5) Editor highlights full `电脑:B站` for exact-sub match vs only `电脑` for main-fallback
+  const { createTimelineEditorExtension } = loadTimelineSource("editor.js");
+  const line = "09 00.20电脑:B站  20.40电脑:写代码";
+  const content = diary([], [line]);
+  const edPlugin = { editorExtension: createTimelineEditorExtension(() => cats) };
+  const titleDecos = timelineDecorations(edPlugin, content)
+    .filter((r) => r.decoration.class === "tj-title-classified")
+    .map((r) => content.slice(r.from, r.to));
+  assert.deepEqual(titleDecos, ["电脑:B站", "电脑"]);
+});
+
+test("150. screentime.js upgrades: browser guard, shared naming, priorityRank dedupe & Hardship #2 minute consistency", () => {
+  // 1) isKnownBrowserProcess
+  assert.equal(isKnownBrowserProcess("msedge.exe"), true);
+  assert.equal(isKnownBrowserProcess("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), true);
+  assert.equal(isKnownBrowserProcess("zen"), true);
+  assert.equal(isKnownBrowserProcess("Code.exe"), false);
+  assert.equal(isKnownBrowserProcess("wechat.exe"), false);
+
+  // 2) resolveLedgerSegmentTitle: PC window > site > app > boundItem; Mobile packageName; strict privacy guard
+  const splitBindings = {
+    pc: {
+      pcRules: [
+        { processName: "msedge", matchType: "app", pattern: "", itemName: "浏览器泛用" },
+        { processName: "msedge", matchType: "site", pattern: "B站", itemName: "电脑:B站" },
+        { processName: "msedge", matchType: "window", pattern: "公开课", itemName: "学习:公开课" },
+      ],
+    },
+    mobile: {
+      mobileRules: [{ packageName: "tv.danmaku.bili", itemName: "手机:B站" }],
+    },
+  };
+  assert.deepEqual(
+    resolveLedgerSegmentTitle({ id: "msedge.exe", name: "Edge", site: "B站", title: "MIT 公开课" }, "pc", splitBindings),
+    { title: "学习:公开课", bound: true, isBrowserSite: false }
+  );
+  assert.deepEqual(
+    resolveLedgerSegmentTitle({ id: "msedge.exe", name: "Edge", title: "B站" }, "pc", splitBindings),
+    { title: "电脑:B站", bound: true, isBrowserSite: false }
+  );
+  assert.deepEqual(
+    resolveLedgerSegmentTitle({ id: "msedge.exe", name: "Edge", title: "普通网页" }, "pc", splitBindings),
+    { title: "浏览器泛用", bound: true, isBrowserSite: false }
+  );
+  assert.deepEqual(
+    resolveLedgerSegmentTitle({ id: "tv.danmaku.bili", name: "哔哩哔哩" }, "mobile", splitBindings),
+    { title: "手机:B站", bound: true, isBrowserSite: false }
+  );
+  // Unbound privacy guard: browser short spaceless/pathless site name allowed, long/spaced/path/non-browser blocked
+  assert.deepEqual(
+    resolveLedgerSegmentTitle({ id: "chrome.exe", name: "Chrome", title: "GitHub" }, "pc", null),
+    { title: "GitHub", bound: false, isBrowserSite: true }
+  );
+  assert.deepEqual(
+    resolveLedgerSegmentTitle({ id: "chrome.exe", name: "Chrome", title: "机密草稿 - Google Docs" }, "pc", null),
+    { title: "Chrome", bound: false, isBrowserSite: false }
+  );
+  assert.deepEqual(
+    resolveLedgerSegmentTitle({ id: "chrome.exe", name: "Chrome", title: "C:\\Users\\secret\\a.html" }, "pc", null),
+    { title: "Chrome", bound: false, isBrowserSite: false }
+  );
+  assert.deepEqual(
+    resolveLedgerSegmentTitle({ id: "Code.exe", name: "VS Code", title: "secret.env" }, "pc", null),
+    { title: "VS Code", bound: false, isBrowserSite: false }
+  );
+
+  // 3) deduplicateDualDeviceTimeline with options.priorityRank (higher rank beats later switchSec; <60s blip reverts)
+  const pcSegs = [
+    { startSecOfDay: 0, endSecOfDay: 600, switchSec: 0, durationSec: 600, device: "pc", title: "看视频" },
+  ];
+  const mobSegs = [
+    { startSecOfDay: 120, endSecOfDay: 420, switchSec: 120, durationSec: 300, device: "mobile", title: "刷手机" },
+  ];
+  const rankMap = { "看视频": 2, "刷手机": 1 };
+  const ranked = deduplicateDualDeviceTimeline(pcSegs, mobSegs, {
+    priorityRank: (seg) => rankMap[seg.title] || 0,
+  });
+  assert.deepEqual(
+    ranked.map((s) => [s.startSec, s.endSec, s.title]),
+    [[0, 600, "看视频"]]
+  );
+  // Short 40s high-rank blip reverts to lower-rank fallback
+  const pcShortHi = [
+    { startSecOfDay: 200, endSecOfDay: 240, switchSec: 200, durationSec: 40, device: "pc", title: "看视频" },
+  ];
+  const mobBase = [
+    { startSecOfDay: 0, endSecOfDay: 600, switchSec: 0, durationSec: 600, device: "mobile", title: "刷手机" },
+  ];
+  const reverted = deduplicateDualDeviceTimeline(pcShortHi, mobBase, {
+    priorityRank: (seg) => rankMap[seg.title] || 0,
+  });
+  assert.deepEqual(
+    reverted.map((s) => [s.startSec, s.endSec, s.title]),
+    [[0, 600, "刷手机"]]
+  );
+
+  // 4) Hardship #2: replaceBraceEventsWithScreenLedgers rejects divergent totals & 0m-dropped declared items
+  const date = "2026-12-29";
+  const divLedgers = new Map([
+    [
+      date,
+      {
+        pc: {
+          schemaVersion: 1,
+          device: "pc",
+          date,
+          timeline: [
+            // 09:00-09:30: ledger says 28m 编程 + 2m 聊QQ, brace says 15m 编程 + 15m 聊QQ (abs diff 26 > 4 -> keep brace!)
+            { startSecOfDay: 9 * 3600, endSecOfDay: 9 * 3600 + 1680, durationSec: 1680, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+            { startSecOfDay: 9 * 3600 + 1680, endSecOfDay: 9 * 3600 + 1800, durationSec: 120, id: "qq.exe", name: "QQ", boundItem: "聊QQ" },
+            // 10:00-10:20: ledger says 20m 编程 + 0m 聊QQ (聊QQ dropped to 0m -> keep brace!)
+            { startSecOfDay: 10 * 3600, endSecOfDay: 10 * 3600 + 1200, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+          ],
+        },
+      },
+    ],
+  ]);
+  const [guardedDay] = parseMultiDayLogs(
+    [
+      {
+        date,
+        content: diary([], [
+          "09 00.30{编程15m/聊QQ15m}",
+          "10 00.20{编程18m/聊QQ2m}",
+        ]),
+      },
+    ],
+    { transformDayEvents: createScreenLedgerTransformer(divLedgers) }
+  );
+  assert.deepEqual(
+    guardedDay.events.map((e) => [e.startLabel, e.endLabel, e.title, e.durationMin, Boolean(e.fromScreenLedger)]),
+    [
+      ["09:00", "09:15", "编程", 15, false],
+      ["09:15", "09:30", "聊QQ", 15, false],
+      ["10:00", "10:18", "编程", 18, false],
+      ["10:18", "10:20", "聊QQ", 2, false],
+    ]
+  );
+});
+
+test("151. Android todo-reminder.sh Wave 1 parity: companion decoupling, PS5', A) vars & int{A,B,C}", (t) => {
+  const shell = ["C:/Program Files/Git/bin/sh.exe", "/bin/sh"].find((p) => fs.existsSync(p));
+  if (!shell) {
+    t.skip("POSIX shell unavailable");
+    return;
+  }
+  const root = makeProjectTempDir(t, "wave1-shell-parity-");
+  const dir = path.join(root, "日记", "2026", "12");
+  fs.mkdirSync(dir, { recursive: true });
+  const runShell = (prevText, todayText, nowTime) => {
+    const prevPath = path.join(dir, "2026-12-12.md");
+    if (prevText != null) fs.writeFileSync(prevPath, prevText, "utf8");
+    else if (fs.existsSync(prevPath)) fs.unlinkSync(prevPath);
+    fs.writeFileSync(path.join(dir, TODAY + ".md"), todayText, "utf8");
+    return JSON.parse(
+      execFileSync(
+        shell,
+        [
+          path.join(ROOT, "scripts/android-reminder/todo-reminder.sh").replace(/\\/g, "/"),
+          "step",
+          "--vault",
+          root.replace(/\\/g, "/"),
+          "--state-dir",
+          path.join(root, "st-" + Math.random().toString(36).slice(2, 8)).replace(/\\/g, "/"),
+          "--now",
+          TODAY + " " + nowTime,
+          "--dry-run",
+        ],
+        { encoding: "utf8", windowsHide: true }
+      )
+    );
+  };
+
+  const cases = [
+    // Trailing quote disambiguation
+    [null, diary(["- [ ] PS5' 0810 (T"], ["08 00.15PS5'"]), "08:09:00"],
+    // Task var def A) -> timeline A) & A):子项 & {A)10m/休息5m}
+    [null, diary(["- [ ] 写周报A) 0810 (T", "- [ ] A):终稿 0830 (T"], ["08 00.15A)  15.35A):终稿"]), "08:09:00"],
+    [null, diary(["- [ ] 写周报A) 0810 (T"], ["08 00.20{A)12m/摸鱼8m}"]), "08:09:00"],
+    // Cross-day isolation: yesterday A) does NOT resolve today's A)
+    [diary(["- [ ] 写周报A)"], ["23 00.10A)"]), diary(["- [ ] 写周报 0810 (T"], ["08 00.15A)"]), "08:09:00"],
+    // int{看视频,刷手机} skipped without false completion
+    [null, diary(["- [ ] 看视频 0820 (T"], ["08 00.10早饭  int{看视频,刷手机}  40.50出门"]), "08:19:00"],
+    // Attached open companion auto-closes when main closes by next start
+    [null, diary(["- [ ] 听播客 0820 (T"], ["08 00吃饭+听播客  30.40出门"]), "08:19:00"],
+    // Unmatched `.mm+名` does NOT inherit main lastEndMin
+    [null, diary(["- [ ] 听播客 0820 (T"], ["08 00.10早饭  .25+听播客"]), "08:19:00"],
+  ];
+
+  for (const [prevText, todayText, nowTime] of cases) {
+    const coreItems = collectTodayTodoReminders(
+      todayText,
+      TODAY,
+      prevText ? { prevDate: "2026-12-12", prevContent: prevText } : {}
+    ).items;
+    const [hh, mm] = nowTime.split(":").map(Number);
+    const nowMin = hh * 60 + mm;
+    const expectedDue = coreItems.filter((it) => it.triggerMin <= nowMin && nowMin <= Math.max(it.triggerMin + 2, it.targetMin));
+    const shOut = runShell(prevText, todayText, nowTime);
+    assert.equal(shOut.dueCount, expectedDue.length, todayText);
+    for (const item of expectedDue) {
+      assert.ok(shOut.msg.includes(item.displayTitle), `${item.displayTitle} missing from ${shOut.msg}`);
+    }
+  }
+});
+
+test("152. Reconcile core: whitelist vs empty whitelist, pure blank preservation & plan/ref/var lock guards", () => {
+  const date = "2026-12-30";
+  const pcLedger = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    updatedAt: "2026-12-30T18:00:00+08:00",
+    timeline: [
+      // 08:30-09:00 pure blank gap -> MUST NOT be filled!
+      { startSecOfDay: 8 * 3600 + 1800, endSecOfDay: 9 * 3600, durationSec: 1800, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      // 09:00-09:40 whitelist `电脑` -> SHOULD be filled when in whitelist
+      { startSecOfDay: 9 * 3600, endSecOfDay: 9 * 3600 + 1200, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 9 * 3600 + 1200, endSecOfDay: 9 * 3600 + 2400, durationSec: 1200, id: "msedge.exe", name: "Edge", boundItem: "查文档" },
+      // 10:00-10:30 bare `int` -> SHOULD be filled even when whitelist is empty
+      { startSecOfDay: 10 * 3600, endSecOfDay: 10 * 3600 + 1800, durationSec: 1800, id: "Code.exe", name: "VS Code", boundItem: "写代码" },
+      // 11:00-11:30 plan-bound `电脑` / `电脑A)` / `11 00.30` bare pair -> MUST STAY LOCKED!
+      { startSecOfDay: 11 * 3600, endSecOfDay: 11 * 3600 + 1800, durationSec: 1800, id: "Code.exe", name: "VS Code", boundItem: "写代码" },
+      { startSecOfDay: 12 * 3600, endSecOfDay: 12 * 3600 + 1800, durationSec: 1800, id: "Code.exe", name: "VS Code", boundItem: "写代码" },
+      { startSecOfDay: 13 * 3600, endSecOfDay: 13 * 3600 + 1800, durationSec: 1800, id: "Code.exe", name: "VS Code", boundItem: "写代码" },
+    ],
+  };
+
+  const doc = diary([], [
+    "08 00.30吃早餐",
+    "09 00.40电脑  40.55出门",
+    "10 int  30.50午饭",
+    "11 00.30电脑00  35.50电脑A)",
+    "12 00.30A)  35.50电脑1)",
+    "13 00.30  电脑30",
+  ]);
+
+  // Default whitelist (`undefined` -> ["电脑", "手机"])
+  assert.deepEqual(parseRewritableItems(undefined), DEFAULT_REWRITABLE_ITEMS);
+  assert.deepEqual(parseRewritableItems(""), []);
+  assert.deepEqual(parseRewritableItems("   "), []);
+  assert.deepEqual(parseRewritableItems("电脑，平板, 手机"), ["电脑", "平板", "手机"]);
+
+  const resDefault = reconcileDiaryTimeline({ content: doc, date, pcLedger });
+  assert.equal(resDefault.ok, true);
+  assert.equal(resDefault.changed, true);
+  // 08:30-09:00 pure blank MUST stay untouched!
+  assert.ok(resDefault.content.includes("08 00.30吃早餐\n"));
+  // 09 whitelist `00.40电脑` rewritten with minimal chain (omits `.40` before locked `40.55出门`!)
+  assert.ok(resDefault.content.includes("09 00编程  20查文档  40.55出门\n"));
+  // 10 bare `int` fills from 09:55->10:30 (10:00-10:30 active; 09:55-10:00 is 5m >= 5m offline gap!)
+  assert.ok(resDefault.content.includes("10 00写代码  30.50午饭\n"));
+  // 11, 12, 13 plan-bound / varDef / varRef / linkMarker / bare-pair MUST stay 100% untouched!
+  assert.ok(resDefault.content.includes("11 00.30电脑00  35.50电脑A)\n"));
+  assert.ok(resDefault.content.includes("12 00.30A)  35.50电脑1)\n"));
+  assert.ok(resDefault.content.includes("13 00.30  电脑30\n"));
+
+  // Explicit empty string `""` whitelist -> ONLY fills bare `int`, NEVER rewrites `09 00.40电脑`!
+  const resEmptyWl = reconcileDiaryTimeline({ content: doc, date, pcLedger, rewritableItems: "" });
+  assert.equal(resEmptyWl.changed, true);
+  assert.deepEqual(resEmptyWl.rewritableItems, []);
+  assert.ok(resEmptyWl.content.includes("09 00.40电脑  40.55出门\n"));
+  assert.ok(resEmptyWl.content.includes("10 00写代码  30.50午饭\n"));
+});
+
+test("153. Reconcile int{A,B,C}: strict stack order (A < B < C < unmentioned), var expansion, prefix & device match, zero-hit warning & Hardship #2 direct chain", () => {
+  const date = "2026-12-30";
+  const pcLedger = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      // Hour 09: PC plays 看视频:番剧 09:00-09:30 continuously (switches at 09:14 too!)
+      { startSecOfDay: 9 * 3600, endSecOfDay: 9 * 3600 + 840, durationSec: 840, id: "msedge.exe", name: "Edge", boundItem: "看视频:番剧" },
+      { startSecOfDay: 9 * 3600 + 840, endSecOfDay: 9 * 3600 + 1800, durationSec: 960, id: "msedge.exe", name: "Edge", boundItem: "看视频:番剧" },
+      // Hour 10: PC static 编程 10:00-10:20
+      { startSecOfDay: 10 * 3600, endSecOfDay: 10 * 3600 + 1200, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      // Hour 11: PC 写代码 11:00-11:20 (device generic test: int{电脑,刷手机})
+      { startSecOfDay: 11 * 3600, endSecOfDay: 11 * 3600 + 1200, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "写代码" },
+    ],
+  };
+  const mobileLedger = {
+    schemaVersion: 1,
+    device: "mobile",
+    date,
+    timeline: [
+      // Hour 09: Mobile 刷手机 09:08-09:20 (12m), then unmentioned 记笔记 09:20-09:30 (10m)
+      { startSecOfDay: 9 * 3600 + 480, endSecOfDay: 9 * 3600 + 1200, durationSec: 720, id: "com.weibo", name: "微博", boundItem: "刷手机" },
+      { startSecOfDay: 9 * 3600 + 1200, endSecOfDay: 9 * 3600 + 1800, durationSec: 600, id: "md.obsidian", name: "Obsidian", boundItem: "记笔记" },
+      // Hour 10: Mobile 刷手机 10:05-10:15 (under default switchSec, mobile would beat static PC 编程;
+      //          under int{刷手机}, 刷手机 is rank=1 while unmentioned 编程 is rank=2 (top!) -> 编程 WINS 100%!)
+      { startSecOfDay: 10 * 3600 + 300, endSecOfDay: 10 * 3600 + 900, durationSec: 600, id: "com.weibo", name: "微博", boundItem: "刷手机" },
+      // Hour 11: Mobile 刷手机 11:05-11:15 (under int{电脑,刷手机}, 电脑=rank 1, 刷手机=rank 2 -> 刷手机 wins 11:05-11:15!)
+      { startSecOfDay: 11 * 3600 + 300, endSecOfDay: 11 * 3600 + 900, durationSec: 600, id: "com.weibo", name: "微博", boundItem: "刷手机" },
+    ],
+  };
+
+  // Use day variable A) = 看视频, plus an intentionally unmatched hint `不存在项` to trigger zero-hit warning!
+  const doc = diary(["- [x] 看视频A)"], [
+    "08 00.59早饭",
+    "09 int{A),刷手机,不存在项}  30.40出门",
+    "10 00.00定位  int{刷手机}  20.30休息",
+    "11 00.00定位  int{电脑,刷手机}  20.30休息",
+  ]);
+
+  const res = reconcileDiaryTimeline({ content: doc, date, pcLedger, mobileLedger });
+  assert.equal(res.ok, true);
+  assert.equal(res.changed, true);
+
+  // Zero-hit explicit warning MUST fire for `不存在项`
+  assert.equal(res.priorityWarnings.length, 1);
+  assert.equal(res.priorityWarnings[0].hint, "不存在项");
+  assert.match(res.priorityWarnings[0].message, /优先级提示「不存在项」在该时段双端底账中未命中任何记录/);
+
+  // Parse rewritten diary and verify exact intervals!
+  const [day] = parseMultiDayLogs([{ date, content: res.content }]);
+  assert.equal(day.warnings.length, 0);
+
+  // Hour 09: A) expands to 看视频 -> main-title matches 看视频:番剧 (rank=1) < 刷手机 (rank=2) < unmentioned 记笔记 (rank=4)!
+  // Even though PC switched at 09:14, 刷手机 (rank=2) strictly overrides 看视频:番剧 (rank=1) for 09:08-09:20!
+  // And Hardship #2 dual insurance: <= 3 segments with priority intervention -> written as clean ordinary chain (no brace)!
+  const h9Line = res.content.split("\n").find((l) => l.startsWith("09 "));
+  assert.equal(h9Line.includes("{"), false, "Hardship #2: <=3 segments with priority intervention must emit direct chain, not brace");
+  const h9Events = day.events.filter((e) => e.startMinOfDay >= 539 && e.endMinOfDay <= 570);
+  assert.deepEqual(
+    h9Events.map((e) => [e.title, e.startLabel, e.endLabel]),
+    [
+      ["看视频:番剧", "08:59", "09:08"],
+      ["刷手机", "09:08", "09:20"],
+      ["记笔记", "09:20", "09:30"],
+    ]
+  );
+
+  // Hour 10: unmentioned 编程 (rank=2) strictly beats listed 刷手机 (rank=1) across 10:00-10:20!
+  const h10Events = day.events.filter((e) => e.startMinOfDay >= 600 && e.endMinOfDay <= 620 && e.durationMin > 0);
+  assert.deepEqual(
+    h10Events.map((e) => [e.title, e.startLabel, e.endLabel]),
+    [["编程", "10:00", "10:20"]]
+  );
+
+  // Hour 11: device generic `电脑` (rank=1) beaten by named `刷手机` (rank=2) for 11:05-11:15 (3 segments direct chain!)
+  const h11Line = res.content.split("\n").find((l) => l.startsWith("11 "));
+  assert.equal(h11Line.includes("{"), false);
+  const h11Events = day.events.filter((e) => e.startMinOfDay >= 660 && e.endMinOfDay <= 680 && e.durationMin > 0);
+  assert.deepEqual(
+    h11Events.map((e) => [e.title, e.startLabel, e.endLabel]),
+    [
+      ["写代码", "11:00", "11:05"],
+      ["刷手机", "11:05", "11:15"],
+      ["写代码", "11:15", "11:20"],
+    ]
+  );
+});
+
+test("154. Reconcile naming: live split/legacy bindings, dict match, 电脑:/手机: fallback, privacy guard & PS5'/FF14' round-trip", () => {
+  const date = "2026-12-30";
+  const secretWindow = "TOP_SECRET_CONTRACT_2026.docx";
+  const pcBindings = {
+    schemaVersion: 1,
+    pcRules: [
+      { processName: "ps5remote", matchType: "app", pattern: "", itemName: "PS5" },
+      { processName: "msedge", matchType: "site", pattern: "B站", itemName: "看视频" },
+    ],
+  };
+  const legacyBindings = {
+    schemaVersion: 1,
+    pcRules: [{ processName: "ps5remote", matchType: "app", pattern: "", itemName: "旧规则不应覆盖PC独立表" }],
+    mobileRules: [{ packageName: "com.tencent.mobileqq", itemName: "聊QQ" }],
+  };
+  const pcLedger = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      // 09:00-09:12: bound via split pcBindings -> `PS5` -> formatted as `PS5'`
+      { startSecOfDay: 9 * 3600, endSecOfDay: 9 * 3600 + 720, durationSec: 720, id: "ps5remote.exe", name: "PS Remote", title: secretWindow },
+      // 09:12-09:20: unbound non-browser `FF14` with private window title -> MUST NOT leak secretWindow, becomes `电脑:FF14'`
+      { startSecOfDay: 9 * 3600 + 720, endSecOfDay: 9 * 3600 + 1200, durationSec: 480, id: "ffxiv.exe", name: "FF14", title: secretWindow },
+      // 10:00-10:20: frequent switching between PS5 (bound) and FF14 (unbound) -> brace `{PS5'12m/电脑:FF14'8m}`!
+      { startSecOfDay: 10 * 3600, endSecOfDay: 10 * 3600 + 240, durationSec: 240, id: "ps5remote.exe", name: "PS Remote" },
+      { startSecOfDay: 10 * 3600 + 240, endSecOfDay: 10 * 3600 + 480, durationSec: 240, id: "ffxiv.exe", name: "FF14", title: secretWindow },
+      { startSecOfDay: 10 * 3600 + 480, endSecOfDay: 10 * 3600 + 720, durationSec: 240, id: "ps5remote.exe", name: "PS Remote" },
+      { startSecOfDay: 10 * 3600 + 720, endSecOfDay: 10 * 3600 + 960, durationSec: 240, id: "ffxiv.exe", name: "FF14", title: secretWindow },
+      { startSecOfDay: 10 * 3600 + 960, endSecOfDay: 10 * 3600 + 1200, durationSec: 240, id: "ps5remote.exe", name: "PS Remote" },
+      // 11:00-11:15: unbound browser short site `GitHub` (safe site name) -> `电脑:GitHub`
+      { startSecOfDay: 11 * 3600, endSecOfDay: 11 * 3600 + 900, durationSec: 900, id: "msedge.exe", name: "Edge", title: "GitHub" },
+      // 12:00-12:15: unbound app whose name exact-matches dictionary keyword `编程` -> directly uses `编程` (not in unboundItems!)
+      { startSecOfDay: 12 * 3600, endSecOfDay: 12 * 3600 + 900, durationSec: 900, id: "ide.exe", name: "编程", title: secretWindow },
+    ],
+  };
+  const mobileLedger = {
+    schemaVersion: 1,
+    device: "mobile",
+    date,
+    timeline: [
+      // 11:15-11:30: mobileBindings is null -> falls back to legacyBindings (`聊QQ`), then unbound `小红书` -> `手机:小红书`
+      { startSecOfDay: 11 * 3600 + 900, endSecOfDay: 11 * 3600 + 1380, durationSec: 480, id: "com.tencent.mobileqq", name: "QQ" },
+      { startSecOfDay: 11 * 3600 + 1380, endSecOfDay: 11 * 3600 + 1800, durationSec: 420, id: "com.xingin.xhs", name: "小红书" },
+    ],
+  };
+
+  const doc = diary([], [
+    "09 00.20电脑",
+    "10 00.20电脑",
+    "11 00.30电脑",
+    "12 00.15电脑",
+  ]);
+
+  const res = reconcileDiaryTimeline({
+    content: doc,
+    date,
+    pcLedger,
+    mobileLedger,
+    pcBindings,
+    mobileBindings: null,
+    legacyBindings,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.changed, true);
+  // Privacy guard: secretWindow NEVER appears anywhere in output or unboundItems
+  assert.equal(res.content.includes(secretWindow), false);
+  assert.equal(JSON.stringify(res.unboundItems).includes(secretWindow), false);
+  // Never emit inline #category tags on timeline hour lines
+  const hourLinesOut = res.content.split("\n").filter((l) => /^\d{2} /.test(l));
+  assert.ok(hourLinesOut.every((l) => !l.includes("#")));
+
+  // Check PS5' and 电脑:FF14' in both ordinary & brace forms, plus direct dict match `编程`
+  assert.match(res.content, /09 00PS5'  12\.20电脑:FF14'/);
+  assert.match(res.content, /10 00\.20\{PS5'12m\/电脑:FF14'8m\}/);
+  assert.match(res.content, /11 00电脑:GitHub  15聊QQ  23\.30手机:小红书/);
+  assert.match(res.content, /12 00\.15编程/);
+
+  // Verify round-trip parseMultiDayLogs has ZERO warnings and exact clean titles (without trailing `'`)!
+  const [day] = parseMultiDayLogs([{ date, content: res.content }]);
+  assert.equal(day.warnings.length, 0);
+  assert.deepEqual(
+    day.events.map((e) => [e.title, e.startLabel, e.endLabel, e.durationMin]),
+    [
+      ["PS5", "09:00", "09:12", 12],
+      ["电脑:FF14", "09:12", "09:20", 8],
+      ["PS5", "10:00", "10:12", 12],
+      ["电脑:FF14", "10:12", "10:20", 8],
+      ["电脑:GitHub", "11:00", "11:15", 15],
+      ["聊QQ", "11:15", "11:23", 8],
+      ["手机:小红书", "11:23", "11:30", 7],
+      ["编程", "12:00", "12:15", 15],
+    ]
+  );
+
+  // Unbound items list records FF14, GitHub, 小红书 (and NOT bound PS5/聊QQ or dict-matched 编程)
+  const unboundFallbacks = res.unboundItems.map((u) => u.fallbackTitle).sort();
+  assert.deepEqual(unboundFallbacks, ["手机:小红书", "电脑:FF14", "电脑:GitHub"]);
+
+  // Sanitizer unit checks for forbidden chars & leading digits / `int`
+  assert.equal(sanitizeTimelineName("C# + {dev}/(1)", "pc").tokenTitle, "Cdev1'");
+  assert.equal(sanitizeTimelineName("12306", "mobile").tokenTitle, "手机:12306'");
+  assert.equal(sanitizeTimelineName("int测试", "pc").canonicalTitle, "测试");
+});
+
+test("155. Reconcile trailing extension, 23 .59 cap, Hardship #5 cross-midnight nextContent preservation & prevLedger 00 int", () => {
+  const prevDate = "2026-12-29";
+  const date = "2026-12-30";
+  const nextDate = "2026-12-31";
+
+  // 1) Cross-midnight `00 int` using prevPcLedger + today pcLedger, plus trailing bare `int` reaching 24:00 -> capped at 23 .59!
+  const prevDoc = diary([], ["23 00.40洗漱"]);
+  const todayDoc = diary([], [
+    "00 int",
+    "01 00.30睡觉",
+    "22 00.30洗漱",
+    "23 40电脑",
+  ]);
+  const prevPcLedger = {
+    schemaVersion: 1,
+    device: "pc",
+    date: prevDate,
+    timeline: [
+      { startSecOfDay: 23 * 3600 + 2400, endSecOfDay: 86400, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+    ],
+  };
+  const pcLedger = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      { startSecOfDay: 0, endSecOfDay: 1200, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 1200, endSecOfDay: 3600, durationSec: 2400, id: "msedge.exe", name: "Edge", boundItem: "看视频" },
+      // 23:40-24:00 frequent switching (total 20m -> capped to 23:40-23:59 = 19m max when no nextContent!)
+      { startSecOfDay: 23 * 3600 + 2400, endSecOfDay: 23 * 3600 + 2700, durationSec: 300, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 23 * 3600 + 2700, endSecOfDay: 23 * 3600 + 3000, durationSec: 300, id: "msedge.exe", name: "Edge", boundItem: "查文档" },
+      { startSecOfDay: 23 * 3600 + 3000, endSecOfDay: 23 * 3600 + 3300, durationSec: 300, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 23 * 3600 + 3300, endSecOfDay: 86400, durationSec: 300, id: "msedge.exe", name: "Edge", boundItem: "查文档" },
+    ],
+  };
+
+  // Without nextContent: 23:40-24:00 caps at 23:59 (19m total in brace, ZERO warning!)
+  const resNoNext = reconcileDiaryTimeline({
+    content: todayDoc,
+    date,
+    prevDate,
+    prevContent: prevDoc,
+    pcLedger,
+    prevPcLedger,
+  });
+  assert.equal(resNoNext.ok, true);
+  assert.equal(resNoNext.changed, true);
+  assert.ok(resNoNext.content.includes("00 int编程  20看视频\n"));
+  assert.match(resNoNext.content, /23 40\.59\{/);
+  const [dPrev, dCur] = parseMultiDayLogs([
+    { date: prevDate, content: prevDoc },
+    { date, content: resNoNext.content },
+  ]);
+  assert.equal(dCur.warnings.length, 0);
+  assert.equal(dCur.events[0].title, "编程");
+  assert.equal(dCur.events[0].startLabel, "前日 23:40");
+  assert.equal(dCur.events[0].endLabel, "00:20");
+  assert.equal(dCur.events[1].title, "看视频");
+  assert.equal(dCur.events[1].startLabel, "00:20");
+  assert.equal(dCur.events[1].endLabel, "01:00");
+  assert.equal(dCur.openAtDayEnd, null);
+  assert.ok(dPrev.events.length === 1);
+
+  // With nextContent containing `00 .20` consuming today's `23 40电脑`: MUST keep trailing open (never `.59`!)
+  const nextDoc = diary([], ["00 .20", "08 00.30吃早餐"]);
+  const resWithNext = reconcileDiaryTimeline({
+    content: todayDoc,
+    date,
+    prevDate,
+    prevContent: prevDoc,
+    nextDate,
+    nextContent: nextDoc,
+    pcLedger,
+    prevPcLedger,
+  });
+  assert.equal(resWithNext.ok, true);
+  assert.equal(resWithNext.changed, true);
+  assert.doesNotMatch(resWithNext.content, /23 .*\.59/);
+  const [, dCurNext, dNext] = parseMultiDayLogs([
+    { date: prevDate, content: prevDoc },
+    { date, content: resWithNext.content },
+    { date: nextDate, content: nextDoc },
+  ]);
+  assert.equal(dCurNext.warnings.length, 0);
+  assert.equal(dNext.warnings.length, 0);
+  assert.ok(dCurNext.openAtDayEnd, "trailing open must be preserved for nextContent's `00 .20`");
+  assert.equal(dNext.events[0].crossDay, true);
+  assert.equal(dNext.events[0].endLabel, "00:20");
+
+  // Trailing bare `int` extends to latest active ledger time (22:45) and closes cleanly
+  const trailIntDoc = diary([], ["21 00.30看书", "22 int"]);
+  const trailPc = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      { startSecOfDay: 22 * 3600, endSecOfDay: 22 * 3600 + 2700, durationSec: 2700, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+    ],
+  };
+  const resTrailInt = reconcileDiaryTimeline({ content: trailIntDoc, date, pcLedger: trailPc });
+  assert.equal(resTrailInt.changed, true);
+  assert.ok(resTrailInt.content.includes("22 00.45编程\n"));
+});
+
+test("156. Reconcile Hardship #5: pre-locked open `.mm` closure, post-locked `.mmTitle`/`intTitle` explicit start & compound companion extraction", () => {
+  const date = "2026-12-30";
+  const pcLedger = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      // Hour 09: 09:00-09:10 offline (>=5m!), 09:10-09:40 编程, 09:40-09:50 offline (>=5m!)
+      { startSecOfDay: 9 * 3600 + 600, endSecOfDay: 9 * 3600 + 2400, durationSec: 1800, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      // Hour 11: 11:00-11:30 编程 (offline 11:30-11:45 before cross-hour inherited `12 .15午饭`)
+      { startSecOfDay: 11 * 3600, endSecOfDay: 11 * 3600 + 1800, durationSec: 1800, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      // Hour 14: 14:00-14:25 编程, 14:25-14:50 看视频 (inside compound companion `14 00.50电脑+听播客`)
+      { startSecOfDay: 14 * 3600, endSecOfDay: 14 * 3600 + 1500, durationSec: 1500, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 14 * 3600 + 1500, endSecOfDay: 14 * 3600 + 3000, durationSec: 1500, id: "msedge.exe", name: "Edge", boundItem: "看视频" },
+      // Hour 16-17: 16:00-17:20 编程 (inside cross-hour compound companion `16 00电脑+听歌` -> `17 .20`)
+      { startSecOfDay: 16 * 3600, endSecOfDay: 17 * 3600 + 1200, durationSec: 4800, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      // Hour 19: 19:00-19:20 编程 (offline 19:20-19:30 before locked `int晚饭`)
+      { startSecOfDay: 19 * 3600, endSecOfDay: 19 * 3600 + 1200, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+    ],
+  };
+
+  const doc = diary([], [
+    "08 20开会",
+    "09 00.50电脑  .58洗碗",
+    "11 00.45电脑",
+    "12 .15午饭",
+    "14 00.50电脑+听播客",
+    "16 00电脑+听歌",
+    "17 .20",
+    "19 00.30电脑  int晚饭  55.59散步",
+  ]);
+
+  const [beforeDay] = parseMultiDayLogs([{ date, content: doc }]);
+  const res = reconcileDiaryTimeline({ content: doc, date, pcLedger });
+  assert.equal(res.ok, true);
+  assert.equal(res.changed, true);
+  assert.equal(res.skippedSafety.length, 0);
+
+  const [afterDay] = parseMultiDayLogs([{ date, content: res.content }]);
+  assert.equal(afterDay.warnings.length, 0);
+
+  // Verify ALL locked main events preserved exact [startAbs, endAbs] without drift!
+  const lockedTitles = ["开会", "洗碗", "午饭", "晚饭", "散步"];
+  for (const title of lockedTitles) {
+    const b = beforeDay.events.filter((e) => !e.isCompanion && e.title === title).map((e) => [e.startLabel, e.endLabel]);
+    const a = afterDay.events.filter((e) => !e.isCompanion && e.title === title).map((e) => [e.startLabel, e.endLabel]);
+    assert.deepEqual(a, b, `Locked event ${title} drifted!`);
+  }
+
+  // Verify compound companions (`听播客` 14:00-14:50 and `听歌` 16:00-17:20) were extracted & preserved 100%!
+  const compSig = (day) =>
+    day.events
+      .filter((e) => e.isCompanion)
+      .map((e) => [e.title, e.startLabel, e.endLabel]);
+  assert.deepEqual(compSig(afterDay), compSig(beforeDay));
+  assert.ok(res.content.includes("00.50+听播客"));
+  assert.ok(res.content.includes("00+听歌"));
+  assert.ok(res.content.includes(".20+听歌"));
+});
+
+test("157. Reconcile Hardship #7 todo/(T reminder 1:1 collision guard & strict idempotency", () => {
+  const date = "2026-12-30";
+  const pcLedger = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      // Hour 09: `写周报` collides with unchecked `- [ ] 写周报` -> MUST skip slot!
+      { startSecOfDay: 9 * 3600, endSecOfDay: 9 * 3600 + 1800, durationSec: 1800, id: "Code.exe", name: "VS Code", boundItem: "写周报" },
+      // Hour 10: `喝水` collides with active `(T` reminder `- [ ] 喝水 1030 (T=5` -> MUST skip slot!
+      { startSecOfDay: 10 * 3600, endSecOfDay: 10 * 3600 + 1200, durationSec: 1200, id: "app.water", name: "Water", boundItem: "喝水" },
+      // Hour 11: `编程` (bound) + `GitHub` (unbound -> `电脑:GitHub`) -> SAFE, MUST apply!
+      { startSecOfDay: 11 * 3600, endSecOfDay: 11 * 3600 + 900, durationSec: 900, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 11 * 3600 + 900, endSecOfDay: 11 * 3600 + 1800, durationSec: 900, id: "msedge.exe", name: "Edge", title: "GitHub" },
+    ],
+  };
+
+  const doc = diary(
+    [
+      "- [ ] 写周报",
+      "- [ ] 喝水 1030 (T=5",
+      "- [x] 编程",
+    ],
+    [
+      "09 00.30电脑",
+      "10 00.20电脑",
+      "11 00.30电脑",
+    ]
+  );
+
+  const run1 = reconcileDiaryTimeline({ content: doc, date, pcLedger });
+  assert.equal(run1.ok, true);
+  assert.equal(run1.changed, true);
+  assert.equal(run1.skippedTodos.length, 2);
+  // Hour 09 and Hour 10 stayed untouched due to todo & (T reminder guards; Hour 11 reconciled cleanly!
+  assert.ok(run1.content.includes("09 00.30电脑\n"));
+  assert.ok(run1.content.includes("10 00.20电脑\n"));
+  assert.ok(run1.content.includes("11 00编程  15.30电脑:GitHub\n"));
+
+  // Idempotency: running a second time on `run1.content` produces ZERO changes!
+  const run2 = reconcileDiaryTimeline({ content: run1.content, date, pcLedger });
+  assert.equal(run2.ok, true);
+  assert.equal(run2.changed, false);
+  assert.equal(run2.edits.length, 0);
+  assert.equal(run2.content, run1.content);
+});
+
+test("158. Plugin integration: live bindings in readScreenLedgersForDates, reconcile preview & transactional write-back with stale guard", async (t) => {
+  const date = "2026-12-30";
+  const env = await mockJournal(t, false, undefined, { source: true });
+  const diaryPath = `日记/2026/12/${date}.md`;
+  const initialDoc = diary(
+    ["- [ ] 午饭 1200"],
+    [
+      "09 00.30电脑",
+      "10 00.20{编程12m/聊QQ8m}",
+      "12 午饭00",
+    ]
+  );
+  env.note(diaryPath, initialDoc);
+
+  // Split bindings map `Code.exe` -> `编程` and `com.tencent.mobileqq` -> `聊QQ` even when ledger has NO `boundItem`!
+  const adapterFiles = new Map([
+    [
+      "屏幕时间/item-bindings.pc.json",
+      JSON.stringify({
+        schemaVersion: 1,
+        pcRules: [{ processName: "code", matchType: "app", pattern: "", itemName: "编程" }],
+      }),
+    ],
+    [
+      "屏幕时间/item-bindings.mobile.json",
+      JSON.stringify({
+        schemaVersion: 1,
+        mobileRules: [{ packageName: "com.tencent.mobileqq", itemName: "聊QQ" }],
+      }),
+    ],
+    [
+      `屏幕时间/2026-12/${date}.pc.json`,
+      JSON.stringify({
+        schemaVersion: 1,
+        device: "pc",
+        date,
+        updatedAt: "2026-12-30T14:00:00+08:00",
+        timeline: [
+          { startSecOfDay: 9 * 3600, endSecOfDay: 9 * 3600 + 1800, durationSec: 1800, id: "Code.exe", name: "VS Code", title: "PRIVATE.env" },
+          { startSecOfDay: 10 * 3600, endSecOfDay: 10 * 3600 + 1200, durationSec: 1200, id: "Code.exe", name: "VS Code", title: "PRIVATE.env" },
+        ],
+      }),
+    ],
+    [
+      `屏幕时间/2026-12/${date}.mobile.json`,
+      JSON.stringify({
+        schemaVersion: 1,
+        device: "mobile",
+        date,
+        updatedAt: "2026-12-30T14:00:00+08:00",
+        timeline: [
+          { startSecOfDay: 10 * 3600 + 300, endSecOfDay: 10 * 3600 + 780, durationSec: 480, id: "com.tencent.mobileqq", name: "QQ" },
+        ],
+      }),
+    ],
+  ]);
+  env.plugin.app.vault.adapter = {
+    exists: async (p) => adapterFiles.has(p),
+    read: async (p) => adapterFiles.get(p),
+  };
+
+  // 1) Display layer `loadAllEnrichedDays` uses live split bindings -> replaces brace cleanly with 编程 + 聊QQ
+  const loaded = await env.plugin.loadAllEnrichedDays();
+  const loadedDay = loaded.find((d) => d.date === date);
+  const h10 = loadedDay.events.filter((e) => e.startMinOfDay >= 600 && e.endMinOfDay <= 620);
+  assert.deepEqual(
+    h10.map((e) => [e.startLabel, e.endLabel, e.title, Boolean(e.fromScreenLedger)]),
+    [
+      ["10:00", "10:05", "编程", true],
+      ["10:05", "10:13", "聊QQ", true],
+      ["10:13", "10:20", "编程", true],
+    ]
+  );
+
+  // 2) Build reconcile preview -> finds `09 00.30电脑` -> `09 00.30编程`
+  const preview = await env.plugin.buildReconcilePreviewForDate(date);
+  assert.equal(preview.result.ok, true);
+  assert.equal(preview.result.changed, true);
+  assert.ok(preview.result.content.includes("09 00.30编程\n"));
+  assert.equal(preview.result.content.includes("PRIVATE.env"), false);
+
+  // 3) Stale snapshot guard: if file changes before user clicks Confirm, write MUST abort cleanly!
+  const fileObj = env.plugin.resolveDiaryByDate(date).file;
+  const tampered = initialDoc.replace("09 00.30电脑", "09 00.30手写修改");
+  await env.plugin.app.vault.modify(fileObj, tampered);
+  const staleOk = await env.plugin.applyReconcileResult(preview);
+  assert.equal(staleOk, false);
+  assert.equal(await env.plugin.app.vault.read(fileObj), tampered);
+
+  // 4) Restore original, rebuild preview, apply -> succeeds atomically!
+  await env.plugin.app.vault.modify(fileObj, initialDoc);
+  const freshPreview = await env.plugin.buildReconcilePreviewForDate(date);
+  const appliedOk = await env.plugin.applyReconcileResult(freshPreview);
+  assert.equal(appliedOk, true);
+  const written = await env.plugin.app.vault.read(fileObj);
+  assert.ok(written.includes("09 00.30编程\n"));
+  assert.ok(written.includes("10 00.20{编程12m/聊QQ8m}\n"));
+  assert.ok(written.includes("12 午饭00\n"));
+});
+
+test("159. Cross-review Fix #1-#4: next-day drift guard, sub-item whitelist lock, brace sibling sub-items & multi-int warning deduction", () => {
+  const date = "2026-12-30";
+  const nextDate = "2026-12-31";
+
+  // Fix #1: Yesterday `23 00.50电脑` + next day `07 .20睡觉` (inherits 23:50 -> 450m).
+  // Shortening yesterday to `23 00.20编程` would stretch next day sleep to 480m -> MUST be blocked by safety guard!
+  const yDoc = diary([], ["23 00.50电脑"]);
+  const nextSleepDoc = diary([], ["07 .20睡觉"]);
+  const shortPc = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      { startSecOfDay: 23 * 3600, endSecOfDay: 23 * 3600 + 1200, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+    ],
+  };
+  const blockedNextDrift = reconcileDiaryTimeline({
+    content: yDoc,
+    date,
+    nextDate,
+    nextContent: nextSleepDoc,
+    pcLedger: shortPc,
+  });
+  assert.equal(blockedNextDrift.ok, true);
+  assert.equal(blockedNextDrift.changed, false);
+  assert.equal(blockedNextDrift.skippedSafety.length, 1);
+  assert.ok(blockedNextDrift.content.includes("23 00.50电脑\n"));
+  // Verify next-day sleep remains exact 450m when reconciled content is parsed together
+  const [, nextAfterBlocked] = parseMultiDayLogs([
+    { date, content: blockedNextDrift.content },
+    { date: nextDate, content: nextSleepDoc },
+  ]);
+  assert.equal(nextAfterBlocked.events[0].durationMin, 450);
+
+  // If yesterday covers full 23:00-23:50, next-day sleep does NOT drift -> allowed!
+  const fullPc = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      { startSecOfDay: 23 * 3600, endSecOfDay: 23 * 3600 + 3000, durationSec: 3000, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+    ],
+  };
+  const allowedNextExact = reconcileDiaryTimeline({
+    content: yDoc,
+    date,
+    nextDate,
+    nextContent: nextSleepDoc,
+    pcLedger: fullPc,
+  });
+  assert.equal(allowedNextExact.changed, true);
+  assert.equal(allowedNextExact.skippedSafety.length, 0);
+  assert.ok(allowedNextExact.content.includes("23 00.50编程\n"));
+
+  // Fix #2: `int{电脑,手机}` writes `10手机:新闻客户端` on Run 1; Run 2 MUST NOT match `手机:新闻客户端`
+  // against coarse default whitelist `手机` and overwrite it with PC `编程`!
+  const prioDoc = diary([], ["09 00.10早餐  int{电脑,手机}  30.40出门"]);
+  const prioPc = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      { startSecOfDay: 9 * 3600 + 600, endSecOfDay: 9 * 3600 + 1800, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+    ],
+  };
+  const prioMob = {
+    schemaVersion: 1,
+    device: "mobile",
+    date,
+    timeline: [
+      { startSecOfDay: 9 * 3600 + 600, endSecOfDay: 9 * 3600 + 1800, durationSec: 1200, id: "com.news.app", name: "新闻客户端" },
+    ],
+  };
+  const prioRun1 = reconcileDiaryTimeline({ content: prioDoc, date, pcLedger: prioPc, mobileLedger: prioMob });
+  assert.equal(prioRun1.changed, true);
+  assert.ok(prioRun1.content.includes("09 00.10早餐  10手机:新闻客户端  30.40出门\n"));
+  const prioRun2 = reconcileDiaryTimeline({ content: prioRun1.content, date, pcLedger: prioPc, mobileLedger: prioMob });
+  assert.equal(prioRun2.changed, false);
+  assert.equal(prioRun2.content, prioRun1.content);
+  // Explicit full sub-item in whitelist DOES allow rewriting that exact sub-item
+  const prioExplicit = reconcileDiaryTimeline({
+    content: prioRun1.content,
+    date,
+    pcLedger: prioPc,
+    mobileLedger: prioMob,
+    rewritableItems: "手机:新闻客户端",
+  });
+  assert.equal(prioExplicit.changed, true);
+  assert.ok(prioExplicit.content.includes("10编程"));
+
+  // Fix #3: Brace `{学习:课程12m/学习:娱乐8m}` MUST NOT be overwritten by ledger `学习:闲聊 20m` (same main title, different sub-item)!
+  const braceLedgers = new Map([
+    [
+      date,
+      {
+        pc: {
+          schemaVersion: 1,
+          device: "pc",
+          date,
+          timeline: [
+            { startSecOfDay: 9 * 3600, endSecOfDay: 9 * 3600 + 1200, durationSec: 1200, id: "msedge.exe", name: "Edge", boundItem: "学习:闲聊" },
+            { startSecOfDay: 10 * 3600, endSecOfDay: 10 * 3600 + 720, durationSec: 720, id: "msedge.exe", name: "Edge", boundItem: "学习:课程" },
+            { startSecOfDay: 10 * 3600 + 720, endSecOfDay: 10 * 3600 + 1200, durationSec: 480, id: "msedge.exe", name: "Edge", boundItem: "学习:娱乐" },
+            { startSecOfDay: 11 * 3600, endSecOfDay: 11 * 3600 + 720, durationSec: 720, id: "msedge.exe", name: "Edge", boundItem: "学习:课程" },
+            { startSecOfDay: 11 * 3600 + 720, endSecOfDay: 11 * 3600 + 1200, durationSec: 480, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+          ],
+        },
+      },
+    ],
+  ]);
+  const [braceDay] = parseMultiDayLogs(
+    [
+      {
+        date,
+        content: diary([], [
+          "09 00.20{学习:课程12m/学习:娱乐8m}",
+          "10 00.20{学习:课程12m/学习:娱乐8m}",
+          "11 00.20{学习12m/编程8m}",
+        ]),
+      },
+    ],
+    { transformDayEvents: createScreenLedgerTransformer(braceLedgers) }
+  );
+  // Hour 09 kept original brace (NOT overwritten by `学习:闲聊`)
+  const h9Brace = braceDay.events.filter((e) => e.startMinOfDay < 600);
+  assert.deepEqual(
+    h9Brace.map((e) => [e.title, e.durationMin, Boolean(e.fromScreenLedger)]),
+    [
+      ["学习:课程", 12, false],
+      ["学习:娱乐", 8, false],
+    ]
+  );
+  // Hour 10 exact sub-item match replaced cleanly
+  const h10Brace = braceDay.events.filter((e) => e.startMinOfDay >= 600 && e.startMinOfDay < 660);
+  assert.deepEqual(
+    h10Brace.map((e) => [e.title, e.durationMin, Boolean(e.fromScreenLedger)]),
+    [
+      ["学习:课程", 12, true],
+      ["学习:娱乐", 8, true],
+    ]
+  );
+  // Hour 11 plain main-item `{学习12m/编程8m}` still aggregates `学习:课程` under main `学习` and replaces cleanly
+  const h11Brace = braceDay.events.filter((e) => e.startMinOfDay >= 660);
+  assert.deepEqual(
+    h11Brace.map((e) => [e.title, e.durationMin, Boolean(e.fromScreenLedger)]),
+    [
+      ["学习:课程", 12, true],
+      ["编程", 8, true],
+    ]
+  );
+
+  // Fix #4: Multiple identical `int` (and `int{...}`) on the SAME hour line MUST NOT cancel each other out!
+  const multiIntDoc = diary([], [
+    "09 00.10吃饭  int  20.30洗漱  int  50出门",
+    "10 00.10休息  int{看视频,刷手机}  20.30喝水  int{看视频,刷手机}  50午饭",
+  ]);
+  const multiIntPc = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      { startSecOfDay: 9 * 3600 + 600, endSecOfDay: 9 * 3600 + 1200, durationSec: 600, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 9 * 3600 + 1800, endSecOfDay: 9 * 3600 + 3000, durationSec: 1200, id: "msedge.exe", name: "Edge", boundItem: "查文档" },
+      { startSecOfDay: 10 * 3600 + 600, endSecOfDay: 10 * 3600 + 1200, durationSec: 600, id: "msedge.exe", name: "Edge", boundItem: "看视频" },
+      { startSecOfDay: 10 * 3600 + 1800, endSecOfDay: 10 * 3600 + 3000, durationSec: 1200, id: "msedge.exe", name: "Edge", boundItem: "看视频" },
+    ],
+  };
+  const multiIntMob = {
+    schemaVersion: 1,
+    device: "mobile",
+    date,
+    timeline: [
+      { startSecOfDay: 10 * 3600 + 600, endSecOfDay: 10 * 3600 + 1200, durationSec: 600, id: "com.weibo", name: "微博", boundItem: "刷手机" },
+      { startSecOfDay: 10 * 3600 + 1800, endSecOfDay: 10 * 3600 + 3000, durationSec: 1200, id: "com.weibo", name: "微博", boundItem: "刷手机" },
+    ],
+  };
+  const multiRes = reconcileDiaryTimeline({
+    content: multiIntDoc,
+    date,
+    pcLedger: multiIntPc,
+    mobileLedger: multiIntMob,
+  });
+  assert.equal(multiRes.changed, true);
+  assert.equal(multiRes.skippedSafety.length, 0);
+  assert.equal(multiRes.appliedSlots.length, 4);
+  assert.ok(multiRes.content.includes("09 00.10吃饭  10编程  20.30洗漱  30查文档  50出门\n"));
+  assert.ok(multiRes.content.includes("10 00.10休息  10刷手机  20.30喝水  30刷手机  50午饭\n"));
+  const [multiDay] = parseMultiDayLogs([{ date, content: multiRes.content }]);
+  assert.equal(multiDay.warnings.length, 0);
+});
+
+test("160. Cross-review Fix #5-#8: todo carry quote disambig, CRLF snapshot match, adjacent slots & companion writeSeq layer preservation", async (t) => {
+  const date = "2026-12-30";
+
+  // Fix #5: Carrying over `[每日] A) 0900` / `A)1) 0900` / `A).1000 (T=5` where `A)` expands to digit-ending `刷题3`
+  // MUST insert `'` before plan/marker/dot so plan & reminders survive next-day parsing!
+  const yesterdayVarTasks = diary([
+    "- [ ] [每日] 刷题3'A)",
+    "- [ ] [每日] A) 0900",
+    "- [ ] [每日] A)1) 1000 (T=5",
+    "- [ ] [每日] A).1100 (T=5",
+  ]);
+  const carried = buildTodayTaskLines([{ date: "2026-12-29", content: yesterdayVarTasks }], date, "A", "");
+  assert.deepEqual(carried, [
+    "- [ ] [每日] 刷题3'A)",
+    "- [ ] [每日] 刷题3'0900",
+    "- [ ] [每日] 刷题3'1) 1000 (T=5",
+    "- [ ] [每日] 刷题3'.1100 (T=5",
+  ]);
+  const carriedDoc = diary(carried, ["09 ", "10 ", "11 "]);
+  const { tasks: parsedCarried } = readDiaryTodos(carriedDoc, date);
+  assert.deepEqual(
+    parsedCarried.map((tk) => [tk.title, tk.plan?.start ?? null, tk.plan?.end ?? null, tk.plans?.[0]?.linkMarker ?? null, tk.reminder?.leadMinutes ?? null]),
+    [
+      ["刷题3", null, null, null, null],
+      ["刷题3", 540, null, null, null],
+      ["刷题3", 600, null, "1)", 5],
+      ["刷题3", null, 660, null, 5],
+    ]
+  );
+  const carriedRem = collectTodayTodoReminders(carriedDoc, date).items;
+  assert.equal(carriedRem.length, 2);
+
+  // Fix #6: Windows CRLF diary open in clean CM6 editor (`editor.getValue()` returns `\n` while disk read returned `\r\n`)
+  // MUST NOT falsely abort as concurrent edit!
+  const env = await mockJournal(t, false, undefined, { source: true });
+  const diaryPath = `日记/2026/12/${date}.md`;
+  const crlfDoc = diary([], ["09 00.30电脑"]).replace(/\n/g, "\r\n");
+  const fileObj = env.note(diaryPath, crlfDoc);
+  // Open clean source editor returning LF (`\n`), matching real Obsidian CM6 on Windows CRLF files
+  await env.leaf.openFile(fileObj);
+  env.leaf.view.editor = editorBuffer(crlfDoc.replace(/\r\n/g, "\n"));
+  env.leaf.view.dirty = false;
+  env.app.workspace.setActiveLeaf(env.leaf);
+  const adapterFiles = new Map([
+    [
+      `屏幕时间/2026-12/${date}.pc.json`,
+      JSON.stringify({
+        schemaVersion: 1,
+        device: "pc",
+        date,
+        timeline: [
+          { startSecOfDay: 9 * 3600, endSecOfDay: 9 * 3600 + 1800, durationSec: 1800, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+        ],
+      }),
+    ],
+  ]);
+  env.plugin.app.vault.adapter = {
+    exists: async (p) => adapterFiles.has(p),
+    read: async (p) => adapterFiles.get(p),
+  };
+  const crlfPreview = await env.plugin.buildReconcilePreviewForDate(date);
+  assert.ok(crlfPreview.snapshotContent.includes("\r\n"), "cachedRead snapshot on clean editor holds CRLF");
+  assert.equal(crlfPreview.result.changed, true);
+  const crlfApplied = await env.plugin.applyReconcileResult(crlfPreview);
+  assert.equal(crlfApplied, true, "CRLF vs CM6 LF must NOT trigger false stale abort");
+  assert.ok(env.leaf.view.editor.getValue().includes("09 00.30编程\n"));
+
+  // Fix #7: All 4 adjacent rewritable slot combinations MUST complete in a SINGLE reconcile pass!
+  const adjPc = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      // Case A: 09:00-09:04 编程 (shortens `00.10电脑` before `.30手机`)
+      { startSecOfDay: 9 * 3600, endSecOfDay: 9 * 3600 + 240, durationSec: 240, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      // Case B: 11:00-11:20 编程 (shortens `00.30电脑` before `int手机  50吃饭`)
+      { startSecOfDay: 11 * 3600, endSecOfDay: 11 * 3600 + 1200, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      // Case C: 13:00-13:20 编程 (shortens `00.30电脑` before `int  50吃饭`)
+      { startSecOfDay: 13 * 3600, endSecOfDay: 13 * 3600 + 1200, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      // Case D: 15:00-15:20 编程 (shortens `15 00.30电脑` before cross-hour `16 .10手机`)
+      { startSecOfDay: 15 * 3600, endSecOfDay: 15 * 3600 + 1200, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+    ],
+  };
+  const adjMob = {
+    schemaVersion: 1,
+    device: "mobile",
+    date,
+    timeline: [
+      { startSecOfDay: 9 * 3600 + 600, endSecOfDay: 9 * 3600 + 1800, durationSec: 1200, id: "tv.danmaku.bili", name: "B站", boundItem: "刷视频" },
+      { startSecOfDay: 11 * 3600 + 1800, endSecOfDay: 11 * 3600 + 3000, durationSec: 1200, id: "tv.danmaku.bili", name: "B站", boundItem: "刷视频" },
+      { startSecOfDay: 13 * 3600 + 1800, endSecOfDay: 13 * 3600 + 3000, durationSec: 1200, id: "tv.danmaku.bili", name: "B站", boundItem: "刷视频" },
+      { startSecOfDay: 15 * 3600 + 1800, endSecOfDay: 16 * 3600 + 600, durationSec: 2400, id: "tv.danmaku.bili", name: "B站", boundItem: "刷视频" },
+    ],
+  };
+  const adjDoc = diary([], [
+    "09 00.10电脑  .30手机",
+    "11 00.30电脑  int手机  50吃饭",
+    "13 00.30电脑  int{不存在项,刷视频}  50吃饭",
+    "15 00.30电脑",
+    "16 .10手机",
+  ]);
+  const adjRes = reconcileDiaryTimeline({ content: adjDoc, date, pcLedger: adjPc, mobileLedger: adjMob });
+  assert.equal(adjRes.changed, true);
+  assert.equal(adjRes.skippedSafety.length, 0);
+  assert.equal(adjRes.appliedSlots.length, 8);
+  assert.equal(adjRes.priorityWarnings.length, 1);
+  assert.equal(adjRes.priorityWarnings[0].hint, "不存在项");
+  assert.ok(adjRes.content.includes("09 00.04编程  10.30刷视频\n"));
+  assert.ok(adjRes.content.includes("11 00.20编程  30刷视频  50吃饭\n"));
+  assert.ok(adjRes.content.includes("13 00.20编程  30刷视频  50吃饭\n"));
+  assert.ok(adjRes.content.includes("15 00.20编程  30刷视频\n"));
+  assert.ok(adjRes.content.includes("16 .10\n"));
+  const [adjDay] = parseMultiDayLogs([{ date, content: adjRes.content }]);
+  assert.equal(adjDay.warnings.length, 0);
+  // Second pass is strictly idempotent
+  assert.equal(reconcileDiaryTimeline({ content: adjRes.content, date, pcLedger: adjPc, mobileLedger: adjMob }).changed, false);
+
+  // Fix #8: Compound companion extraction preserves exact relative `writeSeq` layer order (`09 00.50电脑+听歌  00.40+播客` AND reverse)!
+  const compPc = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      { startSecOfDay: 9 * 3600, endSecOfDay: 9 * 3600 + 1500, durationSec: 1500, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 9 * 3600 + 1500, endSecOfDay: 9 * 3600 + 3000, durationSec: 1500, id: "msedge.exe", name: "Edge", boundItem: "看视频" },
+      { startSecOfDay: 10 * 3600, endSecOfDay: 10 * 3600 + 1500, durationSec: 1500, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 10 * 3600 + 1500, endSecOfDay: 10 * 3600 + 3000, durationSec: 1500, id: "msedge.exe", name: "Edge", boundItem: "看视频" },
+    ],
+  };
+  const compDoc = diary([], [
+    "09 00.50电脑+听歌  00.40+播客",
+    "10 00.40+播客  00.50电脑+听歌",
+  ]);
+  const [compBefore] = parseMultiDayLogs([{ date, content: compDoc }]);
+  const compRes = reconcileDiaryTimeline({ content: compDoc, date, pcLedger: compPc });
+  assert.equal(compRes.changed, true);
+  assert.equal(compRes.skippedSafety.length, 0);
+  // Hour 09: `00.50+听歌` stays strictly BEFORE `00.40+播客`; Hour 10: `00.40+播客` stays strictly BEFORE `00.50+听歌`!
+  assert.ok(compRes.content.includes("09 00编程  00.50+听歌  00.40+播客  25.50看视频\n"));
+  assert.ok(compRes.content.includes("10 00编程  00.40+播客  00.50+听歌  25.50看视频\n"));
+  const [compAfter] = parseMultiDayLogs([{ date, content: compRes.content }]);
+  assert.equal(compAfter.warnings.length, 0);
+  const compOrder = (day, minStart, minEnd) =>
+    day.events
+      .filter((e) => e.isCompanion && e.startMinOfDay >= minStart && e.endMinOfDay <= minEnd)
+      .sort((a, b) => (a.writeSeq ?? 0) - (b.writeSeq ?? 0))
+      .map((e) => [e.title, e.startLabel, e.endLabel]);
+  assert.deepEqual(compOrder(compAfter, 540, 600), compOrder(compBefore, 540, 600));
+  assert.deepEqual(compOrder(compAfter, 600, 660), compOrder(compBefore, 600, 660));
+});
+
+test("161. Reconcile insertion ignores cross-hour downPair plans and leading/middle plan-only tokens instead of jumping before earlier events", () => {
+  const date = "2026-12-30";
+  // 1) Cross-hour `08 ... 59` paired with `09 喝药:早餐后00` (plan-only at start of row 09)
+  //    MUST NOT assign `anchorMin = 59` on row 09 and push `09:30`/`09:45` segments ahead of `07泡茶10`!
+  const crossDownDoc = diary([], [
+    "08 .00睡觉  00+起床  02.08外卖购物:淘宝  09.+起床.10  .32厕所  32GeminiApp  35.41喝药:起床35  int日记  49吃:早餐50  59",
+    "09 喝药:早餐后00  07泡茶10  14.30日课:晨祷  int  40.45蛋白粉40  int",
+    "10 ",
+  ]);
+  const pcLedger = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      { startSecOfDay: 9 * 3600 + 30 * 60, endSecOfDay: 9 * 3600 + 40 * 60, durationSec: 600, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 9 * 3600 + 45 * 60, endSecOfDay: 11 * 3600 + 25 * 60, durationSec: 6000, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+    ],
+  };
+  const res1 = reconcileDiaryTimeline({ content: crossDownDoc, date, pcLedger });
+  assert.equal(res1.changed, true);
+  assert.equal(res1.skippedSafety.length, 0);
+  assert.equal(res1.appliedSlots.length, 2);
+  assert.ok(res1.content.includes("09 喝药:早餐后00  07泡茶10  14.30日课:晨祷  30编程  40.45蛋白粉40  45编程\n"));
+  assert.ok(res1.content.includes("11 .25\n"));
+  const [day1] = parseMultiDayLogs([{ date, content: res1.content }]);
+  assert.equal(day1.warnings.length, 0);
+
+  // 2) Leading unexecuted / upPair `plan-only` token on row 09 MUST NOT hijack insertion before `07泡茶10`,
+  //    while trailing unexecuted `plan-only` token stays parked on the right!
+  const leadingPlanDoc = diary([], [
+    "09 喝药:早餐后00  07泡茶10  14.30日课:晨祷  int  40.45蛋白粉40  int  晚点开会55",
+    "10 05↑",
+  ]);
+  const pcLedger2 = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      { startSecOfDay: 9 * 3600 + 30 * 60, endSecOfDay: 9 * 3600 + 40 * 60, durationSec: 600, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 9 * 3600 + 45 * 60, endSecOfDay: 9 * 3600 + 55 * 60, durationSec: 600, id: "msedge.exe", name: "Edge", boundItem: "查文档" },
+    ],
+  };
+  const res2 = reconcileDiaryTimeline({ content: leadingPlanDoc, date, pcLedger: pcLedger2 });
+  assert.equal(res2.changed, true);
+  assert.equal(res2.skippedSafety.length, 0);
+  assert.equal(res2.appliedSlots.length, 2);
+  assert.ok(res2.content.includes("09 喝药:早餐后00  07泡茶10  14.30日课:晨祷  30编程  40.45蛋白粉40  45.55查文档  晚点开会55\n"));
+  const [day2] = parseMultiDayLogs([{ date, content: res2.content }]);
+  assert.equal(day2.warnings.length, 0);
+});
+
+test("162. Omitted-start minute group `{...}` parser, editor, sorting, reconcile emission, post-boundary materialization & Android parity", (t) => {
+  const prevDate = "2026-12-29";
+  const date = "2026-12-30";
+
+  // 1) Parser: `{A6m/B4m}` inherits previous closed end time, closes via next explicit start OR `.mm`
+  //    (same-hour / cross-hour / cross-midnight), supports `+companion` and `A)` vars, keeps `{...}30` as plan-only,
+  //    and rejects when preceding event is still open or missing.
+  const prevDoc = diary([], ["23 40.50洗漱"]);
+  const handDoc = diary(["- [ ] 算法A)"], [
+    "00 {A)10m/刷手机10m}  10.30睡觉",
+    "09 14.30日课:晨祷  {编程6m/看文档4m}+听歌  40.45蛋白粉40  {查资料10m/看视频10m}",
+    "10 .05  {刷手机5m/回消息5m}  .15  {复习10m/笔记10m}50",
+  ]);
+  const [, handDay] = parseMultiDayLogs([
+    { date: prevDate, content: prevDoc },
+    { date, content: handDoc },
+  ]);
+  assert.equal(handDay.warnings.length, 0);
+  const mainEvs = handDay.events.filter((e) => !e.isCompanion).map((e) => [e.title, e.startLabel, e.endLabel, e.durationMin]);
+  assert.deepEqual(mainEvs, [
+    ["算法", "前日 23:50", "00:00", 10],
+    ["刷手机", "00:00", "00:10", 10],
+    ["睡觉", "00:10", "00:30", 20],
+    ["日课:晨祷", "09:14", "09:30", 16],
+    ["编程", "09:30", "09:36", 6],
+    ["看文档", "09:36", "09:40", 4],
+    ["蛋白粉", "09:40", "09:45", 5],
+    ["查资料", "09:45", "09:55", 10],
+    ["看视频", "09:55", "10:05", 10],
+    ["刷手机", "10:05", "10:10", 5],
+    ["回消息", "10:10", "10:15", 5],
+  ]);
+  const compEvs = handDay.events.filter((e) => e.isCompanion).map((e) => [e.title, e.startLabel, e.endLabel]);
+  assert.deepEqual(compEvs, [["听歌", "09:30", "09:40"]]);
+
+  // Plan-only `{复习10m/笔记10m}50` stays plan-only (NOT parsed as omitted-start actual event)
+  assert.equal(parseEventToken("{复习10m/笔记10m}50", 10).kind, "plan-only");
+  assert.equal(parseEventToken("{编程6m/看文档4m}", 9).implicitBrace, true);
+
+  // Guard: omitting start after an unclosed open event or with no prior closed end warns cleanly
+  const badDoc = diary([], [
+    "08 {甲5m/乙5m}  20吃饭",
+    "09 00编程  {丙5m/丁5m}  30出门",
+  ]);
+  const [badDay] = parseMultiDayLogs([{ date, content: badDoc }]);
+  assert.equal(badDay.warnings.length, 2);
+  assert.ok(badDay.warnings.every((w) => /省略开始时间的分钟构成之前缺少已结束的前序事项/.test(w.reason)));
+
+  // Sorting keeps `{...}` glued right behind its preceding closed event and before trailing plans
+  const sortedRes = sortTimelineHourLines(handDoc, date);
+  assert.equal(sortedRes.edits.length, 0);
+
+  // 2) Reconcile emission:
+  //    - Same-hour `mm{}` touching next start after closed event -> omits `mm` (`{...}`)
+  //    - Cross-hour `mm{}` closed by next-hour `.mm` after closed event -> omits `mm` (`{...}` + next-hour `.mm`)
+  //    - Cross-midnight `int{}` -> omits `int` (`{...}`)
+  //    - Open previous event (`07泡茶10` -> `14电脑`) -> MUST KEEP `14` to close `07泡茶10`!
+  //    - Offline gap (`12:00` -> `12:06`) -> MUST KEEP `06`!
+  //    - Second item inside a continuous run (`14 00编程  15{...}`) -> MUST KEEP `15`!
+  const recPrevDoc = diary([], ["23 40.50洗漱"]);
+  const recPrevPc = {
+    schemaVersion: 1,
+    device: "pc",
+    date: prevDate,
+    timeline: [
+      { startSecOfDay: 23 * 3600 + 50 * 60, endSecOfDay: 23 * 3600 + 56 * 60, durationSec: 360, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 23 * 3600 + 56 * 60, endSecOfDay: 24 * 3600, durationSec: 240, id: "msedge.exe", name: "Edge", boundItem: "看文档" },
+    ],
+  };
+  const recDoc = diary([], [
+    "00 int  10.30睡觉",
+    "09 07泡茶10  14电脑  24.30日课:晨祷  int  40.45蛋白粉40  int",
+    "12 00.01喝水  int  20.25吃饭",
+    "14 00.30电脑  40.45散步",
+  ]);
+  const recPc = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      // Cross-midnight continuation 00:00-00:10 (6m 编程 + 4m 看文档 -> total 23:50-00:10 mixed short segs -> brace!)
+      { startSecOfDay: 0, endSecOfDay: 5 * 60, durationSec: 300, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 5 * 60, endSecOfDay: 10 * 60, durationSec: 300, id: "msedge.exe", name: "Edge", boundItem: "看文档" },
+      // 09:14-09:24 after OPEN `07泡茶10` (must keep `14`!)
+      { startSecOfDay: 9 * 3600 + 14 * 60, endSecOfDay: 9 * 3600 + 18 * 60, durationSec: 240, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 9 * 3600 + 18 * 60, endSecOfDay: 9 * 3600 + 21 * 60, durationSec: 180, id: "msedge.exe", name: "Edge", boundItem: "看文档" },
+      { startSecOfDay: 9 * 3600 + 21 * 60, endSecOfDay: 9 * 3600 + 24 * 60, durationSec: 180, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      // 09:30-09:40 after CLOSED `24.30日课:晨祷` -> omits `30`!
+      { startSecOfDay: 9 * 3600 + 30 * 60, endSecOfDay: 9 * 3600 + 34 * 60, durationSec: 240, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 9 * 3600 + 34 * 60, endSecOfDay: 9 * 3600 + 37 * 60, durationSec: 180, id: "msedge.exe", name: "Edge", boundItem: "看文档" },
+      { startSecOfDay: 9 * 3600 + 37 * 60, endSecOfDay: 9 * 3600 + 40 * 60, durationSec: 180, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      // 09:45-10:05 after CLOSED `40.45蛋白粉40` -> omits `45`, closes via `10 .05`!
+      { startSecOfDay: 9 * 3600 + 45 * 60, endSecOfDay: 9 * 3600 + 52 * 60, durationSec: 420, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 9 * 3600 + 52 * 60, endSecOfDay: 9 * 3600 + 59 * 60, durationSec: 420, id: "msedge.exe", name: "Edge", boundItem: "看文档" },
+      { startSecOfDay: 9 * 3600 + 59 * 60, endSecOfDay: 10 * 3600 + 5 * 60, durationSec: 360, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      // 12:07-12:20 after 6m offline gap following `00.01喝水` -> MUST KEEP `07`!
+      { startSecOfDay: 12 * 3600 + 7 * 60, endSecOfDay: 12 * 3600 + 12 * 60, durationSec: 300, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 12 * 3600 + 12 * 60, endSecOfDay: 12 * 3600 + 16 * 60, durationSec: 240, id: "msedge.exe", name: "Edge", boundItem: "看文档" },
+      { startSecOfDay: 12 * 3600 + 16 * 60, endSecOfDay: 12 * 3600 + 20 * 60, durationSec: 240, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      // 14:00-14:30 continuous run: 14:00-14:15 编程 (ordinary), then 14:15-14:30 brace -> MUST KEEP `15`!
+      { startSecOfDay: 14 * 3600, endSecOfDay: 14 * 3600 + 15 * 60, durationSec: 900, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 14 * 3600 + 15 * 60, endSecOfDay: 14 * 3600 + 20 * 60, durationSec: 300, id: "msedge.exe", name: "Edge", boundItem: "看文档" },
+      { startSecOfDay: 14 * 3600 + 20 * 60, endSecOfDay: 14 * 3600 + 25 * 60, durationSec: 300, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 14 * 3600 + 25 * 60, endSecOfDay: 14 * 3600 + 30 * 60, durationSec: 300, id: "msedge.exe", name: "Edge", boundItem: "看文档" },
+    ],
+  };
+  const recRes = reconcileDiaryTimeline({
+    content: recDoc,
+    date,
+    prevDate,
+    prevContent: recPrevDoc,
+    pcLedger: recPc,
+    prevPcLedger: recPrevPc,
+  });
+  assert.equal(recRes.changed, true);
+  assert.equal(recRes.skippedSafety.length, 0);
+  // Cross-midnight omitted `int`
+  assert.match(recRes.content, /^00 \{编程\d+m\/看文档\d+m\}  10\.30睡觉$/m);
+  // 09 row: keeps `14{...}` (closes open `07泡茶10`), omits `30` (`{...}`), omits `45` (`{...}` + `10 .05`)
+  assert.match(recRes.content, /^09 07泡茶10  14\{编程\d+m\/看文档\d+m\}  24\.30日课:晨祷  \{编程\d+m\/看文档\d+m\}  40\.45蛋白粉40  \{编程\d+m\/看文档\d+m\}$/m);
+  assert.match(recRes.content, /^10 \.05$/m);
+  // 12 row: keeps `07{...}` after offline gap
+  assert.match(recRes.content, /^12 00\.01喝水  07\{编程\d+m\/看文档\d+m\}  20\.25吃饭$/m);
+  // 14 row: keeps `15{...}` inside continuous run after open `00编程`
+  assert.match(recRes.content, /^14 00编程  15\.30\{看文档\d+m\/编程\d+m\}  40\.45散步$/m);
+  // Strict idempotency on second pass & zero parser warnings
+  const recRes2 = reconcileDiaryTimeline({
+    content: recRes.content,
+    date,
+    prevDate,
+    prevContent: recPrevDoc,
+    pcLedger: recPc,
+    prevPcLedger: recPrevPc,
+  });
+  assert.equal(recRes2.changed, false);
+  const [, recParsedDay] = parseMultiDayLogs([
+    { date: prevDate, content: recPrevDoc },
+    { date, content: recRes.content },
+  ]);
+  assert.equal(recParsedDay.warnings.length, 0);
+
+  // 3) Hardship #5 post-boundary anchor: shrinking `00.30电脑` before locked `{编程6m/看文档4m}` MUST materialize `30{编程6m/看文档4m}`!
+  const matDoc = diary([], ["09 00.30电脑  {编程6m/看文档4m}  40.45出门"]);
+  const matPc = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      { startSecOfDay: 9 * 3600, endSecOfDay: 9 * 3600 + 20 * 60, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+    ],
+  };
+  const matRes = reconcileDiaryTimeline({ content: matDoc, date, pcLedger: matPc });
+  assert.equal(matRes.changed, true);
+  assert.equal(matRes.skippedSafety.length, 0);
+  assert.ok(matRes.content.includes("09 00.20编程  30{编程6m/看文档4m}  40.45出门\n"));
+  const [matDay] = parseMultiDayLogs([{ date, content: matRes.content }]);
+  assert.equal(matDay.warnings.length, 0);
+
+  // 4) Editor highlights omitted-start `{编程6m/看文档4m}` minute items & durations accurately
+  const { createTimelineEditorExtension } = loadTimelineSource("editor.js");
+  const edCats = [
+    { id: "work", name: "工作", keywords: ["编程"] },
+    { id: "study", name: "学习", keywords: ["看文档"] },
+  ];
+  const edDoc = diary([], ["09 14.30日课:晨祷  {编程6m/看文档4m}  40.45蛋白粉40"]);
+  const edPlugin = { editorExtension: createTimelineEditorExtension(() => edCats) };
+  const edDecos = timelineDecorations(edPlugin, edDoc);
+  const edClassified = edDecos
+    .filter((r) => r.decoration.class === "tj-title-classified")
+    .map((r) => edDoc.slice(r.from, r.to));
+  assert.deepEqual(edClassified, ["编程", "看文档"]);
+  const edTimes = edDecos
+    .filter((r) => r.decoration.class === "tj-time-actual")
+    .map((r) => edDoc.slice(r.from, r.to));
+  assert.deepEqual(edTimes, ["14.30", "6m", "4m", "40.45"]);
+
+  // 5) Android `todo-reminder.sh` & core `todo.js` parity: overnight `00 {A)10m/刷手机10m}` and
+  //    same-day `{编程6m/看文档4m}` complete today's todos & stop reminders, while plan-only `{复习10m/笔记10m}50` stays active!
+  const shDoc = diary(
+    ["- [ ] 算法A)", "- [ ] 刷手机 0005 (T=1", "- [ ] 编程 0930 (T=1", "- [ ] 复习 1050 (T=1"],
+    [
+      "00 {A)10m/刷手机10m}  10.30睡觉",
+      "09 14.30日课:晨祷  {编程6m/看文档4m}  40.45蛋白粉40",
+      "10 {复习10m/笔记10m}50",
+    ]
+  );
+  const coreRem = collectTodayTodoReminders(shDoc, date, { prevDate, prevContent: prevDoc }).items.map((x) => x.title);
+  assert.deepEqual(coreRem, ["复习"]);
+  const shell = ["C:/Program Files/Git/bin/sh.exe", "/bin/sh"].find((p) => fs.existsSync(p));
+  if (shell) {
+    const shVault = makeProjectTempDir(t, "implicit-brace-sh-");
+    fs.mkdirSync(path.join(shVault, "日记", "2026", "12"), { recursive: true });
+    fs.writeFileSync(path.join(shVault, "日记", "2026", "12", `${prevDate}.md`), prevDoc, "utf8");
+    fs.writeFileSync(path.join(shVault, "日记", "2026", "12", `${date}.md`), shDoc, "utf8");
+    const shRes = JSON.parse(
+      execFileSync(
+        shell,
+        [
+          path.join(ROOT, "scripts/android-reminder/todo-reminder.sh").replace(/\\/g, "/"),
+          "step",
+          "--vault",
+          shVault.replace(/\\/g, "/"),
+          "--state-dir",
+          path.join(shVault, "st").replace(/\\/g, "/"),
+          "--now",
+          `${date} 10:49:00`,
+          "--dry-run",
+        ],
+        { encoding: "utf8", windowsHide: true }
+      )
+    );
+    assert.equal(shRes.dueCount, 1);
+    assert.match(JSON.stringify(shRes), /复习/);
+    assert.doesNotMatch(JSON.stringify(shRes), /编程/);
+  }
+});
+
+test("163. Standalone bare `int` and `int{...}` emit zero warnings and resolve exact time-range hints (same-day, cross-midnight, trailing, invalid guards)", () => {
+  const prevDate = "2026-12-29";
+  const date = "2026-12-30";
+
+  // 1) Cross-midnight `00 int`, same-day bounded `int` & `int{A,B}`, and trailing `int` -> 0 warnings, exact range labels
+  const prevDoc = diary([], ["23 40.50洗漱"]);
+  const todayDoc = diary([], [
+    "00 int  10睡觉",
+    "08 .00睡觉  00.30早餐",
+    "09 14.30日课:晨祷  int  40.45蛋白粉40  int{看视频,刷手机}  55.58出门",
+    "10 00.10喝水  int",
+  ]);
+  const [, day] = parseMultiDayLogs([
+    { date: prevDate, content: prevDoc },
+    { date, content: todayDoc },
+  ]);
+  assert.equal(day.warnings.length, 0);
+  assert.deepEqual(
+    day.intHints.map((h) => [h.hour, h.raw, h.rangeLabel]),
+    [
+      [0, "int", "前日 23:50–00:10（20m）"],
+      [9, "int", "09:30–09:40（10m）"],
+      [9, "int{看视频,刷手机}", "09:45–09:55（10m）"],
+      [10, "int", "10:10 起"],
+    ]
+  );
+
+  // 2) `00 int` with no previous day carry starts at `00:00`
+  const [noPrevDay] = parseMultiDayLogs([{ date, content: diary([], ["00 int  10睡觉", "08 .00睡觉"]) }]);
+  assert.equal(noPrevDay.warnings.length, 0);
+  assert.deepEqual(
+    noPrevDay.intHints.map((h) => [h.hour, h.raw, h.rangeLabel]),
+    [[0, "int", "00:00–00:10（10m）"]]
+  );
+
+  // 3) Illegal placements (after open event, duplicate consecutive `int`, or varDef inside `int{A),B}`) still warn
+  const [badDay] = parseMultiDayLogs([
+    {
+      date,
+      content: diary([], [
+        "08 00写字  int  20.30早餐",
+        "09 00.10喝水  int  int  30.40散步",
+        "10 00.10休息  int{看视频A),刷手机}  30.40午饭",
+      ]),
+    },
+  ]);
+  assert.equal(badDay.warnings.length, 3);
+  assert.match(badDay.warnings[0].reason, /缺少已结束的前序事项/);
+  assert.match(badDay.warnings[1].reason, /连续出现 int/);
+  assert.match(badDay.warnings[2].reason, /变量/);
+});
+
+test("164. Delayed auto-complete resilience: stale auto-save race, in-flight plan sync, reconcile/sort commands, <600ms tab switch & Reading View / focus resume", async (t) => {
+  const timers = new Map();
+  let timerSeq = 0;
+  const { plugin, note, leaf, app, workspaceEvents, domEvents } = await mockJournal(t, false, {
+    setTimeout(callback, delay) {
+      const id = ++timerSeq;
+      timers.set(id, { callback, delay });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+  });
+  let fakeNowMs = new Date(2026, 11, 30, 9, 45, 0).getTime();
+  plugin.now = () => new Date(fakeNowMs);
+
+  const fireTimer = async (id) => {
+    assert.ok(id && timers.has(id), "expected active timer id");
+    const entry = timers.get(id);
+    timers.delete(id);
+    entry.callback();
+    await plugin._diaryQueue;
+    await new Promise((r) => setImmediate(r));
+  };
+
+  const DAY = "2026-12-30";
+  const baseDoc = [
+    "---",
+    "date: '2026-12-30'",
+    "---",
+    "## 0014 A 今日待办",
+    "- [ ] [每日] 蛋白粉0940（T",
+    "- [ ] [每日] 喝药:午后1330（T",
+    "09 35反重力  蛋白粉40",
+    "13 34.49喝药:午后30",
+    "",
+    "---",
+  ].join("\n");
+  const closedDoc = baseDoc.replace("09 35反重力  蛋白粉40", "09 35反重力  40.45蛋白粉40");
+
+  const file = note("日记/2026/12/2026-12-30.md", baseDoc);
+  const otherFile = note("其他笔记.md", "hello");
+  await leaf.openFile(file);
+  leaf.view.dirty = false;
+  app.workspace.setActiveLeaf(leaf);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // 1) Stale disk auto-save (`vault.modify` with pre-edit content while editor is dirty) MUST NOT wipe pending auto-complete
+  leaf.view.editor = editorBuffer(closedDoc);
+  leaf.view.dirty = true;
+  await plugin.syncOpenPlans(plugin._watchedDiary);
+  assert.equal(plugin.getPendingAutoCompletes(file.path).size, 1);
+  // Earlier auto-save lands on disk with stale `baseDoc` while editor is still dirty
+  await app.vault.modify(file, baseDoc);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(plugin.getPendingAutoCompletes(file.path).size, 1, "stale modify while dirty must not wipe pending");
+  // Real save flushes `closedDoc` to disk (`dirty = false`)
+  leaf.view.dirty = false;
+  await app.vault.modify(file, closedDoc);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(plugin.getPendingAutoCompletes(file.path).size, 1);
+  fakeNowMs += 60000;
+  await fireTimer(plugin._autoCompleteTimer);
+  assert.match(leaf.view.editor.getValue(), /- \[x\] \[每日\] 蛋白粉0940（T/);
+  assert.match(leaf.view.editor.getValue(), /- \[ \] \[每日\] 喝药:午后1330（T/, "already-closed unchecked item must not bounce");
+
+  // 2) `vault.modify` arriving in the async gap after `_planTimer` fires MUST NOT swallow `false -> true` transition
+  await app.vault.modify(file, baseDoc);
+  leaf.view.editor = editorBuffer(baseDoc);
+  leaf.view.dirty = false;
+  await leaf.openFile(otherFile);
+  app.workspace.setActiveLeaf(leaf);
+  await leaf.openFile(file);
+  leaf.view.dirty = false;
+  app.workspace.setActiveLeaf(leaf);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  leaf.view.editor = editorBuffer(closedDoc);
+  plugin.handleEditorDocChange({
+    file,
+    view: leaf.view,
+    doc: { toString: () => closedDoc },
+    isExternalSet: false,
+  });
+  const planTimerId = plugin._planTimer;
+  assert.ok(planTimerId && timers.has(planTimerId));
+  const planCb = timers.get(planTimerId).callback;
+  timers.delete(planTimerId);
+  // Trigger plan timer (sets `_planTimer = null` & queues async `syncOpenPlans`), then immediately fire disk `modify`
+  planCb();
+  await app.vault.modify(file, closedDoc);
+  await plugin._diaryQueue;
+  await new Promise((r) => setImmediate(r));
+  assert.equal(plugin.getPendingAutoCompletes(file.path).size, 1, "modify during queued syncOpenPlans must not swallow transition");
+
+  // 3) `applyReconcileResult` (一键收账) preserves <600ms pending edits AND arms tasks closed by reconcile, without bouncing unchecked items
+  await app.vault.modify(file, baseDoc);
+  await leaf.openFile(otherFile);
+  app.workspace.setActiveLeaf(leaf);
+  await leaf.openFile(file);
+  leaf.view.dirty = false;
+  app.workspace.setActiveLeaf(leaf);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const beforeRec = baseDoc.replace("09 35反重力  蛋白粉40", "09 35反重力  40.45蛋白粉40  int");
+  const afterRec = baseDoc.replace("09 35反重力  蛋白粉40", "09 35反重力  40.45蛋白粉40  {日记7m/反重力4m}");
+  leaf.view.editor = editorBuffer(beforeRec);
+  plugin.handleEditorDocChange({
+    file,
+    view: leaf.view,
+    doc: { toString: () => beforeRec },
+    isExternalSet: false,
+  });
+  assert.ok(plugin._planTimer, "600ms debounce timer still pending before reconcile");
+  const lineIdx09 = beforeRec.split("\n").findIndex((l) => l.startsWith("09 "));
+  const recOk = await plugin.applyReconcileResult({
+    file,
+    date: DAY,
+    snapshotContent: beforeRec,
+    result: {
+      changed: true,
+      changedHours: [9],
+      edits: [
+        {
+          from: { line: lineIdx09, ch: 0 },
+          to: { line: lineIdx09, ch: beforeRec.split("\n")[lineIdx09].length },
+          text: afterRec.split("\n")[lineIdx09],
+        },
+      ],
+      content: afterRec,
+    },
+  });
+  assert.equal(recOk, true);
+  assert.equal(plugin.getPendingAutoCompletes(file.path).size, 1, "reconcile must arm pending auto-complete");
+  assert.ok(plugin._autoCompleteTimer, "reconcile must schedule auto-complete timer");
+  fakeNowMs += 60000;
+  await fireTimer(plugin._autoCompleteTimer);
+  assert.match(leaf.view.editor.getValue(), /- \[x\] \[每日\] 蛋白粉0940（T/);
+  assert.match(leaf.view.editor.getValue(), /- \[ \] \[每日\] 喝药:午后1330（T/, "reconcile must not bounce pre-existing unchecked item");
+
+  // 4) Switching to another note in the same tab within 600ms flushes pending auto-complete into localStorage
+  await app.vault.modify(file, baseDoc);
+  await leaf.openFile(otherFile);
+  app.workspace.setActiveLeaf(leaf);
+  await leaf.openFile(file);
+  leaf.view.dirty = false;
+  app.workspace.setActiveLeaf(leaf);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  leaf.view.editor = editorBuffer(closedDoc);
+  plugin.handleEditorDocChange({
+    file,
+    view: leaf.view,
+    doc: { toString: () => closedDoc },
+    isExternalSet: false,
+  });
+  assert.ok(plugin._planTimer);
+  // Switch away in same tab BEFORE 600ms fires
+  await leaf.openFile(otherFile);
+  app.workspace.setActiveLeaf(leaf);
+  assert.equal(plugin.getPendingAutoCompletes(file.path).size, 1, "leaving diary within 600ms must flush pending entry");
+  await app.vault.modify(file, closedDoc);
+  fakeNowMs += 65000;
+  await leaf.openFile(file);
+  leaf.view.dirty = false;
+  app.workspace.setActiveLeaf(leaf);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(plugin._autoCompleteTimer);
+  await fireTimer(plugin._autoCompleteTimer);
+  assert.match(leaf.view.editor.getValue(), /- \[x\] \[每日\] 蛋白粉0940（T/);
+
+  // 5) Reading View suppresses firing while previewing, then `layout-change` / `window.focus` resumes overdue timer
+  await app.vault.modify(file, baseDoc);
+  await leaf.openFile(otherFile);
+  app.workspace.setActiveLeaf(leaf);
+  await leaf.openFile(file);
+  leaf.view.dirty = false;
+  app.workspace.setActiveLeaf(leaf);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  leaf.view.editor = editorBuffer(closedDoc);
+  await plugin.syncOpenPlans(plugin._watchedDiary);
+  assert.equal(plugin.getPendingAutoCompletes(file.path).size, 1);
+  // Switch to Reading View before 60s expires
+  leaf.view.mode = "preview";
+  fakeNowMs += 65000;
+  await fireTimer(plugin._autoCompleteTimer);
+  assert.equal(plugin._autoCompleteTimer, null);
+  assert.match(leaf.view.editor.getValue(), /- \[ \] \[每日\] 蛋白粉0940（T/);
+  // Switch back to Editing View -> `layout-change` re-arms immediate 0ms timer
+  leaf.view.mode = "source";
+  workspaceEvents.get("layout-change")?.();
+  assert.ok(plugin._autoCompleteTimer, "layout-change back to source mode must re-arm overdue timer");
+  assert.equal(timers.get(plugin._autoCompleteTimer)?.delay, 0);
+  // Also verify `window.focus` re-arms if timer was dropped while backgrounded
+  plugin.clearAutoCompleteTimer();
+  const focusHandler = domEvents.find((e) => e.event === "focus")?.handler;
+  assert.ok(focusHandler);
+  focusHandler();
+  assert.ok(plugin._autoCompleteTimer, "window.focus must re-arm overdue timer");
+  await fireTimer(plugin._autoCompleteTimer);
+  assert.match(leaf.view.editor.getValue(), /- \[x\] \[每日\] 蛋白粉0940（T/);
+});
+
+test("165. Second-level sub-items (`主:一级:二级`): mandatory unclassified reminder, flat sub-ranking, editor highlight & sanitizeTimelineName", () => {
+  const { createTimelineEditorExtension } = loadTimelineSource("editor.js");
+  const date = "2026-12-30";
+  const doc = diary([], [
+    "09 00.20电脑:浏览器:看番  20.40电脑:浏览器:查文献  40.55电脑:游戏",
+  ]);
+  const [day] = parseMultiDayLogs([{ date, content: doc }]);
+  assert.equal(day.warnings.length, 0);
+
+  // 1) Before dictionary registration: `电脑` is in `core`, 1st-level `电脑:游戏` inherits `core`,
+  //    while both 2nd-level sub-items MUST surface as unclassified with full normalized 3-level titles.
+  const aggBefore = aggregateRange(enrichDaysWithCategories([day], DEFAULT_CATEGORIES), DEFAULT_CATEGORIES);
+  const unclassifiedTitles = aggBefore.unclassifiedItems.map((u) => u.title);
+  assert.deepEqual(unclassifiedTitles, ["电脑:浏览器:看番", "电脑:浏览器:查文献"]);
+  assert.ok(!unclassifiedTitles.includes("电脑:游戏"), "1st-level sub-item still inherits classified main");
+
+  const collectDecorations = (cats) => {
+    const edPlugin = { editorExtension: createTimelineEditorExtension(() => cats) };
+    return timelineDecorations(edPlugin, doc).map((r) => ({
+      text: doc.slice(r.from, r.to),
+      cls: r.decoration?.class || "",
+    }));
+  };
+
+  // Editor highlights entire 2nd-level title as unclassified before registration
+  const decosBefore = collectDecorations(DEFAULT_CATEGORIES);
+  assert.ok(
+    decosBefore.some((d) => d.text === "电脑:浏览器:看番" && d.cls.includes("tj-title-unclassified")),
+    "unclassified 2nd-level sub-item should highlight full 3-level title as unclassified"
+  );
+
+  // 2) Register `电脑:浏览器:看番` -> `play` and `电脑:浏览器:查文献` -> `core`
+  let cats = addKeywordPermanently(DEFAULT_CATEGORIES, "play", "电脑 ： 浏览器 ： 看番");
+  cats = addKeywordPermanently(cats, "core", "电脑:浏览器:查文献");
+  const aggAfter = aggregateRange(enrichDaysWithCategories([day], cats), cats);
+  assert.equal(aggAfter.unclassifiedItems.length, 0);
+  const playEntry = aggAfter.allEvents.find((e) => e.title === "电脑" && e.categoryId === "play");
+  assert.equal(playEntry?.minutes, 20);
+  assert.deepEqual(playEntry?.subEvents.map((s) => s.title), ["浏览器:看番"]);
+  const coreEntry = aggAfter.allEvents.find((e) => e.title === "电脑" && e.categoryId === "core");
+  assert.equal(coreEntry?.minutes, 35);
+  assert.deepEqual(coreEntry?.subEvents.map((s) => s.title), ["浏览器:查文献", "游戏"]);
+
+  // Editor highlights entire 2nd-level title as classified after registration
+  const decosAfter = collectDecorations(cats);
+  assert.ok(
+    decosAfter.some((d) => d.text === "电脑:浏览器:看番" && d.cls.includes("tj-title-classified")),
+    "classified 2nd-level sub-item should highlight full 3-level title as classified"
+  );
+
+  // 3) sanitizeTimelineName preserves 3-level colons instead of stripping the 2nd colon
+  const san = sanitizeTimelineName(" 电脑 ： 浏览器 ： 看番 ", "pc");
+  assert.equal(san.canonicalTitle, "电脑:浏览器:看番");
+  assert.equal(san.tokenTitle, "电脑:浏览器:看番");
+});
+
+test("166. Reconcile transforms (-A forced blank, =A:sub / =A:sub:sub2 refine, A>B rename), semicolon split, explicit mm.mm/mm/.mm placeholders & Astra #1-#7 guards", () => {
+  const { dateKeyToDayIndex } = require("../src/core/parser.js");
+  const date = "2026-12-30";
+
+  // 1) Astra #1: `10{} .30 写作10.30` consumes `.30` as placeholder close, does NOT claim plan or auto-complete todo!
+  const astra1Doc = diary(["- [ ] 写作0910-0930"], ["09 10{}  .30  写作10.30"]);
+  const [d1] = parseMultiDayLogs([{ date, content: astra1Doc }]);
+  assert.equal(d1.warnings.length, 0);
+  assert.equal(d1.events.length, 0, "10{} .30 must NOT emit fake 写作 event");
+  assert.equal(d1.intHints.length, 1);
+  assert.equal(d1.intHints[0].startAbs, dateKeyToDayIndex(date) * 1440 + 9 * 60 + 10);
+  assert.equal(d1.intHints[0].endAbs, dateKeyToDayIndex(date) * 1440 + 9 * 60 + 30);
+  const todoSnap1 = todoCompletionSnapshot(astra1Doc, date);
+  assert.equal([...todoSnap1.values()].every((v) => v === false), true, "todo 写作 must remain unchecked");
+
+  // 2) Astra #2: sortTimelineHourLines preserves `int` range around earlier companion (`09 05.10甲 00.20+听书 int 30.40乙`)
+  const astra2Doc = diary([], ["09 05.10甲  00.20+听书  int  30.40乙"]);
+  const sorted2 = sortTimelineHourLines(astra2Doc, date);
+  const [d2Before] = parseMultiDayLogs([{ date, content: astra2Doc }]);
+  const [d2After] = parseMultiDayLogs([{ date, content: sorted2.content }]);
+  assert.deepEqual(
+    d2After.intHints.map((h) => [h.startAbs, h.endAbs]),
+    d2Before.intHints.map((h) => [h.startAbs, h.endAbs]),
+    "sorting must never shift int placeholder window"
+  );
+
+  // 3) Astra #3: same-minute insertion places new main event AFTER preceding main close `.05` (`09 00甲 05+音乐 .05 int 20.30乙 .40+`)
+  const astra3Doc = diary([], ["09 00甲  05+音乐  .05  int  20.30乙  .40+"]);
+  const astra3Pc = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      { startSecOfDay: 9 * 3600 + 300, endSecOfDay: 9 * 3600 + 1200, durationSec: 900, id: "Code.exe", name: "VS Code", boundItem: "写作" },
+    ],
+  };
+  const astra3Res = reconcileDiaryTimeline({ content: astra3Doc, date, pcLedger: astra3Pc });
+  assert.equal(astra3Res.changed, true);
+  assert.equal(astra3Res.skippedSafety.length, 0);
+  const [d3] = parseMultiDayLogs([{ date, content: astra3Res.content }]);
+  assert.equal(d3.warnings.length, 0);
+  const writingEv = d3.events.find((e) => !e.isCompanion && e.title === "写作");
+  assert.equal(writingEv?.durationMin, 15, "写作 must span full 09:05-09:20 instead of 0m");
+
+  // 4) Astra #4: variable refs inside transforms (`-A)`, `A)>B)`, `=A):子`), asymmetric `int{A,B}-C}` invalid & skipped by reconcile
+  const varDoc = diary(
+    ["- [ ] 编程A)"],
+    [
+      "09 00.10吃饭  10.30{;-A)}  30.50{=A):日记插件:新语法}",
+      "10 00.20吃饭  int{A,B}-C}  40.50洗澡",
+    ]
+  );
+  const [dVar] = parseMultiDayLogs([{ date, content: varDoc }]);
+  assert.equal(dVar.warnings.length, 1, "only asymmetric int{A,B}-C} should warn; -A) and =A):sub must parse cleanly");
+  assert.equal(dVar.warnings[0].raw, "int{A,B}-C}");
+  assert.equal(dVar.intHints.length, 2);
+  const varPc = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      { startSecOfDay: 9 * 3600 + 600, endSecOfDay: 9 * 3600 + 1800, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 9 * 3600 + 1800, endSecOfDay: 9 * 3600 + 3000, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+      { startSecOfDay: 10 * 3600 + 1200, endSecOfDay: 10 * 3600 + 2400, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "写作" },
+    ],
+  };
+  const varRes = reconcileDiaryTimeline({ content: varDoc, date, pcLedger: varPc });
+  assert.equal(varRes.changed, true);
+  assert.ok(varRes.content.includes("int{A,B}-C}"), "invalid placeholder must never be rewritten");
+  assert.ok(!varRes.content.includes("10.30{;-A)}"), "all-blanked slot 10.30{;-A)} must clear to blank");
+  assert.ok(varRes.content.includes("30.50编程:日记插件:新语法"), "var refine =A):sub1:sub2 must expand cleanly");
+
+  // 5) Astra #5 + #6: `-A` short 3m forced blank cuts <5m bridging & exposes companion, `=A:sub`/`A>B` do NOT lower priority & emit ordinary chain (immune to screentime reversion)
+  const complexDoc = diary([], [
+    "11 00.50+听播客  00.40{B站;-微信,=电脑:浏览器:看番,散步>写作}",
+    "12 00.10吃饭  .30{}  30.40洗澡",
+  ]);
+  const complexPc = {
+    schemaVersion: 1,
+    device: "pc",
+    date,
+    timeline: [
+      // 11:00-11:10 电脑:浏览器 -> refined to 电脑:浏览器:看番
+      { startSecOfDay: 11 * 3600, endSecOfDay: 11 * 3600 + 600, durationSec: 600, id: "chrome.exe", name: "Chrome", boundItem: "电脑:浏览器" },
+      // 11:10-11:13 微信 (3m < 5m OFFLINE_GAP_SEC -> MUST stay forced blank, not bridged!)
+      { startSecOfDay: 11 * 3600 + 600, endSecOfDay: 11 * 3600 + 780, durationSec: 180, id: "WeChat.exe", name: "WeChat", boundItem: "微信" },
+      // 11:13-11:19 散步 (6m -> renamed to 写作) + 11:19-11:23 读书 (4m) -> must emit ordinary chain, never brace reverted back to 散步
+      { startSecOfDay: 11 * 3600 + 780, endSecOfDay: 11 * 3600 + 1140, durationSec: 360, id: "walk.exe", name: "Walk", boundItem: "散步" },
+      { startSecOfDay: 11 * 3600 + 1140, endSecOfDay: 11 * 3600 + 1380, durationSec: 240, id: "read.exe", name: "Read", boundItem: "读书" },
+      // 11:23-11:40 电脑:游戏 (sibling branch -> must NOT be refined by `=电脑:浏览器:看番`!)
+      { startSecOfDay: 11 * 3600 + 1380, endSecOfDay: 11 * 3600 + 2400, durationSec: 1020, id: "game.exe", name: "Game", boundItem: "电脑:游戏" },
+      // 12:10-12:30 编程 (filled by `.30{}`)
+      { startSecOfDay: 12 * 3600 + 600, endSecOfDay: 12 * 3600 + 1800, durationSec: 1200, id: "Code.exe", name: "VS Code", boundItem: "编程" },
+    ],
+  };
+  const complexRes = reconcileDiaryTimeline({ content: complexDoc, date, pcLedger: complexPc });
+  assert.equal(complexRes.changed, true);
+  assert.equal(complexRes.skippedSafety.length, 0);
+  const [dComplex] = parseMultiDayLogs([{ date, content: complexRes.content }]);
+  assert.equal(dComplex.warnings.length, 0);
+  const main11 = dComplex.events.filter(
+    (e) =>
+      !e.isCompanion &&
+      !e.fromCompanion &&
+      e.startAbs >= dateKeyToDayIndex(date) * 1440 + 11 * 60 &&
+      e.startAbs < dateKeyToDayIndex(date) * 1440 + 12 * 60
+  );
+  assert.deepEqual(
+    main11.map((e) => [e.title, e.startMinOfDay - 11 * 60, e.endMinOfDay - 11 * 60]),
+    [
+      ["电脑:浏览器:看番", 0, 10],
+      ["写作", 13, 19],
+      ["读书", 19, 23],
+      ["电脑:游戏", 23, 40],
+    ],
+    "3m blanked 微信 must stay empty [10..13], 电脑:游戏 untouched, 散步->写作 emitted as ordinary chain"
+  );
+  // Companion `+听播客` automatically surfaces into the blanked 11:10-11:13 (3m) + 11:40-11:50 (10m) = 13m!
+  const podExposed = dComplex.events.filter(
+    (e) => e.fromCompanion && e.title === "听播客" && (e.effectiveDurationMin ?? 0) > 0
+  );
+  assert.deepEqual(
+    podExposed.map((e) => [e.startMinOfDay - 11 * 60, e.endMinOfDay - 11 * 60]),
+    [[10, 13], [40, 50]]
+  );
+  const podEffective = podExposed.reduce((sum, e) => sum + (e.effectiveDurationMin ?? 0), 0);
+  assert.equal(podEffective, 13);
+  // Verify `.30{}` filled 12:10-12:30 编程 cleanly
+  assert.ok(complexRes.content.includes("12 00.10吃饭  10编程  30.40洗澡"));
+  // Verify screentime brace transformer cannot revert renamed 写作 back to 散步
+  const ledgers = new Map([[date, { pc: complexPc, mobile: null }]]);
+  const [dAfterScreen] = parseMultiDayLogs([{ date, content: complexRes.content }], {
+    transformDayEvents: createScreenLedgerTransformer(ledgers),
+  });
+  assert.ok(!dAfterScreen.events.some((e) => e.title === "散步"), "renamed 写作 must never revert to 散步");
+});
+
+test("167. Editing an existing todo planned time removes old timeline slot even before async snapshot settles, when baseline was stale/empty, or across fullwidth/halfwidth colons", async (t) => {
+  const makeDoc = (content) => {
+    let offset = 0;
+    const lines = content.split("\n").map((text, index) => {
+      const line = { text, number: index + 1, from: offset, to: offset + text.length };
+      offset = line.to + 1;
+      return line;
+    });
+    return {
+      lines: lines.length,
+      length: content.length,
+      line: (number) => lines[number - 1],
+      lineAt: (pos) => lines.find((line) => pos >= line.from && pos <= line.to) || lines.at(-1),
+      toString: () => content,
+    };
+  };
+  const makeTx = (userEvent) => ({
+    docChanged: true,
+    effects: [],
+    isUserEvent: (ev) => Boolean(userEvent && (ev === userEvent || userEvent.startsWith(ev + "."))),
+  });
+  const editorInfoField = Symbol("editorInfoField");
+
+  // 1) Async refreshWatchedPlanSnapshot still pending (watched.previous === undefined) when user edits todo time in multiple keystrokes
+  const timers = new Map();
+  let timerId = 0;
+  const env1 = await mockJournal(t, false, {
+    setTimeout(callback, delay) {
+      timers.set(++timerId, { callback, delay });
+      return timerId;
+    },
+    clearTimeout(id) { timers.delete(id); },
+  }, { editorInfoField });
+  const baseDoc = diary(["- [ ] 拿快递1400"], ["14 拿快递00"]);
+  const file1 = env1.note(env1.plugin.todayPaths(TODAY).diary, baseDoc);
+  const origCachedRead = env1.app.vault.cachedRead;
+  let resolveSlowRead;
+  env1.app.vault.cachedRead = (f) => {
+    if (f.path === file1.path) return new Promise((resolve) => { resolveSlowRead = resolve; });
+    return origCachedRead(f);
+  };
+  await env1.leaf.openFile(file1);
+  env1.leaf.view.dirty = false;
+  env1.leaf.view.saving = false;
+  env1.leaf.view.editor.cm = {};
+  env1.plugin.cancelPlanSync();
+  env1.app.workspace.setActiveLeaf(env1.leaf);
+  assert.equal(env1.plugin._watchedDiary.previous, undefined, "async baseline not settled yet");
+
+  const vp1 = new env1.plugin.editorExtension({
+    state: {
+      doc: makeDoc(baseDoc),
+      field: (field) => (field === editorInfoField ? env1.leaf.view : undefined),
+    },
+    visibleRanges: [{ from: 0, to: baseDoc.length }],
+  });
+  const midDoc = baseDoc.replace("拿快递1400", "拿快递150");
+  const editedDoc = baseDoc.replace("拿快递1400", "拿快递1500");
+  env1.leaf.view.editor = editorBuffer(editedDoc);
+  // First keystroke captures baseDoc via update.startState.doc
+  vp1.update({
+    docChanged: true,
+    selectionSet: false,
+    viewportChanged: false,
+    transactions: [makeTx("input.type")],
+    startState: { doc: makeDoc(baseDoc) },
+    state: {
+      doc: makeDoc(midDoc),
+      field: (field) => (field === editorInfoField ? env1.leaf.view : undefined),
+    },
+    view: {
+      state: {
+        doc: makeDoc(midDoc),
+        field: (field) => (field === editorInfoField ? env1.leaf.view : undefined),
+      },
+      visibleRanges: [{ from: 0, to: midDoc.length }],
+    },
+  });
+  // Second keystroke within 600ms must keep original baseDoc as preEditContent
+  vp1.update({
+    docChanged: true,
+    selectionSet: false,
+    viewportChanged: false,
+    transactions: [makeTx("input.type")],
+    startState: { doc: makeDoc(midDoc) },
+    state: {
+      doc: makeDoc(editedDoc),
+      field: (field) => (field === editorInfoField ? env1.leaf.view : undefined),
+    },
+    view: {
+      state: {
+        doc: makeDoc(editedDoc),
+        field: (field) => (field === editorInfoField ? env1.leaf.view : undefined),
+      },
+      visibleRanges: [{ from: 0, to: editedDoc.length }],
+    },
+  });
+  resolveSlowRead?.(baseDoc);
+  await new Promise(setImmediate);
+  const planEntry = [...timers].find(([, entry]) => entry.delay === 600);
+  assert.ok(planEntry);
+  timers.delete(planEntry[0]);
+  planEntry[1].callback();
+  await env1.plugin._diaryQueue;
+  const after1 = env1.leaf.view.editor.getValue();
+  assert.doesNotMatch(after1, /拿快递00\b.*15 拿快递00/s);
+  assert.match(after1, /\n14 \n15 拿快递00\n/);
+  assert.equal(env1.plugin._watchedDiary.preEditContent, null);
+
+  // 2) Stale empty Map baseline (e.g. Obsidian view.dirty undefined during pre-load watchDiary) still deletes old slot via beforeDoc
+  env1.plugin._watchedDiary.previous = new Map();
+  const editedDoc2 = after1.replace("拿快递1500", "拿快递1630");
+  env1.leaf.view.editor = editorBuffer(editedDoc2);
+  env1.plugin.handleEditorDocChange({
+    file: file1,
+    view: env1.leaf.view,
+    doc: makeDoc(editedDoc2),
+    beforeDoc: makeDoc(after1),
+    isExternalSet: false,
+  });
+  const planEntry2 = [...timers].find(([, entry]) => entry.delay === 600);
+  assert.ok(planEntry2);
+  timers.delete(planEntry2[0]);
+  planEntry2[1].callback();
+  await env1.plugin._diaryQueue;
+  const after2 = env1.leaf.view.editor.getValue();
+  assert.doesNotMatch(after2, /拿快递00/);
+  assert.match(after2, /\n16 拿快递30\n/);
+
+  // 3) Fullwidth vs halfwidth colon mismatch between todo title and timeline plan slot cleans old slot cleanly
+  const colonBefore = diary(["- [ ] 喝药：起床0900"], ["09 喝药:起床00"]);
+  const colonSnap = planSnapshot(colonBefore, TODAY);
+  assert.equal(colonSnap.get(9)?.has("喝药：起床00"), true);
+  const colonRes = reconcilePlans(colonBefore.replace("0900", "1000"), TODAY, colonSnap);
+  assert.doesNotMatch(colonRes.content, /喝药:起床00/);
+  assert.match(colonRes.content, /\n10 喝药：起床00\n/);
+});
+
+test("168. Astra@Max review fixes: cross-hour same-title reminder parity, PC window binding preservation, corrupt binding guard, ScreenTime protection & hot-path dedup", async (t) => {
+  // 1) B1: Same-title cross-hour range todo (`0900-1030 (T`) vs second todo (`1045 (T`) with `10 15.30阅读`
+  const b1Before = diary(
+    ["- [ ] 阅读 0900-1030 (T", "- [ ] 阅读 1045 (T"],
+    ["09 阅读00", "10 阅读.30  阅读45"]
+  );
+  const b1Snap0 = todoCompletionSnapshot(b1Before, TODAY);
+  const b1Doc = diary(
+    ["- [ ] 阅读 0900-1030 (T", "- [ ] 阅读 1045 (T"],
+    ["09 阅读00", "10 15.30阅读  阅读.30  阅读45"]
+  );
+  const auto1 = reconcileTodoAutoComplete(b1Doc, TODAY, b1Snap0, new Set(), {
+    delayMs: 60000,
+    nowMs: 1000,
+    pendingMap: new Map(),
+  });
+  const auto2 = reconcileTodoAutoComplete(b1Doc, TODAY, auto1.next, new Set(), {
+    delayMs: 60000,
+    nowMs: 62000,
+    pendingMap: auto1.nextPending,
+  });
+  assert.match(auto2.content, /- \[x\] 阅读 0900-1030 \(T/);
+  assert.match(auto2.content, /- \[ \] 阅读 1045 \(T/);
+  const remAfter = collectTodayTodoReminders(auto2.content, TODAY).items;
+  assert.equal(remAfter.length, 1);
+  assert.equal(remAfter[0].title, "阅读");
+  assert.equal(remAfter[0].targetTime, "10:45");
+  const remBefore = collectTodayTodoReminders(b1Doc, TODAY).items;
+  assert.equal(remBefore.length, 1);
+  assert.equal(remBefore[0].targetTime, "10:45");
+
+  // Android todo-reminder.sh parity on the exact same B1 case
+  const gitBashCandidates = [
+    "C:\\Program Files\\Git\\bin\\sh.exe",
+    "C:\\Program Files\\Git\\usr\\bin\\sh.exe",
+  ];
+  const shExe = gitBashCandidates.find((p) => fs.existsSync(p));
+  if (shExe) {
+    const tmpDir = makeProjectTempDir(t, "astra-b1-sh-");
+    const vault = path.join(tmpDir, "vault");
+    const stateDir = path.join(tmpDir, "state");
+    const diaryDir = path.join(vault, "日记", "2026", "12");
+    fs.mkdirSync(diaryDir, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(diaryDir, `${TODAY}.md`), auto2.content, "utf8");
+    const shScript = path.join(ROOT, "scripts", "android-reminder", "todo-reminder.sh").replace(/\\/g, "/");
+    const dryOut = JSON.parse(
+      execFileSync(
+        shExe,
+        [shScript, "step", "--vault", vault.replace(/\\/g, "/"), "--state-dir", stateDir.replace(/\\/g, "/"), "--now", `${TODAY} 10:44:00`, "--dry-run"],
+        { encoding: "utf8" }
+      )
+    );
+    assert.equal(dryOut.dueCount, 1);
+    assert.match(dryOut.msg, /阅读/);
+    assert.match(dryOut.msg, /10:45/);
+  }
+
+  // 2) B2: Browser window rule corroborated by ledger `boundItem` must NOT be downgraded by site rule
+  const ytBindings = {
+    pc: {
+      schemaVersion: 1,
+      rules: [
+        { matchType: "app", processName: "chrome", pattern: "", itemName: "浏览" },
+        { matchType: "site", processName: "chrome.exe", pattern: "youtube", itemName: "学习" },
+        { matchType: "window", processName: "chrome", pattern: "VLOG", itemName: "娱乐" },
+      ],
+    },
+  };
+  const ytLedger = {
+    schemaVersion: 1,
+    device: "pc",
+    date: TODAY,
+    timeline: [
+      { startSecOfDay: 36000, endSecOfDay: 36600, id: "chrome", name: "Chrome", title: "YouTube", site: "YouTube", boundItem: "学习" },
+      { startSecOfDay: 36600, endSecOfDay: 37200, id: "chrome", name: "Chrome", title: "YouTube", site: "YouTube", boundItem: "娱乐" },
+    ],
+  };
+  const parsedYt = parseScreenLedgerTimeline(ytLedger, TODAY, "pc", { bindings: ytBindings });
+  assert.deepEqual(parsedYt.timeline.map((s) => s.title), ["学习", "娱乐"]);
+  // Removing the window rule falls back to the current site rule (`学习`)
+  const ytNoWindow = {
+    pc: {
+      schemaVersion: 1,
+      rules: ytBindings.pc.rules.filter((r) => r.matchType !== "window"),
+    },
+  };
+  const parsedYtAfterDelete = parseScreenLedgerTimeline(ytLedger, TODAY, "pc", { bindings: ytNoWindow });
+  assert.deepEqual(parsedYtAfterDelete.timeline.map((s) => s.title), ["学习", "学习"]);
+
+  // A redacted site label cannot match a different window rule. Real tab titles still can.
+  const windowBindings = { pcRules: [
+    { processName: "chrome", matchType: "window", pattern: "VLOG", itemName: "娱乐" },
+    { processName: "chrome", matchType: "window", pattern: "YouTube", itemName: "教程" },
+  ] };
+  const ytTitle = (title) => resolveLedgerSegmentTitle(
+    { id: "chrome", title, site: "YouTube", boundItem: "娱乐" }, "pc", windowBindings
+  ).title;
+  for (const title of ["YouTube", "youtube", ""]) assert.equal(ytTitle(title), "娱乐");
+  assert.equal(ytTitle("课程 - YouTube"), "教程");
+
+  // 3) B3: Corrupt independent binding file returns empty rules instead of reviving legacy bindings
+  const { plugin, notices } = await mockJournal(t, false, undefined, { source: true });
+  const rawFiles = new Map([
+    ["屏幕时间/item-bindings.pc.json", "{corrupt-json"],
+    ["屏幕时间/item-bindings.json", JSON.stringify({ schemaVersion: 1, pcRules: [{ matchType: "app", processName: "chrome", pattern: "", itemName: "旧规则" }], mobileRules: [{ matchType: "app", packageName: "com.demo", itemName: "手机旧规则" }] })],
+  ]);
+  plugin.app.vault.adapter = {
+    exists: async (p) => rawFiles.has(p),
+    read: async (p) => rawFiles.get(p),
+  };
+  const loadedBindings = await plugin.readScreenTimeBindings();
+  assert.deepEqual(loadedBindings.pc, { rules: [] });
+  assert.equal(loadedBindings.mobile, null);
+  assert.ok(loadedBindings.legacy);
+  // Corrupt PC binding keeps ledger's own boundItem instead of reviving `旧规则`; missing mobile still falls back to legacy
+  assert.equal(
+    resolveLedgerSegmentTitle({ id: "chrome", name: "Chrome", boundItem: "新事项" }, "pc", loadedBindings).title,
+    "新事项"
+  );
+  assert.equal(
+    resolveLedgerSegmentTitle({ id: "com.demo", name: "Demo" }, "mobile", loadedBindings).title,
+    "手机旧规则"
+  );
+
+  // Only the missing device may inherit legacy rules, even with valid JSON on the broken side.
+  const legacy = JSON.parse(rawFiles.get("屏幕时间/item-bindings.json"));
+  for (const device of ["pc", "mobile"]) {
+    const other = device === "pc" ? "mobile" : "pc";
+    const key = device + "Rules";
+    const otherKey = other + "Rules";
+    const file = "屏幕时间/item-bindings." + device + ".json";
+    const item = device === "pc" ? { id: "chrome", boundItem: "新电脑" } : { id: "com.demo", boundItem: "新手机" };
+    for (const fields of [{ [key]: {} }, { rules: "broken" }, {}]) {
+      const broken = { schemaVersion: 1, device, ...fields };
+      rawFiles.set(file, JSON.stringify(broken));
+      const loaded = await plugin.readScreenTimeBindings();
+      assert.deepEqual(loaded[device], { rules: [] });
+      assert.deepEqual(loaded.legacy, { [otherKey]: legacy[otherKey] });
+      for (const bindings of [loaded, { [device]: broken, legacy }]) {
+        assert.equal(resolveLedgerSegmentTitle(item, device, bindings).title, item.boundItem);
+      }
+    }
+    rawFiles.set(file, JSON.stringify({ schemaVersion: 1, device, rules: [] }));
+    const validEmpty = await plugin.readScreenTimeBindings();
+    assert.deepEqual(validEmpty[device].rules, []);
+    assert.deepEqual(validEmpty.legacy, { [otherKey]: legacy[otherKey] });
+    rawFiles.delete(file);
+  }
+
+  // 4) B4: ScreenTime protection on body timestamp hotkey (while keeping 自由笔记/ allowed) and Windows journal-reminder.ps1
+  const screenEditor = editorBuffer("hello");
+  screenEditor.setCursor({ line: 0, ch: 5 });
+  plugin.insertBodyTimestamp(screenEditor, { file: { path: "屏幕时间/2026-12/note.md" } });
+  assert.equal(screenEditor.getValue(), "hello");
+  assert.ok(notices.some((msg) => /屏幕时间/.test(msg)));
+
+  const freeEditor = editorBuffer("hello");
+  freeEditor.setCursor({ line: 0, ch: 5 });
+  plugin.insertBodyTimestamp(freeEditor, { file: { path: "自由笔记/idea.md" } });
+  assert.notEqual(freeEditor.getValue(), "hello");
+
+  if (process.platform === "win32") {
+    const ps1 = path.join(ROOT, "scripts", "windows-reminder", "journal-reminder.ps1");
+    const psScript = [
+      `$src = Get-Content -LiteralPath '${ps1.replace(/'/g, "''")}' -Raw -Encoding UTF8`,
+      `$decode = [regex]::Match($src, 'function Decode-U[\\s\\S]*?\\n\\}').Value`,
+      `$prot = [regex]::Match($src, 'function Test-ProtectedPath[\\s\\S]*?\\n\\}').Value`,
+      `Invoke-Expression $decode`,
+      `Invoke-Expression $prot`,
+      `$a = Test-ProtectedPath '屏幕时间/2026-12/2026-12-13.md'`,
+      `$b = Test-ProtectedPath '日记/屏幕时间/2026-12-13.md'`,
+      `$c = Test-ProtectedPath '日记/2026/12/2026-12-13.md'`,
+      `Write-Output "$a|$b|$c"`,
+    ].join("\n");
+    const out = execFileSync("powershell", ["-NoProfile", "-Command", psScript], { encoding: "utf8" }).trim();
+    assert.equal(out, "True|True|False");
+  }
+
+  // 5) B5: Dictionary tab render skips loadAllEnrichedDays; editor uses doc.toString() without calling doc.line()
+  const Module = require("node:module");
+  const origLoad = Module._load;
+  let TimelineStatsView;
+  let createTimelineEditorExtension;
+  try {
+    Module._load = function (request, parent, isMain) {
+      if (request === "obsidian") return { ItemView: class {}, Notice: class {} };
+      if (request === "@codemirror/view") {
+        return {
+          Decoration: { mark: (o) => o, line: (o) => o, widget: (o) => o },
+          EditorView: { decorations: { from: () => ({}) } },
+          ViewPlugin: { fromClass: (cls) => cls },
+          WidgetType: class {},
+        };
+      }
+      if (request === "@codemirror/state") {
+        return {
+          RangeSetBuilder: class { add() {} finish() { return []; } },
+          StateEffect: { define: () => ({ of: () => ({}) }) },
+        };
+      }
+      return origLoad.call(this, request, parent, isMain);
+    };
+    delete require.cache[require.resolve("../src/plugin/view.js")];
+    delete require.cache[require.resolve("../src/plugin/editor.js")];
+    ({ TimelineStatsView } = require("../src/plugin/view.js"));
+    ({ createTimelineEditorExtension } = require("../src/plugin/editor.js"));
+  } finally {
+    Module._load = origLoad;
+  }
+  let loadAllCalls = 0;
+  const mockDictPlugin = {
+    settings: { categories: DEFAULT_CATEGORIES },
+    cancelScheduledViewRefresh() {},
+    async loadAllEnrichedDays() {
+      loadAllCalls++;
+      return [];
+    },
+  };
+  const fakeView = Object.create(TimelineStatsView.prototype);
+  fakeView.plugin = mockDictPlugin;
+  fakeView.mode = "dict";
+  fakeView._renderSeq = 0;
+  fakeView._renderCleanups = new Set();
+  fakeView.clearInteractions = () => {};
+  fakeView.renderHeader = () => {};
+  fakeView.renderDictionaryView = () => {};
+  const fakeContainer = { empty() {}, addClass() {}, appendChild() {} };
+  fakeView.containerEl = { children: [null, fakeContainer] };
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: () => ({ firstChild: null }),
+    createDocumentFragment: () => ({ appendChild() {} }),
+  };
+  try {
+    await fakeView.render();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+  assert.equal(loadAllCalls, 0);
+
+  const EdPluginClass = createTimelineEditorExtension(() => DEFAULT_CATEGORIES);
+  let docLineCalls = 0;
+  const sampleText = diary([], ["09 00.30写代码"]);
+  const mockCmDoc = {
+    lines: sampleText.split("\n").length,
+    toString: () => sampleText,
+    line() {
+      docLineCalls++;
+      throw new Error("should not call doc.line() when doc.toString() is available");
+    },
+    lineAt: () => ({ number: 1, from: 0, to: 3, text: "---" }),
+  };
+  new EdPluginClass({
+    state: { doc: mockCmDoc, field: () => undefined },
+    visibleRanges: [{ from: 0, to: 0 }],
+  });
+  assert.equal(docLineCalls, 0);
+
+  // Reconcile with 8 empty slots completes cleanly without redundant reparses
+  const eightEmpty = diary([], [
+    "08 00.05甲  int  10.15乙  int  20.25丙  int  30.35丁  int  40.45戊",
+    "09 00.05甲  int  10.15乙  int  20.25丙  int  30.35丁  int  40.45戊",
+  ]);
+  const emptyPcLedger = { schemaVersion: 1, device: "pc", date: TODAY, timeline: [] };
+  const recEmpty = reconcileDiaryTimeline({ content: eightEmpty, date: TODAY, pcLedger: emptyPcLedger, mobileLedger: null });
+  assert.equal(recEmpty.ok, true);
+  assert.equal(recEmpty.changed, false);
+  assert.equal(recEmpty.skippedNoData.length, 8);
+});
+
+test("169. Open minute-group trailing blank inserts `.mm  int` (screenshot 11:13-11:16 case) & mobile touchend alerts on non-insertable middle gaps", async () => {
+  // 1) Exact screenshot case: 10:58 implicit brace (15m -> 11:13) followed by 11:16 brace (15m -> 11:31) and 11:32 brace (15m -> 11:47) and 11:48 open
+  const shotDoc = diary([], [
+    "10 01.15浏览器:账号注册:GPT  15反重力  23浏览器:账号注册:Gmail  26日记  28浏览器:账号注册:Gmail  39.48蛋白粉40  48.58手机:身份验证器  {Chrome7m/日记3m/反重力3m/QQ1m/orca1m}",
+    "11 16{反重力8m/Chrome5m/刷手机:B站1m/用电脑:终端1m}  32{反重力8m/用电脑:终端2m/刷手机:B站2m/Chrome1m/B站1m/电脑:CCSwitch1m}  48反重力",
+  ]);
+  const [shotDay] = parseMultiDayLogs([{ date: TODAY, content: shotDoc }]);
+  assert.equal(shotDay.warnings.length, 0);
+  const gapPairs = shotDay.intGapAnchors.map((a) => [a.startMin, a.endMin, a.closeMinute ?? null]);
+  assert.deepEqual(gapPairs, [
+    [11 * 60 + 13, 11 * 60 + 16, 13],
+    [11 * 60 + 31, 11 * 60 + 32, 31],
+    [11 * 60 + 47, 11 * 60 + 48, 47],
+  ]);
+
+  // Cross-hour implicit brace gap 11:13-11:16 inserts `11 .13  int  16{...}` with 0 warnings
+  const res1113 = applyGapIntInsert(shotDoc, TODAY, { startMin: 11 * 60 + 13, endMin: 11 * 60 + 16 });
+  assert.equal(res1113.blocked, false);
+  assert.equal(res1113.alreadyExists, false);
+  const afterLines1 = res1113.content.split("\n");
+  assert.ok(afterLines1[res1113.cursorLine].startsWith("11 .13  int  16{反重力8m/"));
+  assert.equal(afterLines1[res1113.cursorLine].slice(0, res1113.cursorCh), "11 .13  int");
+  const [reParsed1] = parseMultiDayLogs([{ date: TODAY, content: res1113.content }]);
+  assert.equal(reParsed1.warnings.length, 0);
+  // Clicking the same 11:13-11:16 gap again locates existing bare int
+  const repeat1113 = applyGapIntInsert(res1113.content, TODAY, { startMin: 11 * 60 + 13, endMin: 11 * 60 + 16 });
+  assert.equal(repeat1113.blocked, false);
+  assert.equal(repeat1113.alreadyExists, true);
+
+  // Same-hour open brace gap 11:31-11:32 inserts `.31  int` before `32{...}` with 0 warnings
+  const res1131 = applyGapIntInsert(shotDoc, TODAY, { startMin: 11 * 60 + 31, endMin: 11 * 60 + 32 });
+  assert.equal(res1131.blocked, false);
+  assert.match(res1131.content, /用电脑:终端1m\}  \.31  int  32\{反重力8m/);
+  const [reParsed2] = parseMultiDayLogs([{ date: TODAY, content: res1131.content }]);
+  assert.equal(reParsed2.warnings.length, 0);
+
+  // Explicit closed brace with internal blank (`10 00.20{甲5m/乙5m}  20.40乙`) still blocks 10:10-10:20 with clear middle-gap message
+  const closedBraceDoc = diary([], ["10 00.20{甲5m/乙5m}  20.40乙"]);
+  const [closedBraceDay] = parseMultiDayLogs([{ date: TODAY, content: closedBraceDoc }]);
+  const blockedRes = applyGapIntInsert(closedBraceDoc, TODAY, { startMin: 10 * 60 + 10, endMin: 10 * 60 + 20 });
+  assert.equal(blockedRes.blocked, true);
+  assert.match(blockedRes.reason, /已闭合花括号|不可直接切分/);
+
+  // A synthetic close must not truncate an attached companion or duplicate a rejected int.
+  const gap = { startMin: 610, endMin: 620 };
+  for (const suffix of ["+{听歌10m/散步5m}", "  int", "  05.01错"]) {
+    const content = diary([], ["10 00{甲10m}" + suffix + "  20.40丙"]);
+    const out = applyGapIntInsert(content, TODAY, gap);
+    assert.equal(out.blocked, true);
+    assert.equal(out.content, content);
+    assert.deepEqual(out.edits, []);
+    const [day] = parseMultiDayLogs([{ date: TODAY, content: out.content }]);
+    assert.deepEqual(day.intGapAnchors, []);
+    if (suffix.startsWith("+")) {
+      assert.equal(day.events.find((e) => e.title === "散步" && e.fromCompanion)?.durationMin, 5);
+      assert.deepEqual(day.warnings, []);
+    } else {
+      assert.equal(day.warnings.length, 1);
+      assert.equal(day.warnings[0].raw, suffix.trim());
+    }
+  }
+  for (const suffix of ["+{听歌15m/散步5m}", "  int", ""]) {
+    const prior = extractPrevDayCarry(diary([], ["23 55{甲15m}" + suffix]), "2026-12-12");
+    const content = diary([], ["00 20.40丙"]);
+    const out = applyGapIntInsert(content, TODAY, { startMin: 10, endMin: 20 }, { prior });
+    assert.equal(out.blocked, Boolean(suffix));
+    assert.equal(out.content, suffix ? content : diary([], ["00 .10  int  20.40丙"]));
+  }
+  // Independent or explicitly closed companions and errors before this open are harmless.
+  for (const row of [
+    "10 00{甲10m}+听歌  .05+  20.40丙",
+    "10 00{甲10m}  05+听歌  20.40丙  .50+",
+    "10 05.01错  00{甲10m}  20.40丙",
+  ]) {
+    assert.equal(applyGapIntInsert(diary([], [row]), TODAY, gap).blocked, false);
+  }
+
+  // Both explicit placeholder forms delimit the preceding int, including its cursor position.
+  for (const next of ["20.30{}", "20{}"]) {
+    const content = diary([], ["10 00{甲10m}  " + next + "  30.40丙"]);
+    const first = applyGapIntInsert(content, TODAY, gap);
+    assert.equal(first.blocked, false);
+    assert.equal(first.content, diary([], ["10 00{甲10m}  .10  int  " + next + "  30.40丙"]));
+    const again = applyGapIntInsert(first.content, TODAY, gap);
+    assert.equal(again.blocked, false);
+    assert.equal(again.alreadyExists, true);
+    assert.equal(again.content, first.content);
+    assert.deepEqual(again.edits, []);
+    assert.deepEqual([again.cursorLine, again.cursorCh], [first.cursorLine, first.cursorCh]);
+    const [day] = parseMultiDayLogs([{ date: TODAY, content: first.content }]);
+    assert.deepEqual(day.warnings, []);
+    assert.deepEqual(day.intGapAnchors.map((a) => [a.startMin, a.endMin]), [[610, 620]]);
+  }
+
+  // 2) Mobile touchend on a non-insertable middle gap (10:10-10:20) invokes onGapClick so Notice banner appears,
+  //    while dragging onto trailing open gap (12:00-24:00) still cancels silently.
+  const makeMockEl = (tag = "div") => {
+    const listeners = new Map();
+    const classes = new Set();
+    const attrs = new Map();
+    const children = [];
+    return {
+      tag,
+      hidden: false,
+      textContent: "",
+      style: {},
+      clientLeft: 0,
+      clientTop: 0,
+      clientWidth: 360,
+      clientHeight: 144,
+      offsetWidth: 160,
+      offsetHeight: 40,
+      classList: {
+        add: (...cs) => cs.forEach((c) => classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 360, bottom: 144, width: 360, height: 144 }),
+      createDiv: (opts = {}) => { const child = makeMockEl("div"); child.cls = opts.cls || ""; children.push(child); return child; },
+      createSpan: (opts = {}) => { const child = makeMockEl("span"); child.cls = opts.cls || ""; children.push(child); return child; },
+      addEventListener: (type, fn) => { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
+      removeEventListener: (type, fn) => listeners.get(type)?.delete(fn),
+      dispatch: (type, event = {}) => { for (const fn of [...(listeners.get(type) || [])]) fn(event); },
+      setPointerCapture: () => {},
+      hasPointerCapture: () => false,
+      releasePointerCapture: () => {},
+      contains: () => true,
+      children,
+    };
+  };
+  const docEl = makeMockEl("document");
+  docEl.documentElement = makeMockEl("html");
+  docEl.defaultView = makeMockEl("window");
+  const card = makeMockEl("div");
+  const box = makeMockEl("div");
+  box.ownerDocument = docEl;
+  const svg = makeMockEl("svg");
+  const pointerG = makeMockEl("g");
+  const outlineLine = makeMockEl("line");
+  const coreLine = makeMockEl("line");
+  const headCircle = makeMockEl("circle");
+  pointerG.querySelector = (sel) => (sel === ".tj-pointer-outline" ? outlineLine : sel === ".tj-pointer-core" ? coreLine : headCircle);
+  svg.querySelector = (sel) => (sel === ".tj-timeline-pointer" ? pointerG : null);
+  svg.querySelectorAll = () => [];
+  box.querySelector = (sel) => (sel === "svg" ? svg : null);
+
+  const Module = require("node:module");
+  const origLoad = Module._load;
+  let mountDayTimeline;
+  try {
+    Module._load = function (request, parent, isMain) {
+      if (request === "obsidian") return { ItemView: class {}, Notice: class {} };
+      return origLoad.call(this, request, parent, isMain);
+    };
+    delete require.cache[require.resolve("../src/plugin/view.js")];
+    ({ mountDayTimeline } = require("../src/plugin/view.js"));
+  } finally {
+    Module._load = origLoad;
+  }
+
+  const received = [];
+  const cleanup = mountDayTimeline(card, box, closedBraceDay, {
+    onGapClick: (gap, anchor) => { received.push({ gap, anchor }); },
+  });
+  const yRow0 = 24;
+  const xAt1015 = 12 + ((10 * 60 + 15) / 720) * 336;
+  const xAt1130 = 12 + ((11 * 60 + 30) / 720) * 336;
+  // Long-press on non-insertable middle gap 10:10-10:20 triggers onGapClick with anchor=null
+  box.dispatch("touchstart", { touches: [{ identifier: 21, clientX: xAt1015, clientY: yRow0 }] });
+  await new Promise((r) => setTimeout(r, 250));
+  box.dispatch("touchend", { changedTouches: [{ identifier: 21, clientX: xAt1015, clientY: yRow0 }] });
+  assert.equal(received.length, 1);
+  assert.deepEqual(received[0].gap, { startMin: 10 * 60 + 10, endMin: 10 * 60 + 20 });
+  assert.equal(received[0].anchor, null);
+
+  // Long-press dragged to trailing open gap 10:40-24:00 still cancels silently
+  box.dispatch("touchstart", { touches: [{ identifier: 22, clientX: xAt1015, clientY: yRow0 }] });
+  await new Promise((r) => setTimeout(r, 250));
+  box.dispatch("touchmove", { touches: [{ identifier: 22, clientX: xAt1130, clientY: yRow0 }], preventDefault() {}, stopPropagation() {} });
+  box.dispatch("touchend", { changedTouches: [{ identifier: 22, clientX: xAt1130, clientY: yRow0 }] });
+  assert.equal(received.length, 1);
+  cleanup();
+
+  // 3) Attached companion explicitly closed on a later line blocks prevLine `.mm  int` insert (prevents truncating companion);
+  //    explicitly closed after a same-line trailing plan advances tokenSpanEnd past `.05+` cleanly with 0 warnings.
+  const crossLineCompDoc = diary([], ["10 00{甲10m}+听歌", "11 .05+  20.40丙"]);
+  const crossLineCompRes = applyGapIntInsert(crossLineCompDoc, TODAY, { startMin: 11 * 60 + 5, endMin: 11 * 60 + 20 });
+  assert.equal(crossLineCompRes.blocked, true);
+
+  const sameLinePlanCompDoc = diary([], ["10 00{甲10m}+听歌  计划15  .05+", "11 20.40丙"]);
+  const sameLinePlanCompRes = applyGapIntInsert(sameLinePlanCompDoc, TODAY, { startMin: 10 * 60 + 10, endMin: 11 * 60 + 20 });
+  assert.equal(sameLinePlanCompRes.blocked, false);
+  assert.equal(sameLinePlanCompRes.content.split("\n")[sameLinePlanCompRes.cursorLine], "10 00{甲10m}+听歌  计划15  .05+  .10  int");
+  const [sameLinePlanParsed] = parseMultiDayLogs([{ date: TODAY, content: sameLinePlanCompRes.content }]);
+  assert.equal(sameLinePlanParsed.warnings.length, 0);
+  const listenEv = sameLinePlanParsed.events.find((e) => e.fromCompanion && e.title === "听歌");
+  assert.equal(listenEv?.durationMin, 5);
 });

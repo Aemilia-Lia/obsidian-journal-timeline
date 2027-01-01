@@ -8,7 +8,6 @@ const {
   findTimelineSection,
   extractHourLines,
   resolveTimelinePairs,
-  extractMainTitle,
   tokenizeHourLineWithSpans,
   extractFrontmatter,
   formatDateKey,
@@ -26,7 +25,14 @@ const HOUR_MARK = Decoration.mark({ class: "tj-hour-gutter" });
 const RE_MONTH_INDEX_NAME = /^(?:\d{4}-\d{2}-00\s*)?月索引$/;
 const RE_MONTH_DAY_LINE = /^(0[1-9]|[12]\d|3[01])(?=$|[\s:：;；])/;
 const TOKEN_MARKS = Object.fromEntries([
-  "tj-time-actual", "tj-time-plan", "tj-inline-tag", "tj-title-classified", "tj-title-unclassified", "tj-companion-plus",
+  "tj-time-actual",
+  "tj-time-plan",
+  "tj-inline-tag",
+  "tj-title-classified",
+  "tj-title-unclassified",
+  "tj-time-plan tj-title-classified",
+  "tj-time-plan tj-title-unclassified",
+  "tj-companion-plus",
 ].map((cls) => [cls, Decoration.mark({ class: cls })]));
 const PLAN_MARK = TOKEN_MARKS["tj-time-plan"];
 const REMINDER_MARK = Decoration.mark({ class: "tj-task-reminder" });
@@ -67,12 +73,15 @@ class CountdownBadge extends WidgetType {
   }
 }
 
-function getDocumentLines(doc) {
+function getDocumentText(doc) {
+  if (typeof doc.toString === "function" && doc.toString !== Object.prototype.toString) {
+    return doc.toString();
+  }
   const arr = [];
   for (let i = 1; i <= doc.lines; i++) {
     arr.push(doc.line(i).text);
   }
-  return arr;
+  return arr.join("\n");
 }
 
 function stripYamlInlineComment(raw) {
@@ -187,48 +196,75 @@ function isMonthIndexDocument(fileOrPath, fm) {
   return hasMonthIndexTag(fm);
 }
 
-function getPairedPlanTokenSpans(tok) {
-  const titleFrom = tok.span.from;
-  const titleTo = titleFrom + tok.title.length;
-  const mainTitleSpan = { from: titleFrom, to: titleFrom + extractMainTitle(tok.title).length };
-  let cursor = titleTo;
-  let planSpan = null;
-  if (tok.planRaw) {
-    planSpan = { from: cursor, to: cursor + tok.planRaw.length };
-    cursor += tok.planRaw.length;
-  }
-  let tagSpan = null;
-  if (tok.tagRaw) {
-    tagSpan = { from: cursor, to: cursor + tok.tagRaw.length };
-  }
-  return { mainTitleSpan, planSpan, tagSpan };
-}
-
-function timelineTokenSpans(row, categories, crossHourPairs, upPairs) {
+function timelineTokenSpans(row, categories, crossHourPairs, upPairs, resolvedTitles = null) {
   const spans = [];
   const add = (span, cls) => {
     if (span && span.to > span.from) spans.push({ ...span, cls });
   };
+  const addTitleHighlight = (item, resolvedTitle) => {
+    const cls = classifyEventTitle(resolvedTitle, null, categories, false);
+    const titleCls = cls.classified ? "tj-title-classified" : "tj-title-unclassified";
+    const highlightFull =
+      cls.matchScope === "exact-sub" ||
+      cls.matchScope === "exact-sub2" ||
+      cls.matchScope === "unclassified-sub2";
+    if (item.varRefSpan && item.varRefSpan.to > item.varRefSpan.from) {
+      add(item.varRefSpan, "tj-time-plan " + titleCls);
+      if (highlightFull && item.titleSpan && item.titleSpan.to > item.varRefSpan.to) {
+        add({ from: item.varRefSpan.to, to: item.titleSpan.to }, titleCls);
+      }
+      return;
+    }
+    const targetSpan = highlightFull ? (item.titleSpan || item.mainTitleSpan) : (item.mainTitleSpan || item.titleSpan);
+    add(targetSpan, titleCls);
+  };
   const addPartSpans = (part, refTarget) => {
     const title = part.mainTitleSpan || part.titleSpan;
     if (title && title.to > title.from) {
-      const category =
-        part.inlineCategory ||
-        upPairs.byRefToken.get(refTarget)?.inlineCategory ||
-        crossHourPairs.byRefToken?.get(refTarget)?.inlineCategory ||
-        upPairs.byPlanToken.get(refTarget)?.inlineCategory ||
-        crossHourPairs.byPlanToken.get(refTarget)?.inlineCategory ||
-        upPairs.byPlanToken.get(refTarget)?.refToken?.inlineCategory ||
-        crossHourPairs.byPlanToken.get(refTarget)?.refToken?.inlineCategory ||
-        null;
-      const cls = classifyEventTitle(part.title, category, categories, false);
-      add(title, cls.classified ? "tj-title-classified" : "tj-title-unclassified");
+      if (part.minuteSpans?.length) {
+        for (const item of part.minuteSpans) {
+          const resolvedTitle = (item.item && resolvedTitles?.get(item.item)) || item.title;
+          addTitleHighlight(item, resolvedTitle);
+          add(item.varDefSpan, "tj-time-plan");
+          if (item.durationSpan) {
+            add(item.tagSpan, "tj-inline-tag");
+            add(item.durationSpan, "tj-time-actual");
+          }
+        }
+      } else {
+        const resolvedTitle =
+          upPairs.byRefToken.get(refTarget)?.title ||
+          crossHourPairs.byRefToken?.get(refTarget)?.title ||
+          resolvedTitles?.get(refTarget) ||
+          part.title;
+        addTitleHighlight(part, resolvedTitle);
+      }
     }
+    add(part.varDefSpan, "tj-time-plan");
     add(part.markerSpan || part.upRefSpan || part.downRefSpan, "tj-time-plan");
     add(part.planSpan, "tj-time-plan");
     add(part.tagSpan, "tj-inline-tag");
   };
   for (const tok of row.tokens) {
+    if (tok.isReconcilePlaceholder || tok.isBareInt) {
+      add(
+        tok.actualSpan || { from: tok.span.from, to: tok.span.from + (tok.actualRaw || "int").length },
+        "tj-time-actual"
+      );
+      if (tok.opSpans?.length) {
+        for (const os of tok.opSpans) {
+          add(os, "tj-time-plan");
+        }
+      }
+      if (tok.hintSpans?.length) {
+        for (const hs of tok.hintSpans) {
+          const resolvedTitle = (hs.entry && resolvedTitles?.get(hs.entry)) || hs.title;
+          addTitleHighlight(hs, resolvedTitle);
+          add(hs.varDefSpan, "tj-time-plan");
+        }
+      }
+      continue;
+    }
     if (crossHourPairs.byBareToken.has(tok)) {
       add(tok.span, "tj-time-actual");
       continue;
@@ -247,7 +283,7 @@ function timelineTokenSpans(row, categories, crossHourPairs, upPairs) {
       continue;
     }
     const paired = crossHourPairs.byPlanToken.has(tok) || upPairs.byPlanToken.has(tok);
-    const parts = paired ? getPairedPlanTokenSpans(tok) : tok;
+    const parts = paired ? tok.pairedSpans : tok;
     add(parts.actualSpan, "tj-time-actual");
     addPartSpans({ ...tok, ...parts }, tok);
     if (tok.companions?.length) {
@@ -269,8 +305,8 @@ function createTimelineEditorExtension(getCategories, callbacks) {
   function buildDecorations(view) {
     const builder = new RangeSetBuilder();
     const doc = view.state.doc;
-    const allLines = getDocumentLines(doc);
-    const fm = extractFrontmatter(allLines.join("\n"));
+    const fm = extractFrontmatter(getDocumentText(doc));
+    const allLines = fm.lines;
     const section = findTimelineSection(allLines, fm.unclosed ? allLines.length - 1 : fm.endLine);
     const taskLines = new Set(section.taskLines);
     const parsedHourLines = extractHourLines(allLines, section);
@@ -279,10 +315,18 @@ function createTimelineEditorExtension(getCategories, callbacks) {
     const filename = editorInfoField ? view.state.field(editorInfoField, false)?.file?.basename : null;
     const diaryDate = [filename, fm.props.date, today].find((date) => dateKeyToDayIndex(date) != null);
     const prior = typeof getPriorForDate === "function" ? getPriorForDate(diaryDate) : undefined;
-    const { downPairs: crossHourPairs, upPairs } = resolveTimelinePairs(parsedHourLines, {
+    const { downPairs: crossHourPairs, upPairs, resolvedTitles } = resolveTimelinePairs(parsedHourLines, {
       date: diaryDate,
       prior,
     });
+    // Pre-scan all task lines across the full document so top-of-file variable definitions remain
+    // available even when scrolled out of the editor viewport.
+    const taskByLine = new Map();
+    const taskVarMap = new Map();
+    for (const lineIdx of section.taskLines) {
+      const parsedTask = parseTaskLine(allLines[lineIdx], diaryDate, lineIdx, taskVarMap);
+      if (parsedTask) taskByLine.set(lineIdx, parsedTask);
+    }
     const isMonthIndex = !section.found && !fm.unclosed && isMonthIndexDocument(filename, fm);
 
     const categories = typeof getCategories === "function" ? getCategories() : [];
@@ -297,7 +341,7 @@ function createTimelineEditorExtension(getCategories, callbacks) {
         const zeroIdx = line.number - 1;
         if (!seen.has(line.number)) {
           seen.add(line.number);
-          const task = taskLines.has(zeroIdx) && parseTaskLine(line.text, diaryDate);
+          const task = taskLines.has(zeroIdx) && (taskByLine.get(zeroIdx) || parseTaskLine(line.text, diaryDate));
           if (task) {
             if (task.status === "-") {
               items.push({ from: line.from, to: line.from, deco: CROSSED_LINE, order: 0 });
@@ -337,6 +381,12 @@ function createTimelineEditorExtension(getCategories, callbacks) {
                 items.push({ from: to, to, deco: Decoration.widget({ widget, side: -1 }), order: 1 });
               }
             }
+            if (task.varRefSpan) {
+              items.push({ from: line.from + task.varRefSpan.from, to: line.from + task.varRefSpan.to, deco: PLAN_MARK, order: 2 });
+            }
+            if (task.varDefSpan) {
+              items.push({ from: line.from + task.varDefSpan.from, to: line.from + task.varDefSpan.to, deco: PLAN_MARK, order: 2 });
+            }
             if (task.planSpan) {
               items.push({ from: line.from + task.planSpan.from, to: line.from + task.planSpan.to, deco: PLAN_MARK, order: 2 });
             }
@@ -362,7 +412,7 @@ function createTimelineEditorExtension(getCategories, callbacks) {
               deco: HOUR_MARK,
               order: 1,
             });
-            for (const span of timelineTokenSpans(parsedLine, categories, crossHourPairs, upPairs)) {
+            for (const span of timelineTokenSpans(parsedLine, categories, crossHourPairs, upPairs, resolvedTitles)) {
               items.push({
                 from: line.from + span.from,
                 to: line.from + span.to,
@@ -398,7 +448,13 @@ function createTimelineEditorExtension(getCategories, callbacks) {
             (tr) => typeof tr.isUserEvent === "function" && tr.isUserEvent("set")
           );
           if (hasEditorInfoField) {
-            onDocChange?.({ file: info?.file, view: info, doc: update.state.doc, isExternalSet });
+            onDocChange?.({
+              file: info?.file,
+              view: info,
+              doc: update.state.doc,
+              beforeDoc: update.startState?.doc,
+              isExternalSet,
+            });
           }
         }
         if (update.selectionSet && hasEditorInfoField && !(update.docChanged && isExternalSet)) {
@@ -457,7 +513,7 @@ function decorateReadingParagraph(p, categories, sectionInfo, options = {}) {
       ? options
       : { prior: options || undefined };
   const diaryDate = pairOpts.date || (dateKeyToDayIndex(fm.props.date) != null ? fm.props.date : undefined);
-  const { downPairs: crossHourPairs, upPairs } = resolveTimelinePairs(fullHourLines, {
+  const { downPairs: crossHourPairs, upPairs, resolvedTitles } = resolveTimelinePairs(fullHourLines, {
     ...pairOpts,
     date: diaryDate,
   });
@@ -475,7 +531,7 @@ function decorateReadingParagraph(p, categories, sectionInfo, options = {}) {
     // Walk character offsets cleanly to preserve exact spacing
     const spans = [];
     spans.push({ ...parsedLine.hourSpan, cls: "tj-hour-gutter" });
-    spans.push(...timelineTokenSpans(parsedLine, categories, crossHourPairs, upPairs));
+    spans.push(...timelineTokenSpans(parsedLine, categories, crossHourPairs, upPairs, resolvedTitles));
     spans.sort((a, b) => a.from - b.from);
 
     let cursor = 0;
